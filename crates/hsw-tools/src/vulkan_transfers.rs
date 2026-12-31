@@ -1,6 +1,7 @@
 //! Fills, copies, a scaling blit, a clear, an indirect dispatch and an event,
 //! all in one command buffer, checked against the CPU.
 
+use super::graphics::EVERY_LEVEL;
 use super::graphics::make_image;
 use super::*;
 
@@ -98,7 +99,7 @@ pub fn run(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<bool, i32
         (f.cmd_blit_image)(commands, first, 6, third, 7, 1, &blit, 0);
         (f.cmd_copy_image_to_buffer)(commands, second, 6, copied.buffer, 1, &whole(0));
         (f.cmd_copy_image_to_buffer)(commands, third, 6, blitted.buffer, 1, &whole(0));
-        (f.cmd_clear_color_image)(commands, first, 7, &color, 0, null());
+        (f.cmd_clear_color_image)(commands, first, 7, &color, 1, EVERY_LEVEL.as_ptr().cast());
         (f.cmd_copy_image_to_buffer)(commands, first, 6, cleared.buffer, 1, &whole(0));
         (f.cmd_set_event)(commands, event, 0x1000);
     }

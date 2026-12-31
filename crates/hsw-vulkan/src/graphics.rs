@@ -5,6 +5,7 @@
 //! sampling and writes from graphics shaders are not there yet, and asking for
 //! them fails.
 
+use hsw::gen75::mip;
 use hsw::gen75::render::{
     Attribute, AttributeFormat, Blend, BlendFactor, BlendOp, Compare, Cull, Depth, Draw, Format,
     Indices, Scissor, State, Target, Topology, VertexBinding, Viewport,
@@ -17,11 +18,15 @@ use super::*;
 pub(super) const VERTEX_BINDINGS: usize = 6;
 
 /// The colour format, or none for a D32 depth buffer, which the GPU tiles.
+#[derive(Clone, Copy)]
 pub(super) struct Image {
     pub format: Option<Format>,
     pub width: u32,
     pub height: u32,
     pub pitch: u32,
+    pub levels: u32,
+    /// Rows of `pitch` bytes that all the levels take.
+    pub rows: u32,
     memory: *const Memory,
     offset: u64,
 }
@@ -30,8 +35,8 @@ impl Image {
     pub fn size(&self) -> u64 {
         // a tiled buffer holds whole tiles of 32 rows
         let rows = match self.format {
-            Some(_) => self.height,
-            None => self.height.next_multiple_of(32),
+            Some(_) => self.rows,
+            None => self.rows.next_multiple_of(32),
         };
         u64::from(self.pitch) * u64::from(rows)
     }
@@ -49,6 +54,24 @@ impl Image {
         Some((self.memory.as_ref()?.bytes.address() + self.offset) as u32)
     }
 
+    /// One level as an image of its own, at the same pitch.
+    pub fn level(&self, level: u32) -> Option<Image> {
+        if level >= self.levels {
+            return None;
+        }
+        let (x, y) = mip::origin(self.width, self.height, level);
+        let (width, height) = mip::extent(self.width, self.height, level);
+        let texel = self.format.map_or(4, Format::bytes);
+        Some(Image {
+            width,
+            height,
+            levels: 1,
+            rows: height,
+            offset: self.offset + u64::from(y) * u64::from(self.pitch) + u64::from(x * texel),
+            ..*self
+        })
+    }
+
     unsafe fn target(&self) -> Option<Target> {
         Some(Target {
             address: self.address()?,
@@ -62,6 +85,9 @@ impl Image {
 
 pub(super) struct View {
     pub image: *const Image,
+    /// The levels it shows.
+    pub base_level: u32,
+    pub levels: u32,
 }
 
 /// Where each subpass's attachments are among the framebuffer's, and which of
@@ -158,6 +184,7 @@ pub(super) enum Work {
     },
     Clear {
         image: *const Image,
+        level: u32,
         color: [f32; 4],
         area: Scissor,
     },
@@ -233,18 +260,24 @@ pub(super) unsafe extern "system" fn create_image(
     let (width, height) = (i.extent.width, i.extent.height);
     let plain = i.image_type == vk::IMAGE_TYPE_2D
         && i.extent.depth == 1
-        && i.mip_levels == 1
         && i.array_layers == 1
         && i.samples == 1
         && (1..=MAX_IMAGE).contains(&width)
         && (1..=MAX_IMAGE).contains(&height);
     let color = format(i.format);
+    // as many levels as halving reaches; a depth buffer has one
+    let most = match color {
+        Some(_) => u32::BITS - width.max(height).leading_zeros(),
+        None => 1,
+    };
+    let plain = plain && (1..=most).contains(&i.mip_levels);
     if !plain || (color.is_none() && i.format != vk::FORMAT_D32_SFLOAT) {
         return vk::ERROR_FEATURE_NOT_PRESENT;
     }
     // tiling is opaque to the application: every image is linear
+    let (across, rows) = mip::total(width, height, i.mip_levels);
     let pitch = match color {
-        Some(format) => (width * format.bytes()).next_multiple_of(64),
+        Some(format) => (across * format.bytes()).next_multiple_of(64),
         None => (width * 4).next_multiple_of(128),
     };
     *out = handle(Image {
@@ -252,6 +285,8 @@ pub(super) unsafe extern "system" fn create_image(
         width,
         height,
         pitch,
+        levels: i.mip_levels,
+        rows,
         memory: ptr::null(),
         offset: 0,
     });
@@ -293,12 +328,16 @@ pub(super) unsafe extern "system" fn bind_image_memory(
 pub(super) unsafe extern "system" fn get_image_subresource_layout(
     _: DeviceHandle,
     image: u64,
-    _: *const c_void,
+    subresource: *const [u32; 3],
     out: *mut vk::SubresourceLayout,
 ) {
-    let i: &Image = object(image);
+    let whole: &Image = object(image);
+    // aspect, level, layer
+    let Some(i) = whole.level((*subresource)[1]) else {
+        return;
+    };
     out.write(vk::SubresourceLayout {
-        offset: 0,
+        offset: i.offset - whole.offset,
         size: i.size(),
         row_pitch: i.pitch.into(),
         array_pitch: i.size(),
@@ -320,7 +359,21 @@ pub(super) unsafe extern "system" fn create_image_view(
     if !same {
         return vk::ERROR_FEATURE_NOT_PRESENT;
     }
-    *out = handle(View { image });
+    // aspect, first level, levels, first layer, layers
+    let [_, base_level, levels, ..] = (*info).subresource_range;
+    let levels = match levels {
+        // VK_REMAINING_MIP_LEVELS
+        u32::MAX => (*image).levels.saturating_sub(base_level),
+        n => n,
+    };
+    if levels == 0 || u64::from(base_level) + u64::from(levels) > (*image).levels.into() {
+        return vk::ERROR_FEATURE_NOT_PRESENT;
+    }
+    *out = handle(View {
+        image,
+        base_level,
+        levels,
+    });
     vk::SUCCESS
 }
 
@@ -383,7 +436,12 @@ pub(super) unsafe extern "system" fn create_framebuffer(
 ) -> vk::Result {
     let i = &*info;
     let given = slice(i.attachments, i.attachment_count);
-    let views = given.iter().map(|&v| v as *const View).collect();
+    let views: Vec<_> = given.iter().map(|&v| v as *const View).collect();
+    // drawing goes into the first level only
+    let deeper = |v: &*const View| v.as_ref().is_some_and(|v| v.base_level != 0);
+    if views.iter().any(deeper) {
+        return vk::ERROR_FEATURE_NOT_PRESENT;
+    }
     *out = handle(Framebuffer { views });
     vk::SUCCESS
 }
@@ -747,6 +805,7 @@ pub(super) unsafe extern "system" fn cmd_begin_render_pass(
         let work = match (*image).format {
             Some(_) => Work::Clear {
                 image,
+                level: 0,
                 color: value.map(f32::from_bits),
                 area,
             },
@@ -1166,8 +1225,13 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 execute(gpu, &draw)?;
             }
         }
-        Work::Clear { image, color, area } => {
-            let image = image.as_ref()?;
+        Work::Clear {
+            image,
+            level,
+            color,
+            area,
+        } => {
+            let image = image.as_ref()?.level(level)?;
             let pixels = image.pixels()?;
             let format = image.format?;
             let size = format.bytes() as usize;
@@ -1337,7 +1401,7 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
             buffer,
             ref region,
         } => {
-            let image = image.as_ref()?;
+            let image = image.as_ref()?.level(region.subresource[1])?;
             let pixels = image.pixels()?;
             let size = u64::from(image.format?.bytes());
             let (x, y) = (

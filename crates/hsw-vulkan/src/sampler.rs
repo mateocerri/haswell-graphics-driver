@@ -29,10 +29,14 @@ pub(super) unsafe extern "system" fn create_sampler(
     if i.compare_enable != 0 || i.anisotropy_enable != 0 || i.unnormalized_coordinates != 0 {
         return vk::ERROR_FEATURE_NOT_PRESENT;
     }
-    // VK_FILTER_LINEAR; images have one level, so the mipmap mode says nothing
+    // VK_FILTER_LINEAR and VK_SAMPLER_MIPMAP_MODE_LINEAR
     *out = handle(Sampler {
         min_linear: i.min_filter == 1,
         mag_linear: i.mag_filter == 1,
+        mip_linear: i.mipmap_mode == 1,
+        min_lod: i.min_lod,
+        max_lod: i.max_lod,
+        lod_bias: i.mip_lod_bias,
         address: [u, v],
     });
     vk::SUCCESS
@@ -45,13 +49,16 @@ pub(super) unsafe extern "system" fn destroy_sampler(_: DeviceHandle, sampler: u
 /// The hardware's description of a combined image sampler, or `None` if it was
 /// never written or names something that cannot be sampled.
 pub(super) unsafe fn sampled(view: *const View, sampler: *const Sampler) -> Option<Sampled> {
-    let image: &Image = view.as_ref()?.image.as_ref()?;
+    let view = view.as_ref()?;
+    let image: &Image = view.image.as_ref()?;
     Some(Sampled {
         address: image.address()?,
         width: image.width,
         height: image.height,
         pitch: image.pitch,
         format: image.format?,
+        base_level: view.base_level,
+        levels: view.levels,
         sampler: *sampler.as_ref()?,
     })
 }

@@ -325,12 +325,26 @@ pub fn make_image(gpu: &Gpu, format: u32, usage: u32) -> Result<(u64, u64, u64),
     make_image_of(gpu, format, usage, SIZE)
 }
 
+/// VkImageSubresourceRange: the colour of every level and layer.
+pub const EVERY_LEVEL: [[u32; 5]; 1] = [[1, 0, !0, 0, !0]];
+
 /// As `make_image`, a square of the given side.
 pub fn make_image_of(
     gpu: &Gpu,
     format: u32,
     usage: u32,
     side: u32,
+) -> Result<(u64, u64, u64), i32> {
+    make_image_levels(gpu, format, usage, side, 1)
+}
+
+/// As `make_image_of`, with mip levels. The view shows the first one.
+pub fn make_image_levels(
+    gpu: &Gpu,
+    format: u32,
+    usage: u32,
+    side: u32,
+    levels: u32,
 ) -> Result<(u64, u64, u64), i32> {
     let f = &gpu.f;
     let device = gpu.device;
@@ -345,7 +359,7 @@ pub fn make_image_of(
             height: side,
             depth: 1,
         },
-        mip_levels: 1,
+        mip_levels: levels,
         array_layers: 1,
         samples: 1,
         tiling: 0,

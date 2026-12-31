@@ -677,7 +677,10 @@ unsafe extern "system" fn get_image_format_properties(
             height: MAX_IMAGE,
             depth: 1,
         },
-        max_mip_levels: 1,
+        max_mip_levels: match features & vk::FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT {
+            0 => u32::BITS - MAX_IMAGE.leading_zeros(),
+            _ => 1,
+        },
         max_array_layers: 1,
         sample_counts: 1,
         max_resource_size: MAX_ALLOCATION,

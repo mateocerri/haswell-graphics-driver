@@ -34,6 +34,9 @@ Not released yet.
   dwords each; test dispatches run 8 to 15% faster
 - Fixed: two reads or writes could be merged as neighbours after the variable in
   their index had changed
+- Mipmapped 2D textures: copies and blits to any level, views of a range of
+  levels, and samplers with a mip filter, a bias and limits
+- `vkCmdClearColorImage` clears the levels it is given
 - Windows: `VK_KHR_surface`, `VK_KHR_win32_surface` and `VK_KHR_swapchain`,
   presenting through GDI
 - Sascha Willems' `triangle` example runs in a window

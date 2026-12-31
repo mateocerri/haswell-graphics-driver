@@ -128,6 +128,18 @@ with linear colours and the hardware encodes them.
 - A sampled surface is described like a render target
   (`0x2001_0000 | format << 18`). The driver leaves two rows of room after an
   image, as the sampler may read past the last one.
+## Mip levels
+
+A 2D image's levels share the pitch: level 1 is below level 0, level 2 right of
+level 1, the rest under level 2, each aligned to 4x4 texels as surface state
+dword 0 declares (bit 16; bit 15 clear). Dword 5 holds the first level sampled
+(bits 7:4) and the number of levels after it (bits 3:0). The sampler picks the
+level from the coordinates of each 2x2 quad, so a plain `sample` needs no
+derivatives from the shader, and it counts from the first level sampled, not from
+level 0. `SAMPLER_STATE`: bias in dword 0 bits 13:1 (s4.8), minimum and maximum
+level of detail in dword 1 bits 31:20 and 19:8 (u4.8). Layout and fields from the
+PRM and Mesa; checked by `vulkan_test`.
+
 ## Single program flow
 
 Bit 31 of `3DSTATE_PS` dword 2 makes a thread's channels follow one instruction

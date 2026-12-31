@@ -1,6 +1,7 @@
 //! A small window: a swapchain on it, a few frames cleared and presented, and
 //! the window's pixels read back through GDI. It is on screen for a second.
 
+use super::graphics::EVERY_LEVEL;
 use super::*;
 
 const SIDE: u32 = 128;
@@ -212,7 +213,14 @@ pub fn run(
             check!(acquire(device, swapchain, !0, 0, 0, &mut index));
             check!((f.begin_command_buffer)(commands, &begin));
             unsafe {
-                (f.cmd_clear_color_image)(commands, images[index as usize], 7, &color, 0, null());
+                (f.cmd_clear_color_image)(
+                    commands,
+                    images[index as usize],
+                    7,
+                    &color,
+                    1,
+                    EVERY_LEVEL.as_ptr().cast(),
+                );
             }
             check!((f.end_command_buffer)(commands));
             submit(gpu, queue, commands, vk::NULL_HANDLE)?;

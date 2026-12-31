@@ -129,7 +129,7 @@ The largest shared piece. Each step starts by capturing what Intel's driver send
 
 ### M3.3 Images
 - [ ] M: surface layouts and tiling
-- [ ] L: texture sampling: all dimensions, mipmaps, arrays, cube maps, filtering
+- [ ] L: texture sampling: all dimensions, mipmaps, arrays, cube maps, filtering (partial: 2D with mipmaps, nearest and linear)
 - [ ] M: samplers, including anisotropy and depth comparison
 - [ ] M: storage images and typed access
 - [ ] M: compressed formats (BC; ETC2 by emulation if required)

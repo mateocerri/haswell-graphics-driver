@@ -174,16 +174,23 @@ pub(super) unsafe extern "system" fn cmd_clear_color_image(
     image: u64,
     _: u32,
     color: *const [f32; 4],
-    _: u32,
-    _: *const c_void,
+    count: u32,
+    ranges: *const [u32; 5],
 ) {
     let image = image as *const Image;
-    let work = Work::Clear {
-        image,
-        color: *color,
-        area: graphics::WHOLE,
-    };
-    (*commands).object.list.push(Command::Graphics(work));
+    // aspect, first level, levels, first layer, layers
+    for &[_, first, levels, ..] in slice(ranges, count) {
+        let end = first.saturating_add(levels).min((*image).levels);
+        for level in first..end {
+            let work = Work::Clear {
+                image,
+                level,
+                color: *color,
+                area: graphics::WHOLE,
+            };
+            (*commands).object.list.push(Command::Graphics(work));
+        }
+    }
 }
 
 pub(super) unsafe extern "system" fn cmd_clear_depth_stencil_image(
@@ -217,6 +224,7 @@ pub(super) unsafe extern "system" fn cmd_clear_attachments(
             if a.aspect & COLOR != 0 {
                 c.list.push(Command::Graphics(Work::Clear {
                     image: bound.color,
+                    level: 0,
                     color: a.value.map(f32::from_bits),
                     area,
                 }));
@@ -341,7 +349,7 @@ pub(super) unsafe fn execute(transfer: &Transfer) -> Option<()> {
             image,
             ref region,
         } => {
-            let image = image.as_ref()?;
+            let image = &image.as_ref()?.level(region.subresource[1])?;
             let size = u64::from(image.format?.bytes());
             let (w, h) = (region.extent.width, region.extent.height);
             let row = match region.row_length {
@@ -366,7 +374,8 @@ pub(super) unsafe fn execute(transfer: &Transfer) -> Option<()> {
             target,
             ref region,
         } => {
-            let (source, target) = (source.as_ref()?, target.as_ref()?);
+            let source = &source.as_ref()?.level(region.source_layers[1])?;
+            let target = &target.as_ref()?.level(region.target_layers[1])?;
             let (w, h) = (region.extent.width, region.extent.height);
             let Some(format) = source.format else {
                 // a tiled depth buffer is only copied whole, to one like it
@@ -397,7 +406,11 @@ pub(super) unsafe fn execute(transfer: &Transfer) -> Option<()> {
             target,
             ref region,
             linear,
-        } => blit(source.as_ref()?, target.as_ref()?, region, linear)?,
+        } => {
+            let source = source.as_ref()?.level(region.source_layers[1])?;
+            let target = target.as_ref()?.level(region.target_layers[1])?;
+            blit(&source, &target, region, linear)?;
+        }
         Transfer::SetEvent(event, set) => event.as_ref()?.store(set, Ordering::Release),
     }
     Some(())

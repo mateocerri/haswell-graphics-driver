@@ -78,7 +78,8 @@ pub struct Texture<'t> {
     pub filter: Filter,
 }
 
-/// How a `Draw` samples one texture: a linear 2D image with one level.
+/// How a `Draw` samples one texture: a linear 2D image, its levels laid out as
+/// `mip` says.
 #[derive(Clone, Copy, Debug)]
 pub struct Sampled {
     pub address: u32,
@@ -86,15 +87,41 @@ pub struct Sampled {
     pub height: u32,
     pub pitch: u32,
     pub format: Format,
+    /// The first level sampled, and how many from there on. `width` and
+    /// `height` are those of level 0.
+    pub base_level: u32,
+    pub levels: u32,
     pub sampler: Sampler,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Sampler {
     pub min_linear: bool,
     pub mag_linear: bool,
+    /// Blend the two nearest levels, instead of taking the nearest one.
+    pub mip_linear: bool,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub lod_bias: f32,
     pub address: [ir::Address; 2],
 }
+
+impl Default for Sampler {
+    fn default() -> Sampler {
+        Sampler {
+            min_linear: false,
+            mag_linear: false,
+            mip_linear: false,
+            min_lod: 0.0,
+            max_lod: MAX_LOD,
+            lod_bias: 0.0,
+            address: [ir::Address::default(); 2],
+        }
+    }
+}
+
+/// The highest level of detail a sampler can name.
+pub const MAX_LOD: f32 = 14.0;
 
 impl Sampler {
     /// SAMPLER_STATE, as captured from Intel's driver: the filters, then the
@@ -107,10 +134,15 @@ impl Sampler {
         };
         let [u, v] = self.address.map(mode);
         let filters = (u32::from(self.min_linear) << 14) | (u32::from(self.mag_linear) << 17);
-        // nearest mip level: there is only one
+        // levels of detail are fixed point with 8 bits of fraction, the bias
+        // signed and 13 bits wide
+        let lod = |l: f32| (l.clamp(0.0, MAX_LOD) * 256.0) as u32;
+        let bias = (self.lod_bias.clamp(-15.99, 15.99) * 256.0) as i32 as u32 & 0x1FFF;
+        // mip filter: 1 nearest, 3 linear
+        let mip = if self.mip_linear { 3 } else { 1 };
         [
-            0x0010_0001 | filters,
-            0x000E_0003,
+            0x0000_0001 | filters | (mip << 20) | (bias << 1),
+            (lod(self.min_lod) << 20) | (lod(self.max_lod) << 8) | 3,
             0,
             // round addresses, as captured with every filter
             0x0007_E000 | (u << 6) | (v << 3),
@@ -1016,6 +1048,8 @@ impl Pipeline3d {
                 && (1..=MAX_SIZE).contains(&s.height)
                 && s.pitch >= s.width * s.format.bytes()
                 && s.pitch <= 0x4_0000
+                && s.levels >= 1
+                && s.base_level + s.levels <= 15
                 && s.address.is_multiple_of(s.format.bytes())
         };
         if d.textures.len() > ir::MAX_TEXTURES || !d.textures.iter().all(aligned) {
@@ -1028,7 +1062,8 @@ impl Pipeline3d {
                 ((s.height - 1) << 16) | (s.width - 1),
                 s.pitch - 1,
                 0,
-                0x0005_0000,
+                // cacheability, the first level and the number of the others
+                0x0005_0000 | (s.base_level << 4) | (s.levels - 1),
                 0,
                 0x0977_0000,
             ];
@@ -1184,6 +1219,7 @@ mod sampler_tests {
             min_linear: false,
             mag_linear: true,
             address: [ir::Address::Clamp, ir::Address::Mirror],
+            ..Sampler::default()
         };
         assert_eq!(sampler.words(), [0x0012_0001, 0x000E_0003, 0, 0x0007_E088]);
     }

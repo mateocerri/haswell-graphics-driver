@@ -10,8 +10,8 @@ hit them.
    again for every new dynamic offset, which is slow with many of them.
 3. Descriptor arrays; separate sampled images and samplers, storage images,
    dynamic buffers; immutable samplers.
-4. Images: mip levels, array layers, multisampling, 1D, 3D and cube; views in
-   another format.
+4. Images: array layers, multisampling, 1D, 3D and cube; views in another
+   format; drawing into a level other than the first.
 5. Most of the other mandatory formats; D16 and depth with stencil.
 6. Limits under the minimum: colour attachments, viewports, vertex attributes
    (6, must be 16), stage interface components.
@@ -21,8 +21,8 @@ hit them.
 9. Vertex attribute formats other than 32-bit floats and `R8G8B8A8_UNORM`.
 10. Query pools (occlusion, timestamps) and buffer views.
 
-Sascha Willems' `texture` and `descriptorsets` examples stop at startup for lack of
-mip levels (item 4). `pipelines` exits at startup too; why is not known yet.
+Sascha Willems' `texture`, `descriptorsets` and `pipelines` examples did not start
+when first tried; mip levels, which the first two asked for, are in now.
 
 Some commands also ignore what they cannot do: a first viewport, scissor or set
 other than 0, and the line width, depth bias, depth bounds and stencil setters.
