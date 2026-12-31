@@ -8,7 +8,7 @@
 
 use hsw::gen75::codegen::{self, Buffer, Buffers};
 use hsw::gen75::render::{
-    Attribute, AttributeFormat, Draw, Filter, Format, Pipeline3d, Renderer, Scissor, Target,
+    Attribute, AttributeFormat, Draw, Filter, Format, Pipeline3d, Renderer, Scissor, State, Target,
     Texture, Topology, Vertex, VertexBinding, Viewport,
 };
 use hsw::ir::{self, Program, Stage};
@@ -344,6 +344,7 @@ fn direct_test(dev: &mut Device, vertex: &Program, pixel: &Program) -> Result<i3
                 address: VERTICES_VA,
                 bytes: data.len() as u32 * 4,
                 stride: 24,
+                instance_rate: 0,
             }],
             attributes: &[
                 attribute(0, AttributeFormat::Float3),
@@ -363,6 +364,10 @@ fn direct_test(dev: &mut Device, vertex: &Program, pixel: &Program) -> Result<i3
             topology: Topology::Triangles,
             count: 3,
             first: 1,
+            instances: 1,
+            first_instance: 0,
+            indices: None,
+            state: State::default(),
         },
     )?;
 

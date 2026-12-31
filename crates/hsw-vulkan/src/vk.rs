@@ -44,6 +44,9 @@ pub const TRUE: u32 = 1;
 pub const FORMAT_R8G8B8A8_UNORM: u32 = 37;
 pub const FORMAT_B8G8R8A8_UNORM: u32 = 44;
 pub const FORMAT_R32_SFLOAT: u32 = 100;
+pub const FORMAT_D32_SFLOAT: u32 = 126;
+pub const FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT: u32 = 0x200;
+pub const DYNAMIC_STATE_BLEND_CONSTANTS: u32 = 4;
 pub const FORMAT_R32G32_SFLOAT: u32 = 103;
 pub const FORMAT_R32G32B32_SFLOAT: u32 = 106;
 pub const FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
@@ -1226,3 +1229,6 @@ pub type PfnCmdCopyImageToBuffer =
 pub type PfnCmdCopyBuffer =
     unsafe extern "system" fn(*mut c_void, u64, u64, u32, *const BufferCopy);
 pub type PfnDestroyPipelineLayout = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+pub type PfnCmdDrawIndexed = unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32);
+pub type PfnCmdBindIndexBuffer = unsafe extern "system" fn(*mut c_void, u64, u64, u32);
+pub type PfnCmdSetBlendConstants = unsafe extern "system" fn(*mut c_void, *const [f32; 4]);

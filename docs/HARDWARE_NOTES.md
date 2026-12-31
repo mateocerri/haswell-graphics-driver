@@ -124,3 +124,31 @@ n is location n.
   `R32G32_FLOAT` 0x085, `R8G8B8A8_UNORM` 0x0C7.
 - `3DSTATE_DRAWING_RECTANGLE` clips every write, so it is where the scissor and
   the edge of the target are enforced.
+
+## Depth, blending, culling, indices and instancing
+
+From `capture.exe drawstate`, `drawstate2` and `drawids`, which vary every
+setting so that each field shows; checked on the GPU by `vulkan_test`.
+
+- DEPTH_STENCIL_STATE dword 2: test enable bit 31, function bits 29:27 (0 always,
+  1 never, 2 less, 3 equal, 4 less or equal, 5 greater, 6 not equal, 7 greater or
+  equal), write enable bit 26.
+- `3DSTATE_DEPTH_BUFFER` dword 1: `2D << 29 | write 1 << 28 | D32_FLOAT 1 << 18 |
+  pitch - 1`; dword 3 `(height - 1) << 18 | (width - 1) << 4`. The buffer is
+  Y-tiled: pitch a multiple of 128, rows of 32. Bit 22 enables the hierarchical
+  buffer, which we leave off. With a depth buffer, `3DSTATE_SF` dword 1 bits 14:12
+  say its format (1).
+- BLEND_STATE dword 0: enable 31, independent alpha 30, alpha operation 28:26,
+  source alpha factor 24:20, destination alpha factor 19:15, colour operation
+  13:11, source factor 9:5, destination factor 4:0. Dword 1 bits 24 to 27 disable
+  writes of blue, green, red, alpha.
+- Culling: `3DSTATE_SF` dword 2 bits 30:29 and `3DSTATE_CLIP` dword 1 bits 17:16
+  (0 both, 1 none, 2 front, 3 back). Counter-clockwise front faces: SF dword 1
+  bit 0, CLIP dword 1 bit 20.
+- `3DSTATE_INDEX_BUFFER` `0x780A5001 | format << 8` (1 16-bit, 2 32-bit), first and
+  last byte. `3DPRIMITIVE` dword 1 bit 8 reads vertices through it; dword 6 is
+  added to each index.
+- A per-instance vertex buffer has bit 20 of its first dword set and the step rate
+  in its fourth.
+- A vertex element can store the vertex number (component control 5) or the
+  instance number (6). Seen in Intel's commands, not used by us yet.

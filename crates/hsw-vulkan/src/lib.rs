@@ -405,6 +405,7 @@ unsafe extern "system" fn get_properties(_: PhysicalHandle, out: *mut u8) {
     word(at::LIMITS_MAXFRAMEBUFFERLAYERS, 1);
     word(at::LIMITS_FRAMEBUFFERCOLORSAMPLECOUNTS, 1);
     word(at::LIMITS_MAXCOLORATTACHMENTS, 1);
+    word(at::LIMITS_MAXDRAWINDEXEDINDEXVALUE, !0);
     word(at::LIMITS_MAXVIEWPORTS, 1);
     for axis in 0..2 {
         word(at::LIMITS_MAXVIEWPORTDIMENSIONS + axis * 4, MAX_IMAGE);
@@ -483,6 +484,7 @@ unsafe extern "system" fn get_format_properties(
         vk::FORMAT_R32_SFLOAT | vk::FORMAT_R32G32_SFLOAT | vk::FORMAT_R32G32B32_SFLOAT => {
             [0, 0, vertex]
         }
+        vk::FORMAT_D32_SFLOAT => [0, vk::FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT, 0],
         _ => [0; 3],
     });
 }
@@ -1275,6 +1277,9 @@ fn find(name: &[u8]) -> *const c_void {
         b"vkCmdEndRenderPass" => cmd_end_render_pass,
         b"vkCmdBindVertexBuffers" => cmd_bind_vertex_buffers,
         b"vkCmdDraw" => cmd_draw,
+        b"vkCmdDrawIndexed" => cmd_draw_indexed,
+        b"vkCmdBindIndexBuffer" => cmd_bind_index_buffer,
+        b"vkCmdSetBlendConstants" => cmd_set_blend_constants,
         b"vkCmdSetViewport" => cmd_set_viewport,
         b"vkCmdSetScissor" => cmd_set_scissor,
         b"vkCmdCopyImageToBuffer" => cmd_copy_image_to_buffer,

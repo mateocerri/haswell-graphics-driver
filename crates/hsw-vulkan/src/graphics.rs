@@ -1,11 +1,12 @@
 //! Images, render passes and the graphics pipeline.
 //!
-//! One colour attachment in a linear image, vertex and fragment shaders, and
-//! triangles. Depth, blending, culling, sampling, indices and buffers in
+//! One colour attachment in a linear image with an optional D32 depth buffer,
+//! vertex and fragment shaders, and triangles. Stencil, sampling and buffers in
 //! graphics shaders are not there yet, and asking for them fails.
 
 use hsw::gen75::render::{
-    Attribute, AttributeFormat, Draw, Format, Scissor, Target, Topology, VertexBinding, Viewport,
+    Attribute, AttributeFormat, Blend, BlendFactor, BlendOp, Compare, Cull, Depth, Draw, Format,
+    Indices, Scissor, State, Target, Topology, VertexBinding, Viewport,
 };
 
 use super::*;
@@ -13,8 +14,9 @@ use super::*;
 /// Vertex buffer binding numbers.
 pub(super) const VERTEX_BINDINGS: usize = 6;
 
+/// The colour format, or none for a D32 depth buffer, which the GPU tiles.
 pub(super) struct Image {
-    format: Format,
+    format: Option<Format>,
     width: u32,
     height: u32,
     pitch: u32,
@@ -24,7 +26,12 @@ pub(super) struct Image {
 
 impl Image {
     fn size(&self) -> u64 {
-        u64::from(self.pitch) * u64::from(self.height)
+        // a tiled buffer holds whole tiles of 32 rows
+        let rows = match self.format {
+            Some(_) => self.height,
+            None => self.height.next_multiple_of(32),
+        };
+        u64::from(self.pitch) * u64::from(rows)
     }
 
     /// Where its first pixel is, for the CPU; nothing if it has no memory or
@@ -35,14 +42,18 @@ impl Image {
             .then(|| memory.bytes.as_ptr().add(self.offset as usize))
     }
 
-    unsafe fn target(&self) -> Option<Target> {
+    unsafe fn address(&self) -> Option<u32> {
         self.pixels()?;
+        Some((self.memory.as_ref()?.bytes.address() + self.offset) as u32)
+    }
+
+    unsafe fn target(&self) -> Option<Target> {
         Some(Target {
-            address: (self.memory.as_ref()?.bytes.address() + self.offset) as u32,
+            address: self.address()?,
             width: self.width,
             height: self.height,
             pitch: self.pitch,
-            format: self.format,
+            format: self.format?,
         })
     }
 }
@@ -51,12 +62,22 @@ pub(super) struct View {
     image: *const Image,
 }
 
+/// Where the attachments are among the framebuffer's, and which are cleared.
 pub(super) struct RenderPass {
-    clears: bool,
+    color: usize,
+    depth: Option<usize>,
+    clears: [bool; 2],
 }
 
 pub(super) struct Framebuffer {
-    view: *const View,
+    views: [*const View; 2],
+}
+
+/// The images a render pass draws into.
+#[derive(Clone, Copy)]
+pub(super) struct Attachments {
+    color: *const Image,
+    depth: *const Image,
 }
 
 pub(super) struct GraphicsPipeline {
@@ -70,13 +91,27 @@ pub(super) struct GraphicsPipeline {
     /// Absent if set by commands.
     viewport: Option<Viewport>,
     scissor: Option<Scissor>,
+    cull: Cull,
+    front_ccw: bool,
+    blend: Option<Blend>,
+    keep: u32,
+    /// Absent if set by commands.
+    blend_constants: Option<[f32; 4]>,
+    /// The test and whether it writes; nothing without a depth test.
+    depth: Option<(Compare, bool)>,
+    /// Which bindings step once an instance.
+    per_instance: [bool; VERTEX_BINDINGS],
 }
 
 /// What a command buffer has bound for drawing.
 #[derive(Clone, Copy)]
 pub(super) struct Bound {
     pub pipeline: *const GraphicsPipeline,
-    pub framebuffer: *const Framebuffer,
+    /// Null outside a render pass.
+    pub attachments: Attachments,
+    /// The index buffer, its offset, and whether it holds 32-bit indices.
+    indices: (*const Buffer, u64, bool),
+    blend_constants: [f32; 4],
     buffers: [(*const Buffer, u64); VERTEX_BINDINGS],
     viewport: Option<Viewport>,
     scissor: Option<Scissor>,
@@ -86,7 +121,12 @@ impl Default for Bound {
     fn default() -> Bound {
         Bound {
             pipeline: ptr::null(),
-            framebuffer: ptr::null(),
+            attachments: Attachments {
+                color: ptr::null(),
+                depth: ptr::null(),
+            },
+            indices: (ptr::null(), 0, false),
+            blend_constants: [0.0; 4],
             buffers: [(ptr::null(), 0); VERTEX_BINDINGS],
             viewport: None,
             scissor: None,
@@ -100,10 +140,19 @@ pub(super) enum Work {
         color: [f32; 4],
         area: Scissor,
     },
+    ClearDepth {
+        image: *const Image,
+        depth: f32,
+        area: Scissor,
+    },
     Draw {
         bound: Bound,
         count: u32,
         first: u32,
+        instances: u32,
+        first_instance: u32,
+        /// The vertex added to each index, of an indexed draw.
+        indexed: Option<i32>,
     },
     ImageToBuffer {
         image: *const Image,
@@ -143,15 +192,20 @@ pub(super) unsafe extern "system" fn create_image(
         && i.samples == 1
         && (1..=MAX_IMAGE).contains(&width)
         && (1..=MAX_IMAGE).contains(&height);
-    let Some(format) = format(i.format).filter(|_| plain) else {
+    let color = format(i.format);
+    if !plain || (color.is_none() && i.format != vk::FORMAT_D32_SFLOAT) {
         return vk::ERROR_FEATURE_NOT_PRESENT;
-    };
+    }
     // tiling is opaque to the application: every image is linear
+    let pitch = match color {
+        Some(format) => (width * format.bytes()).next_multiple_of(64),
+        None => (width * 4).next_multiple_of(128),
+    };
     *out = handle(Image {
-        format,
+        format: color,
         width,
         height,
-        pitch: (width * format.bytes()).next_multiple_of(64),
+        pitch,
         memory: ptr::null(),
         offset: 0,
     });
@@ -209,7 +263,11 @@ pub(super) unsafe extern "system" fn create_image_view(
     out: *mut u64,
 ) -> vk::Result {
     let image = (*info).image as *const Image;
-    if format((*info).format) != Some((*image).format) {
+    let same = match (*image).format {
+        Some(of_image) => format((*info).format) == Some(of_image),
+        None => (*info).format == vk::FORMAT_D32_SFLOAT,
+    };
+    if !same {
         return vk::ERROR_FEATURE_NOT_PRESENT;
     }
     *out = handle(View { image });
@@ -231,26 +289,45 @@ pub(super) unsafe extern "system" fn create_render_pass(
     let i = &*info;
     let attachments = slice(i.attachments, i.attachment_count);
     let subpasses = slice(i.subpasses, i.subpass_count);
-    let ([attachment], [subpass]) = (attachments, subpasses) else {
+    let [subpass] = subpasses else {
         return vk::ERROR_FEATURE_NOT_PRESENT;
     };
     let colors = slice(subpass.color_attachments, subpass.color_attachment_count);
+    let depth = subpass.depth_stencil_attachment.as_ref();
+    // VK_ATTACHMENT_UNUSED
+    let depth = depth
+        .map(|d| d.attachment as usize)
+        .filter(|&d| d != !0u32 as usize);
     if colors.len() != 1
-        || colors[0].attachment != 0
         || subpass.input_attachment_count != 0
-        || !subpass.depth_stencil_attachment.is_null()
         || !subpass.resolve_attachments.is_null()
-        || attachment.samples != 1
-        || format(attachment.format).is_none()
+        || attachments.len() != 1 + usize::from(depth.is_some())
     {
         return vk::ERROR_FEATURE_NOT_PRESENT;
     }
+    let color = colors[0].attachment as usize;
+    let is_color = attachments
+        .get(color)
+        .is_some_and(|a| a.samples == 1 && format(a.format).is_some());
+    let is_depth = depth.is_none_or(|d| {
+        attachments
+            .get(d)
+            .is_some_and(|a| a.samples == 1 && a.format == vk::FORMAT_D32_SFLOAT)
+    });
+    if !is_color || !is_depth {
+        return vk::ERROR_FEATURE_NOT_PRESENT;
+    }
+    let mut clears = [false; 2];
+    for (clear, a) in clears.iter_mut().zip(attachments) {
+        *clear = a.load_op == vk::ATTACHMENT_LOAD_OP_CLEAR;
+    }
     *out = handle(RenderPass {
-        clears: attachment.load_op == vk::ATTACHMENT_LOAD_OP_CLEAR,
+        color,
+        depth,
+        clears,
     });
     vk::SUCCESS
 }
-
 pub(super) unsafe extern "system" fn destroy_render_pass(_: DeviceHandle, pass: u64, _: Allocator) {
     destroy::<RenderPass>(pass);
 }
@@ -262,12 +339,15 @@ pub(super) unsafe extern "system" fn create_framebuffer(
     out: *mut u64,
 ) -> vk::Result {
     let i = &*info;
-    let &[view] = slice(i.attachments, i.attachment_count) else {
+    let given = slice(i.attachments, i.attachment_count);
+    let mut views = [ptr::null(); 2];
+    if given.len() > views.len() {
         return vk::ERROR_FEATURE_NOT_PRESENT;
-    };
-    *out = handle(Framebuffer {
-        view: view as *const View,
-    });
+    }
+    for (view, &from) in views.iter_mut().zip(given) {
+        *view = from as *const View;
+    }
+    *out = handle(Framebuffer { views });
     vk::SUCCESS
 }
 
@@ -312,6 +392,76 @@ fn scissor(r: &vk::Rect2D) -> Scissor {
         width: r.width,
         height: r.height,
     }
+}
+
+fn blend_factor(factor: u32) -> Option<BlendFactor> {
+    // in the order of VkBlendFactor; dual source blending is not offered
+    const FACTORS: [BlendFactor; 15] = [
+        BlendFactor::Zero,
+        BlendFactor::One,
+        BlendFactor::SrcColor,
+        BlendFactor::InvSrcColor,
+        BlendFactor::DstColor,
+        BlendFactor::InvDstColor,
+        BlendFactor::SrcAlpha,
+        BlendFactor::InvSrcAlpha,
+        BlendFactor::DstAlpha,
+        BlendFactor::InvDstAlpha,
+        BlendFactor::ConstColor,
+        BlendFactor::InvConstColor,
+        BlendFactor::ConstAlpha,
+        BlendFactor::InvConstAlpha,
+        BlendFactor::SrcAlphaSaturate,
+    ];
+    FACTORS.get(factor as usize).copied()
+}
+
+fn blend_op(op: u32) -> Option<BlendOp> {
+    const OPS: [BlendOp; 5] = [
+        BlendOp::Add,
+        BlendOp::Subtract,
+        BlendOp::ReverseSubtract,
+        BlendOp::Min,
+        BlendOp::Max,
+    ];
+    OPS.get(op as usize).copied()
+}
+
+/// The blending of the colour attachment.
+fn blend(a: &vk::PipelineColorBlendAttachmentState) -> Option<Blend> {
+    let part = |op: u32, src: u32, dst: u32| {
+        let op = blend_op(op)?;
+        // minimum and maximum ignore the factors; the hardware wants one
+        Some(match op {
+            BlendOp::Min | BlendOp::Max => (op, BlendFactor::One, BlendFactor::One),
+            _ => (op, blend_factor(src)?, blend_factor(dst)?),
+        })
+    };
+    let (color_op, src_color, dst_color) = part(a.color_op, a.src_color, a.dst_color)?;
+    let (alpha_op, src_alpha, dst_alpha) = part(a.alpha_op, a.src_alpha, a.dst_alpha)?;
+    Some(Blend {
+        src_color,
+        dst_color,
+        color_op,
+        src_alpha,
+        dst_alpha,
+        alpha_op,
+    })
+}
+
+fn compare(op: u32) -> Compare {
+    // in the order of VkCompareOp
+    const TESTS: [Compare; 8] = [
+        Compare::Never,
+        Compare::Less,
+        Compare::Equal,
+        Compare::LessEqual,
+        Compare::Greater,
+        Compare::NotEqual,
+        Compare::GreaterEqual,
+        Compare::Always,
+    ];
+    TESTS[op as usize % TESTS.len()]
 }
 
 /// The kernel of one stage of a graphics pipeline, and its program.
@@ -359,40 +509,53 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
     let raster = i.rasterization.as_ref().ok_or("no rasterization state")?;
     if raster.rasterizer_discard_enable != 0
         || raster.polygon_mode != 0
-        || raster.cull_mode != 0
         || raster.depth_bias_enable != 0
         || raster.depth_clamp_enable != 0
     {
-        return Err("unsupported rasterization: only filled triangles, no culling".into());
+        return Err("unsupported rasterization: only filled triangles".into());
     }
     if let Some(samples) = i.multisample.as_ref()
         && samples.rasterization_samples != 1
     {
         return Err("multisampling is not supported".into());
     }
-    if let Some(depth) = i.depth_stencil.as_ref()
-        && (depth.depth_test_enable != 0 || depth.stencil_test_enable != 0)
-    {
-        return Err("depth and stencil are not supported".into());
-    }
-    if let Some(blend) = i.color_blend.as_ref() {
-        let targets = slice(blend.attachments, blend.attachment_count);
-        if blend.logic_op_enable != 0
-            || targets
-                .iter()
-                .any(|a| a.blend_enable != 0 || a.color_write_mask != 0xF)
-        {
-            return Err("blending and write masks are not supported".into());
+    // VkCullModeFlagBits: front, back
+    let cull = [Cull::None, Cull::Front, Cull::Back, Cull::Both][raster.cull_mode as usize & 3];
+    // VK_FRONT_FACE_COUNTER_CLOCKWISE
+    let front_ccw = raster.front_face == 0;
+
+    let mut depth = None;
+    if let Some(d) = i.depth_stencil.as_ref() {
+        if d.stencil_test_enable != 0 || d.depth_bounds_test_enable != 0 {
+            return Err("stencil and depth bounds are not supported".into());
+        }
+        if d.depth_test_enable != 0 {
+            depth = Some((compare(d.depth_compare_op), d.depth_write_enable != 0));
         }
     }
 
+    let (mut blending, mut keep, mut constants) = (None, 0, [0.0; 4]);
+    if let Some(state) = i.color_blend.as_ref() {
+        if state.logic_op_enable != 0 {
+            return Err("logic operations are not supported".into());
+        }
+        constants = state.blend_constants;
+        if let Some(a) = slice(state.attachments, state.attachment_count).first() {
+            keep = !a.color_write_mask & 0xF;
+            if a.blend_enable != 0 {
+                blending = Some(blend(a).ok_or("unsupported blending")?);
+            }
+        }
+    }
     let input = i.vertex_input.as_ref().ok_or("no vertex input")?;
     let mut strides = [0; VERTEX_BINDINGS];
+    let mut per_instance = [false; VERTEX_BINDINGS];
     for b in slice(input.bindings, input.binding_count) {
-        if b.input_rate != 0 || b.binding as usize >= VERTEX_BINDINGS || b.stride > 2048 {
+        if b.binding as usize >= VERTEX_BINDINGS || b.stride > 2048 {
             return Err("unsupported vertex binding".into());
         }
         strides[b.binding as usize] = b.stride;
+        per_instance[b.binding as usize] = b.input_rate != 0;
     }
     let described = slice(input.attributes, input.attribute_count);
     let mut attributes = Vec::new();
@@ -411,12 +574,13 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
         });
     }
 
-    let mut dynamic = [false; 2];
+    let mut dynamic = [false; 3];
     if let Some(d) = i.dynamic.as_ref() {
         for &state in slice(d.states, d.state_count) {
             match state {
                 vk::DYNAMIC_STATE_VIEWPORT => dynamic[0] = true,
                 vk::DYNAMIC_STATE_SCISSOR => dynamic[1] = true,
+                vk::DYNAMIC_STATE_BLEND_CONSTANTS => dynamic[2] = true,
                 _ => return Err("unsupported dynamic state".into()),
             }
         }
@@ -440,6 +604,13 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
         topology,
         viewport: fixed_viewport,
         scissor: fixed_scissor,
+        cull,
+        front_ccw,
+        blend: blending,
+        keep,
+        blend_constants: (!dynamic[2]).then_some(constants),
+        depth,
+        per_instance,
     })
 }
 
@@ -479,21 +650,36 @@ pub(super) unsafe extern "system" fn cmd_begin_render_pass(
     let i = &*info;
     let pass: &RenderPass = object(i.render_pass);
     let framebuffer: &Framebuffer = object(i.framebuffer);
-    c.bound.framebuffer = framebuffer;
-    if pass.clears && i.clear_value_count > 0 {
-        let color = (*i.clear_values).map(f32::from_bits);
+    let image = |at: usize| {
+        let view = framebuffer.views.get(at).and_then(|v| v.as_ref());
+        view.map_or(ptr::null(), |v| v.image)
+    };
+    c.bound.attachments = Attachments {
+        color: image(pass.color),
+        depth: pass.depth.map_or(ptr::null(), image),
+    };
+    let values = slice(i.clear_values, i.clear_value_count);
+    let area = scissor(&i.render_area);
+    let cleared = |at: usize| pass.clears[at].then(|| values.get(at)).flatten();
+    if let Some(value) = cleared(pass.color) {
         c.list.push(Command::Graphics(Work::Clear {
-            image: (*framebuffer.view).image,
-            color,
-            area: scissor(&i.render_area),
+            image: c.bound.attachments.color,
+            color: value.map(f32::from_bits),
+            area,
+        }));
+    }
+    if let Some(value) = pass.depth.and_then(cleared) {
+        c.list.push(Command::Graphics(Work::ClearDepth {
+            image: c.bound.attachments.depth,
+            depth: f32::from_bits(value[0]),
+            area,
         }));
     }
 }
 
 pub(super) unsafe extern "system" fn cmd_end_render_pass(commands: CommandsHandle) {
-    (*commands).object.bound.framebuffer = ptr::null();
+    (*commands).object.bound.attachments.color = ptr::null();
 }
-
 pub(super) unsafe extern "system" fn cmd_bind_vertex_buffers(
     commands: CommandsHandle,
     first: u32,
@@ -536,6 +722,50 @@ pub(super) unsafe extern "system" fn cmd_set_scissor(
     }
 }
 
+pub(super) unsafe extern "system" fn cmd_bind_index_buffer(
+    commands: CommandsHandle,
+    buffer: u64,
+    offset: u64,
+    index_type: u32,
+) {
+    // VK_INDEX_TYPE_UINT32
+    (*commands).object.bound.indices = (buffer as *const Buffer, offset, index_type == 1);
+}
+
+pub(super) unsafe extern "system" fn cmd_set_blend_constants(
+    commands: CommandsHandle,
+    constants: *const [f32; 4],
+) {
+    (*commands).object.bound.blend_constants = *constants;
+}
+
+unsafe fn record_draw(
+    commands: CommandsHandle,
+    count: u32,
+    instances: u32,
+    first: u32,
+    first_instance: u32,
+    indexed: Option<i32>,
+) {
+    let c = &mut (*commands).object;
+    if count == 0 || instances == 0 {
+        return;
+    }
+    let bound = !c.bound.pipeline.is_null() && !c.bound.attachments.color.is_null();
+    if !bound || (indexed.is_some() && c.bound.indices.0.is_null()) {
+        c.status = vk::ERROR_FEATURE_NOT_PRESENT;
+    } else {
+        c.list.push(Command::Graphics(Work::Draw {
+            bound: c.bound,
+            count,
+            first,
+            instances,
+            first_instance,
+            indexed,
+        }));
+    }
+}
+
 pub(super) unsafe extern "system" fn cmd_draw(
     commands: CommandsHandle,
     count: u32,
@@ -543,22 +773,26 @@ pub(super) unsafe extern "system" fn cmd_draw(
     first: u32,
     first_instance: u32,
 ) {
-    let c = &mut (*commands).object;
-    if count == 0 || instances == 0 {
-        return;
-    }
-    let bound = !c.bound.pipeline.is_null() && !c.bound.framebuffer.is_null();
-    if !bound || instances != 1 || first_instance != 0 {
-        c.status = vk::ERROR_FEATURE_NOT_PRESENT;
-    } else {
-        c.list.push(Command::Graphics(Work::Draw {
-            bound: c.bound,
-            count,
-            first,
-        }));
-    }
+    record_draw(commands, count, instances, first, first_instance, None);
 }
 
+pub(super) unsafe extern "system" fn cmd_draw_indexed(
+    commands: CommandsHandle,
+    count: u32,
+    instances: u32,
+    first: u32,
+    base_vertex: i32,
+    first_instance: u32,
+) {
+    record_draw(
+        commands,
+        count,
+        instances,
+        first,
+        first_instance,
+        Some(base_vertex),
+    );
+}
 pub(super) unsafe extern "system" fn cmd_copy_image_to_buffer(
     commands: CommandsHandle,
     image: u64,
@@ -629,8 +863,9 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
         Work::Clear { image, color, area } => {
             let image = image.as_ref()?;
             let pixels = image.pixels()?;
-            let size = image.format.bytes() as usize;
-            let value = pixel(image.format, color);
+            let format = image.format?;
+            let size = format.bytes() as usize;
+            let value = pixel(format, color);
             for y in area.y..area.y.saturating_add(area.height).min(image.height) {
                 for x in area.x..area.x.saturating_add(area.width).min(image.width) {
                     let at = y as usize * image.pitch as usize + x as usize * size;
@@ -638,13 +873,33 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 }
             }
         }
+        Work::ClearDepth { image, depth, area } => {
+            let image = image.as_ref()?;
+            let pixels = image.pixels()?;
+            // every word gets the same value, so the tiling does not matter;
+            // a part of the image would need it
+            let whole = area.x == 0
+                && area.y == 0
+                && area.width >= image.width
+                && area.height >= image.height;
+            if image.format.is_some() || !whole {
+                eprintln!("hsw-umd: a depth buffer can only be cleared whole");
+                return None;
+            }
+            for at in (0..image.size() as usize).step_by(4) {
+                pixels.add(at).cast::<f32>().write_unaligned(depth);
+            }
+        }
         Work::Draw {
             ref bound,
             count,
             first,
+            instances,
+            first_instance,
+            indexed,
         } => {
             let pipeline = bound.pipeline.as_ref()?;
-            let image = (*bound.framebuffer.as_ref()?.view).image.as_ref()?;
+            let image = bound.attachments.color.as_ref()?;
             // the bindings the pipeline reads, numbered from 0
             let mut bindings = Vec::new();
             let mut numbers = [None; VERTEX_BINDINGS];
@@ -662,6 +917,7 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                         address: (memory.bytes.address() + into) as u32,
                         bytes: u32::try_from(length).ok().filter(|&n| n > 0)?,
                         stride: pipeline.strides[number],
+                        instance_rate: u32::from(pipeline.per_instance[number]),
                     });
                 }
                 a.binding = numbers[number]?;
@@ -678,6 +934,45 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 topology: pipeline.topology,
                 count,
                 first,
+                instances,
+                first_instance,
+                indices: match indexed {
+                    Some(base_vertex) => {
+                        let (buffer, offset, wide) = bound.indices;
+                        let length = buffer.as_ref()?.size.checked_sub(offset)?;
+                        let size = if wide { 4 } else { 2 };
+                        // the indices read must be in the buffer
+                        if (u64::from(first) + u64::from(count)) * size > length {
+                            return None;
+                        }
+                        let at = bytes(buffer, offset, length)?;
+                        let memory = buffer.as_ref()?.memory.as_ref()?;
+                        let into = at.offset_from(memory.bytes.as_ptr()) as u64;
+                        Some(Indices {
+                            address: (memory.bytes.address() + into) as u32,
+                            bytes: u32::try_from(length).ok()?,
+                            wide,
+                            base_vertex,
+                        })
+                    }
+                    None => None,
+                },
+                state: State {
+                    cull: pipeline.cull,
+                    front_ccw: pipeline.front_ccw,
+                    blend: pipeline.blend,
+                    keep: pipeline.keep,
+                    blend_constants: pipeline.blend_constants.unwrap_or(bound.blend_constants),
+                    depth: match (pipeline.depth, bound.attachments.depth.as_ref()) {
+                        (Some((compare, write)), Some(z)) => Some(Depth {
+                            address: z.address()?,
+                            pitch: z.pitch,
+                            compare,
+                            write,
+                        }),
+                        _ => None,
+                    },
+                },
             };
             gpu.draw(&draw)
                 .map_err(|e| eprintln!("hsw-umd: {e}"))
@@ -690,7 +985,7 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
         } => {
             let image = image.as_ref()?;
             let pixels = image.pixels()?;
-            let size = u64::from(image.format.bytes());
+            let size = u64::from(image.format?.bytes());
             let (x, y) = (
                 u32::try_from(region.offset.x).ok()?,
                 u32::try_from(region.offset.y).ok()?,

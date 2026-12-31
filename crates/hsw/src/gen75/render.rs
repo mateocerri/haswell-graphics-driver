@@ -1,5 +1,4 @@
 //! 2D triangles into a linear image of four dwords a pixel on Gen7.5.
-//! No depth or blending yet.
 //!
 //! The command sequence follows the one Intel's driver was observed to use for a
 //! buffer copy on this GPU. Command names are given where identified.
@@ -262,6 +261,35 @@ struct Job<'a> {
     /// The bodies of 3DSTATE_VERTEX_ELEMENTS and 3DSTATE_VERTEX_BUFFERS.
     elements: &'a [u32],
     buffers: &'a [u32],
+    pipe: Pipe,
+}
+
+/// What the fixed-function stages are told besides the above, as the hardware
+/// encodes it.
+#[derive(Clone, Copy)]
+struct Pipe {
+    /// 0 both sides, 1 neither, 2 front, 3 back.
+    cull: u32,
+    front_ccw: bool,
+    /// The body of 3DSTATE_DEPTH_BUFFER.
+    depth: Option<[u32; 6]>,
+    /// The index format, first and last byte, and the vertex added to each.
+    indices: Option<[u32; 4]>,
+    instances: u32,
+    first_instance: u32,
+}
+
+impl Default for Pipe {
+    fn default() -> Pipe {
+        Pipe {
+            cull: Cull::None as u32,
+            front_ccw: false,
+            depth: None,
+            indices: None,
+            instances: 1,
+            first_instance: 0,
+        }
+    }
 }
 
 fn build_batch(job: &Job) -> Vec<u32> {
@@ -274,7 +302,11 @@ fn build_batch(job: &Job) -> Vec<u32> {
         BASE + SHADER_AREA,
     );
     let mut emit = |words: &[u32]| p.extend_from_slice(words);
-    emit(&[0x780A_5001, 0x40, 0]);
+    let pipe = job.pipe;
+    match pipe.indices {
+        Some([format, first, last, _]) => emit(&[0x780A_5001 | (format << 8), first, last]),
+        None => emit(&[0x780A_5001, 0x40, 0]),
+    }
     emit(&[0x1100_0001, 0x2418, 1]);
 
     // Unused vertex, hull, tessellation, domain and geometry stages.
@@ -304,14 +336,21 @@ fn build_batch(job: &Job) -> Vec<u32> {
     emit(&[0x7A00_0003, 0x0100_2000, 0, 0, 0]);
     emit(&[0x7A00_0003, 0x0100_0001, 0, 0, 0]);
     emit(&[0x7A00_0003, 0x0100_2000, 0, 0, 0]);
-    emit(&[0x7805_0005, 0xE000_0000, 0, 0, 5, 0, 0]); // no depth buffer
+    emit(&[0x7805_0005]); // DEPTH_BUFFER
+    emit(&pipe.depth.unwrap_or([0xE000_0000, 0, 0, 5, 0, 0]));
     emit(&[0x7806_0001, 0x0A00_0000, 0]); // no stencil buffer
     emit(&[0x7807_0001, 0x0A00_0000, 0]); // no hierarchical depth
     emit(&[0x7825_0000, DEPTH_STENCIL | 1]);
     if vertex_stage {
         // positions leave the vertex shader in clip space: clip and transform
-        emit(&[0x7812_0002, 0x0005_0400, 0xDC00_0001, 0x0003_FFE0]); // CLIP
-        emit(&[0x7813_0005, 0x0000_0402, 0x2002_0800, 0x0200_4808, 0, 0, 0]); // SF
+        let ccw = u32::from(pipe.front_ccw);
+        let clip = 0x0004_0400 | (pipe.cull << 16) | (ccw << 20);
+        emit(&[0x7812_0002, clip, 0xDC00_0001, 0x0003_FFE0]); // CLIP
+        // bit 12: the depth buffer is D32_FLOAT
+        let format = u32::from(pipe.depth.is_some()) << 12;
+        let sf = 0x0000_0402 | format | ccw;
+        let cull = 0x0002_0800 | (pipe.cull << 29);
+        emit(&[0x7813_0005, sf, cull, 0x0200_4808, 0, 0, 0]); // SF
     } else {
         emit(&[0x7812_0002, 0x0015_0000, 0x4000_0201, 0x0003_FFE0]); // CLIP
         emit(&[0x7813_0005, 0x0000_0001, 0x2002_0000, 0x0200_4808, 0, 0, 0]); // SF
@@ -371,7 +410,20 @@ fn build_batch(job: &Job) -> Vec<u32> {
         emit(job.buffers);
     }
     let topology = job.topology as u32;
-    emit(&[0x7B00_0005, topology, job.count, job.first, 1, 0, 0]); // 3DPRIMITIVE
+    // bit 8: the vertices are picked by the index buffer
+    let (access, base) = match pipe.indices {
+        Some([.., base]) => (topology | 0x100, base),
+        None => (topology, 0),
+    };
+    emit(&[
+        0x7B00_0005,
+        access,
+        job.count,
+        job.first,
+        pipe.instances,
+        pipe.first_instance,
+        base,
+    ]); // 3DPRIMITIVE
     emit(&[0x0280_0000]); // MI_ARB_CHECK
     emit(&[0x680B_0001]);
 
@@ -465,6 +517,7 @@ impl<'a> Renderer<'a> {
             last_pixel: 0x3FFF_3FFF,
             elements: &elements,
             buffers: &vertex_area(count),
+            pipe: Pipe::default(),
         });
         self.dev.submit(&batch)
     }
@@ -592,6 +645,7 @@ impl<'a> Renderer<'a> {
             last_pixel: 0x3FFF_3FFF,
             elements: &elements,
             buffers: &vertex_area(count),
+            pipe: Pipe::default(),
         });
         self.dev.submit(&batch)
     }
@@ -677,6 +731,104 @@ pub struct VertexBinding {
     pub address: u32,
     pub bytes: u32,
     pub stride: u32,
+    /// Instances that share an element; 0 steps once per vertex instead.
+    pub instance_rate: u32,
+}
+
+/// Which side of a triangle is not drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cull {
+    Both = 0,
+    #[default]
+    None = 1,
+    Front = 2,
+    Back = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendFactor {
+    One = 0x01,
+    SrcColor = 0x02,
+    SrcAlpha = 0x03,
+    DstAlpha = 0x04,
+    DstColor = 0x05,
+    SrcAlphaSaturate = 0x06,
+    ConstColor = 0x07,
+    ConstAlpha = 0x08,
+    Zero = 0x11,
+    InvSrcColor = 0x12,
+    InvSrcAlpha = 0x13,
+    InvDstAlpha = 0x14,
+    InvDstColor = 0x15,
+    InvConstColor = 0x17,
+    InvConstAlpha = 0x18,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendOp {
+    Add = 0,
+    Subtract = 1,
+    ReverseSubtract = 2,
+    Min = 3,
+    Max = 4,
+}
+
+/// `source * src_factor op destination * dst_factor`, colour and alpha apart.
+#[derive(Clone, Copy, Debug)]
+pub struct Blend {
+    pub src_color: BlendFactor,
+    pub dst_color: BlendFactor,
+    pub color_op: BlendOp,
+    pub src_alpha: BlendFactor,
+    pub dst_alpha: BlendFactor,
+    pub alpha_op: BlendOp,
+}
+
+/// Which new depths pass against the stored ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compare {
+    Always = 0,
+    Never = 1,
+    Less = 2,
+    Equal = 3,
+    LessEqual = 4,
+    Greater = 5,
+    NotEqual = 6,
+    GreaterEqual = 7,
+}
+
+/// A D32_FLOAT depth buffer as large as the target. It is tiled: the pitch is a
+/// multiple of 128 and the rows of 32. Its memory starts on a page.
+#[derive(Clone, Copy, Debug)]
+pub struct Depth {
+    pub address: u32,
+    pub pitch: u32,
+    pub compare: Compare,
+    pub write: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Indices {
+    pub address: u32,
+    pub bytes: u32,
+    /// Four bytes an index, not two.
+    pub wide: bool,
+    /// Added to every index.
+    pub base_vertex: i32,
+}
+
+/// What happens to a triangle and its pixels besides the shaders.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct State {
+    pub cull: Cull,
+    /// Front faces turn counter-clockwise in the image.
+    pub front_ccw: bool,
+    pub blend: Option<Blend>,
+    /// Channels left alone: red 1, green 2, blue 4, alpha 8.
+    pub keep: u32,
+    pub blend_constants: [f32; 4],
+    /// No depth test without one.
+    pub depth: Option<Depth>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -720,8 +872,35 @@ pub struct Draw<'a> {
     pub viewport: Viewport,
     pub scissor: Scissor,
     pub topology: Topology,
+    /// Vertices, or indices with `indices`, from `first`.
     pub count: u32,
     pub first: u32,
+    pub instances: u32,
+    pub first_instance: u32,
+    pub indices: Option<Indices>,
+    pub state: State,
+}
+
+/// BLEND_STATE: two dwords.
+fn blend_state(s: &State) -> [u32; 2] {
+    let factors = match s.blend {
+        // what Intel writes without blending
+        None => 0x0010_8021,
+        Some(b) => {
+            0xC000_0000
+                | ((b.alpha_op as u32) << 26)
+                | ((b.src_alpha as u32) << 20)
+                | ((b.dst_alpha as u32) << 15)
+                | ((b.color_op as u32) << 11)
+                | ((b.src_color as u32) << 5)
+                | b.dst_color as u32
+        }
+    };
+    // write disables: blue 24, green 25, red 26, alpha 27
+    let keep = |channel: u32, bit: u32| ((s.keep >> channel) & 1) << bit;
+    let masks = keep(0, 26) | keep(1, 25) | keep(2, 24) | keep(3, 27);
+    // bits 0 to 3: clamp to the target's range before and after blending
+    [factors, 0x0000_000B | masks]
 }
 
 /// The state of the 3D pipeline, for draws into memory the caller owns.
@@ -766,8 +945,17 @@ impl Pipeline3d {
         let s = d.scissor;
         let right = s.x.saturating_add(s.width).min(t.width);
         let bottom = s.y.saturating_add(s.height).min(t.height);
-        if d.count == 0 || s.x >= right || s.y >= bottom {
+        if d.count == 0 || d.instances == 0 || s.x >= right || s.y >= bottom {
             return Ok(());
+        }
+        let state = &d.state;
+        if let Some(z) = state.depth
+            && (z.pitch < t.width * 4
+                || z.pitch > 0x4_0000
+                || !z.pitch.is_multiple_of(128)
+                || !z.address.is_multiple_of(4096))
+        {
+            return Err("unsupported depth buffer".into());
         }
 
         self.bo.write(SHADER_AREA as usize, d.pixel);
@@ -809,13 +997,46 @@ impl Pipeline3d {
         if elements.is_empty() {
             elements = vec![0x0200_0000, 0x2222_0000]; // there must be one
         }
+        self.bo
+            .write((DYNAMIC_AREA + BLEND) as usize, &blend_state(state));
+        let constants = state.blend_constants.map(f32::to_bits);
+        self.bo
+            .write((DYNAMIC_AREA + COLOR_CALC + 8) as usize, &constants);
+        let depth_state = state.depth.map_or(0, |z| {
+            0x8000_0000 | ((z.compare as u32) << 27) | (u32::from(z.write) << 26)
+        });
+        self.bo.write(
+            (DYNAMIC_AREA + DEPTH_STENCIL) as usize,
+            &[0, 0, depth_state],
+        );
+        let range = [v.min_depth.min(v.max_depth), v.min_depth.max(v.max_depth)];
+        self.bo
+            .write((DYNAMIC_AREA + CC_VP) as usize, &range.map(f32::to_bits));
+        let pipe = Pipe {
+            cull: state.cull as u32,
+            front_ccw: state.front_ccw,
+            // 2D, writable, D32_FLOAT, not hierarchical
+            depth: state.depth.map(|z| {
+                let size = ((t.height - 1) << 18) | ((t.width - 1) << 4);
+                [0x3004_0000 | (z.pitch - 1), z.address, size, 5, 0, 0]
+            }),
+            indices: d.indices.map(|i| {
+                let format = if i.wide { 2 } else { 1 };
+                let last = i.address + i.bytes.saturating_sub(1);
+                [format, i.address, last, i.base_vertex as u32]
+            }),
+            instances: d.instances,
+            first_instance: d.first_instance,
+        };
         let buffers: Vec<u32> = d
             .bindings
             .iter()
             .enumerate()
             .flat_map(|(i, b)| {
-                let first = ((i as u32) << 26) | 0x0005_4000 | b.stride;
-                [first, b.address, b.address + (b.bytes - 1), 0]
+                // bit 20: an element per instance, not per vertex
+                let per_instance = u32::from(b.instance_rate != 0) << 20;
+                let first = ((i as u32) << 26) | per_instance | 0x0005_4000 | b.stride;
+                [first, b.address, b.address + (b.bytes - 1), b.instance_rate]
             })
             .collect();
         let batch = build_batch(&Job {
@@ -832,6 +1053,7 @@ impl Pipeline3d {
             last_pixel: ((bottom - 1) << 16) | (right - 1),
             elements: &elements,
             buffers: &buffers,
+            pipe,
         });
         dev.submit(&batch)
     }

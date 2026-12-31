@@ -5,30 +5,97 @@ use super::*;
 
 const SIZE: u32 = 256;
 const PIXELS: usize = (SIZE * SIZE) as usize;
-/// The corners, in pixels: no pixel centre lies on an edge.
-const CORNERS: [[f32; 2]; 3] = [[128.0, 16.0], [240.0, 240.0], [16.0, 240.0]];
-const COLORS: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.25, 1.0]];
+/// The corners, in pixels, of a triangle that turns clockwise and one that turns
+/// the other way: no pixel centre lies on an edge, however far each instance
+/// moves them.
+const CORNERS: [[f32; 2]; 6] = [
+    [128.0, 16.0],
+    [240.0, 240.0],
+    [16.0, 240.0],
+    [10.0, 10.0],
+    [10.0, 74.0],
+    [138.0, 10.0],
+];
+const COLORS: [[f32; 3]; 6] = [
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.25, 1.0],
+    [1.0, 1.0, 0.0],
+    [1.0, 1.0, 0.0],
+    [0.0, 1.0, 1.0],
+];
 const CLEAR: [f32; 4] = [0.0, 0.0, 0.5, 1.0];
+/// Per instance: how far to move in pixels, the depth, and a colour to multiply.
+const INSTANCES: [([f32; 2], f32, [f32; 4]); 3] = [
+    ([0.0, 0.0], 0.5, [1.0, 1.0, 1.0, 1.0]),
+    ([32.0, 0.0], 0.7, [0.5, 1.0, 0.75, 0.625]),
+    ([-16.0, 0.0], 0.3, [1.0, 0.5, 0.5, 0.375]),
+];
 
-/// One way of drawing it.
+// VkCompareOp and VkCullModeFlagBits
+const LESS: u32 = 1;
+const GREATER: u32 = 4;
+const CULL_FRONT: u32 = 1;
+const CULL_BACK: u32 = 2;
+
+/// One way of drawing them.
 #[derive(Clone, Copy)]
 pub struct Variant {
     pub name: &'static str,
     pub format: u32,
     /// Viewport and scissor set by commands, the scissor cutting the triangle.
     pub dynamic: bool,
+    /// The depth test, with a depth buffer cleared to the value.
+    pub depth: Option<(u32, f32)>,
+    /// Alpha over the colours; alpha is source minus destination; blue is kept.
+    pub blend: bool,
+    pub cull: u32,
+    /// Indices of two or four bytes, or none.
+    pub index_bytes: u32,
+    pub instances: usize,
 }
 
-pub const VARIANTS: [Variant; 2] = [
-    Variant {
-        name: "triangle",
-        format: vk::FORMAT_R8G8B8A8_UNORM,
-        dynamic: false,
-    },
+const PLAIN: Variant = Variant {
+    name: "triangle",
+    format: vk::FORMAT_R8G8B8A8_UNORM,
+    dynamic: false,
+    depth: None,
+    blend: false,
+    cull: 0,
+    index_bytes: 0,
+    instances: 1,
+};
+
+pub const VARIANTS: [Variant; 5] = [
+    PLAIN,
     Variant {
         name: "scissored",
         format: vk::FORMAT_B8G8R8A8_UNORM,
         dynamic: true,
+        ..PLAIN
+    },
+    Variant {
+        name: "depth",
+        depth: Some((LESS, 1.0)),
+        cull: CULL_BACK,
+        index_bytes: 2,
+        instances: 3,
+        ..PLAIN
+    },
+    Variant {
+        name: "blended",
+        format: vk::FORMAT_B8G8R8A8_UNORM,
+        blend: true,
+        index_bytes: 4,
+        instances: 3,
+        ..PLAIN
+    },
+    Variant {
+        name: "front-culled",
+        depth: Some((GREATER, 0.4)),
+        cull: CULL_FRONT,
+        instances: 3,
+        ..PLAIN
     },
 ];
 
@@ -39,63 +106,94 @@ const SCISSOR: vk::Rect2D = vk::Rect2D {
     height: 90,
 };
 
-/// What the pixel must be: the clear colour outside, else the interpolation.
+/// What the pixel must be, drawing every triangle of every instance in turn.
 fn expected(variant: Variant, x: u32, y: u32) -> [f32; 4] {
-    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-    let weight = |i: usize| {
-        let (a, b) = (CORNERS[(i + 1) % 3], CORNERS[(i + 2) % 3]);
-        let edge = |x: f32, y: f32| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
-        edge(px, py) / edge(CORNERS[i][0], CORNERS[i][1])
-    };
-    let weights = [weight(0), weight(1), weight(2)];
     let s = SCISSOR;
     let cut = variant.dynamic
         && !(x >= s.x as u32
             && x < s.x as u32 + s.width
             && y >= s.y as u32
             && y < s.y as u32 + s.height);
-    if cut || weights.iter().any(|&w| w < 0.0) {
-        return CLEAR;
+    let mut pixel = CLEAR;
+    if cut {
+        return pixel;
     }
-    let mix = |c: usize| (0..3).map(|i| weights[i] * COLORS[i][c]).sum::<f32>();
-    [mix(0), mix(1), mix(2), 1.0]
+    let mut stored = variant.depth.map_or(1.0, |(_, clear)| clear);
+    // the plain variants draw the first triangle only
+    let triangles = 1 + usize::from(variant.instances > 1);
+    for &(moved, depth, tint) in &INSTANCES[..variant.instances] {
+        for corners in 0..triangles {
+            let at = |i: usize| {
+                let c = CORNERS[corners * 3 + i % 3];
+                [c[0] + moved[0], c[1] + moved[1]]
+            };
+            let edge = |i: usize, x: f32, y: f32| {
+                let (a, b) = (at(i + 1), at(i + 2));
+                (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
+            };
+            // positive for the triangle that turns clockwise, which is the front
+            let area = edge(0, at(0)[0], at(0)[1]);
+            let culled = match variant.cull {
+                CULL_FRONT => area > 0.0,
+                CULL_BACK => area < 0.0,
+                _ => false,
+            };
+            let weights = [0, 1, 2].map(|i| edge(i, x as f32 + 0.5, y as f32 + 0.5) / area);
+            if culled || weights.iter().any(|&w| w < 0.0) {
+                continue;
+            }
+            if let Some((test, _)) = variant.depth {
+                let passes = match test {
+                    LESS => depth < stored,
+                    _ => depth > stored,
+                };
+                if !passes {
+                    continue;
+                }
+                stored = depth;
+            }
+            let mix = |c: usize| {
+                (0..3)
+                    .map(|i| weights[i] * COLORS[corners * 3 + i][c])
+                    .sum::<f32>()
+            };
+            let source = [
+                mix(0) * tint[0],
+                mix(1) * tint[1],
+                mix(2) * tint[2],
+                tint[3],
+            ];
+            let mut result = source;
+            if variant.blend {
+                let a = source[3];
+                for c in 0..3 {
+                    result[c] = source[c] * a + pixel[c] * (1.0 - a);
+                }
+                result[3] = (source[3] - pixel[3]).clamp(0.0, 1.0);
+                result[2] = pixel[2];
+            }
+            // the image holds bytes between one triangle and the next
+            pixel = result.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() / 255.0);
+        }
+    }
+    pixel
 }
-
 fn buffer_with(gpu: &Gpu, words: &[u32]) -> Result<Buffer, i32> {
     let buffer = make_buffer(gpu, size_of_val(words) as u64)?;
     mapped(buffer.data, words.len()).copy_from_slice(words);
     Ok(buffer)
 }
 
-/// Makes everything, draws once, and gives everything back. Returns the pixels
-/// that are wrong, looking at every `step`th.
-pub fn round(
-    gpu: &Gpu,
-    queue: *mut c_void,
-    command_pool: u64,
-    variant: Variant,
-    step: usize,
-) -> Result<usize, i32> {
+/// An image of the target's size with memory of its own, and a view of it.
+fn make_image(gpu: &Gpu, format: u32, usage: u32) -> Result<(u64, u64, u64), i32> {
     let f = &gpu.f;
     let device = gpu.device;
-
-    // positions in one buffer, colours in another, after a skipped word
-    let positions: Vec<u32> = CORNERS
-        .iter()
-        .flat_map(|p| p.map(|c| (c / SIZE as f32 * 2.0 - 1.0).to_bits()))
-        .collect();
-    let mut colors = vec![0];
-    colors.extend(COLORS.iter().flat_map(|c| c.map(f32::to_bits)));
-    let positions = buffer_with(gpu, &positions)?;
-    let colors = buffer_with(gpu, &colors)?;
-    let readback = make_buffer(gpu, u64::from(SIZE * SIZE * 4))?;
-
     let image_info = vk::ImageCreateInfo {
         s_type: vk::structure_type::IMAGE_CREATE_INFO,
         next: null(),
         flags: 0,
         image_type: vk::IMAGE_TYPE_2D,
-        format: variant.format,
+        format,
         extent: vk::Extent3D {
             width: SIZE,
             height: SIZE,
@@ -105,7 +203,7 @@ pub fn round(
         array_layers: 1,
         samples: 1,
         tiling: 0,
-        usage: vk::IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk::IMAGE_USAGE_TRANSFER_SRC_BIT,
+        usage,
         sharing_mode: 0,
         queue_family_index_count: 0,
         queue_family_indices: null(),
@@ -134,13 +232,75 @@ pub fn round(
         flags: 0,
         image,
         view_type: 1,
-        format: variant.format,
+        format,
         components: [0; 4],
-        subresource_range: [1, 0, 1, 0, 1],
+        // the aspect, then one level and one layer
+        subresource_range: [
+            if format == vk::FORMAT_D32_SFLOAT {
+                2
+            } else {
+                1
+            },
+            0,
+            1,
+            0,
+            1,
+        ],
     };
     let mut view = 0u64;
     check!((f.create_image_view)(device, &view_info, null(), &mut view));
+    Ok((image, memory, view))
+}
 
+/// Makes everything, draws once, and gives everything back. Returns the pixels
+/// that are wrong, looking at every `step`th.
+pub fn round(
+    gpu: &Gpu,
+    queue: *mut c_void,
+    command_pool: u64,
+    variant: Variant,
+    step: usize,
+) -> Result<usize, i32> {
+    let f = &gpu.f;
+    let device = gpu.device;
+
+    // Positions in one buffer, colours in another after a skipped word, and one
+    // entry per instance in a third. Indexed draws skip a first index and a
+    // first vertex.
+    let skip = usize::from(variant.index_bytes != 0);
+    let clip = |pixels: f32| pixels / SIZE as f32 * 2.0;
+    let mut positions = vec![0; 2 * skip];
+    positions.extend(
+        CORNERS
+            .iter()
+            .flat_map(|p| p.map(|c| (clip(c) - 1.0).to_bits())),
+    );
+    let mut colors = vec![0; 1 + 3 * skip];
+    colors.extend(COLORS.iter().flat_map(|c| c.map(f32::to_bits)));
+    let places: Vec<u32> = INSTANCES
+        .iter()
+        .flat_map(|&(moved, depth, tint)| {
+            let [r, g, b, a] = tint;
+            [clip(moved[0]), clip(moved[1]), depth, r, g, b, a].map(f32::to_bits)
+        })
+        .collect();
+    // 9, then 0 to 5: as 16-bit pairs, or one a word
+    let indices: &[u32] = match variant.index_bytes {
+        2 => &[9, 2 << 16 | 1, 4 << 16 | 3, 5],
+        _ => &[9, 0, 1, 2, 3, 4, 5],
+    };
+    let positions = buffer_with(gpu, &positions)?;
+    let colors = buffer_with(gpu, &colors)?;
+    let places = buffer_with(gpu, &places)?;
+    let indices = buffer_with(gpu, indices)?;
+    let readback = make_buffer(gpu, u64::from(SIZE * SIZE * 4))?;
+
+    let usage = vk::IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk::IMAGE_USAGE_TRANSFER_SRC_BIT;
+    let (image, memory, view) = make_image(gpu, variant.format, usage)?;
+    let depth = match variant.depth {
+        Some(_) => Some(make_image(gpu, vk::FORMAT_D32_SFLOAT, 0x20)?),
+        None => None,
+    };
     let attachment = vk::AttachmentDescription {
         flags: 0,
         format: variant.format,
@@ -152,9 +312,20 @@ pub fn round(
         initial_layout: 0,
         final_layout: 6,
     };
+    let depth_attachment = vk::AttachmentDescription {
+        format: vk::FORMAT_D32_SFLOAT,
+        final_layout: 3,
+        ..attachment
+    };
+    let attachments = [attachment, depth_attachment];
+    let attachment_count = 1 + u32::from(depth.is_some());
     let reference = vk::AttachmentReference {
         attachment: 0,
         layout: 2,
+    };
+    let depth_reference = vk::AttachmentReference {
+        attachment: 1,
+        layout: 3,
     };
     let subpass = vk::SubpassDescription {
         flags: 0,
@@ -164,7 +335,11 @@ pub fn round(
         color_attachment_count: 1,
         color_attachments: &reference,
         resolve_attachments: null(),
-        depth_stencil_attachment: null(),
+        depth_stencil_attachment: if depth.is_some() {
+            &depth_reference
+        } else {
+            null()
+        },
         preserve_attachment_count: 0,
         preserve_attachments: null(),
     };
@@ -172,8 +347,8 @@ pub fn round(
         s_type: vk::structure_type::RENDER_PASS_CREATE_INFO,
         next: null(),
         flags: 0,
-        attachment_count: 1,
-        attachments: &attachment,
+        attachment_count,
+        attachments: attachments.as_ptr(),
         subpass_count: 1,
         subpasses: &subpass,
         dependency_count: 0,
@@ -186,13 +361,14 @@ pub fn round(
         null(),
         &mut pass
     ));
+    let views = [view, depth.map_or(0, |d| d.2)];
     let framebuffer_info = vk::FramebufferCreateInfo {
         s_type: vk::structure_type::FRAMEBUFFER_CREATE_INFO,
         next: null(),
         flags: 0,
         render_pass: pass,
-        attachment_count: 1,
-        attachments: &view,
+        attachment_count,
+        attachments: views.as_ptr(),
         width: SIZE,
         height: SIZE,
         layers: 1,
@@ -235,34 +411,34 @@ pub fn round(
             name: c"main".as_ptr(),
             specialization_info: null(),
         });
-    let bindings = [8, 12].map(|stride| stride);
-    let bindings: [vk::VertexInputBindingDescription; 2] =
+    // stride, and whether it steps once an instance
+    let layouts = [(8, 0), (12, 0), (28, 1)];
+    let bindings: [vk::VertexInputBindingDescription; 3] =
         std::array::from_fn(|i| vk::VertexInputBindingDescription {
             binding: i as u32,
-            stride: bindings[i],
-            input_rate: 0,
+            stride: layouts[i].0,
+            input_rate: layouts[i].1,
         });
     let attributes = [
-        vk::VertexInputAttributeDescription {
-            location: 0,
-            binding: 0,
-            format: vk::FORMAT_R32G32_SFLOAT,
-            offset: 0,
-        },
-        vk::VertexInputAttributeDescription {
-            location: 1,
-            binding: 1,
-            format: vk::FORMAT_R32G32B32_SFLOAT,
-            offset: 0,
-        },
+        (0, vk::FORMAT_R32G32_SFLOAT, 0),
+        (1, vk::FORMAT_R32G32B32_SFLOAT, 0),
+        (2, vk::FORMAT_R32G32B32_SFLOAT, 0),
+        (2, vk::FORMAT_R32G32B32A32_SFLOAT, 12),
     ];
+    let attributes: [vk::VertexInputAttributeDescription; 4] =
+        std::array::from_fn(|i| vk::VertexInputAttributeDescription {
+            location: i as u32,
+            binding: attributes[i].0,
+            format: attributes[i].1,
+            offset: attributes[i].2,
+        });
     let vertex_input = vk::PipelineVertexInputStateCreateInfo {
         s_type: vk::structure_type::PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         next: null(),
         flags: 0,
-        binding_count: 2,
+        binding_count: 3,
         bindings: bindings.as_ptr(),
-        attribute_count: 2,
+        attribute_count: 4,
         attributes: attributes.as_ptr(),
     };
     let assembly = vk::PipelineInputAssemblyStateCreateInfo {
@@ -302,8 +478,9 @@ pub fn round(
         depth_clamp_enable: 0,
         rasterizer_discard_enable: 0,
         polygon_mode: 0,
-        cull_mode: 0,
-        front_face: 0,
+        cull_mode: variant.cull,
+        // clockwise
+        front_face: 1,
         depth_bias_enable: 0,
         depth_bias_constant: 0.0,
         depth_bias_clamp: 0.0,
@@ -321,15 +498,30 @@ pub fn round(
         alpha_to_coverage_enable: 0,
         alpha_to_one_enable: 0,
     };
+    let depth_state = vk::PipelineDepthStencilStateCreateInfo {
+        s_type: 25,
+        next: null(),
+        flags: 0,
+        depth_test_enable: u32::from(variant.depth.is_some()),
+        depth_write_enable: 1,
+        depth_compare_op: variant.depth.map_or(0, |d| d.0),
+        depth_bounds_test_enable: 0,
+        stencil_test_enable: 0,
+        front: [0; 7],
+        back: [0; 7],
+        min_depth_bounds: 0.0,
+        max_depth_bounds: 1.0,
+    };
+    // source alpha over, and alpha minus: the factors are VkBlendFactor
     let blend_target = vk::PipelineColorBlendAttachmentState {
-        blend_enable: 0,
-        src_color: 0,
-        dst_color: 0,
+        blend_enable: u32::from(variant.blend),
+        src_color: 6,
+        dst_color: 7,
         color_op: 0,
-        src_alpha: 0,
-        dst_alpha: 0,
-        alpha_op: 0,
-        color_write_mask: 0xF,
+        src_alpha: 1,
+        dst_alpha: 1,
+        alpha_op: 1,
+        color_write_mask: if variant.blend { 0xB } else { 0xF },
     };
     let blend = vk::PipelineColorBlendStateCreateInfo {
         s_type: vk::structure_type::PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
@@ -361,7 +553,7 @@ pub fn round(
         viewport: &viewports,
         rasterization: &raster,
         multisample: &multisample,
-        depth_stencil: null(),
+        depth_stencil: &depth_state,
         color_blend: &blend,
         dynamic: if variant.dynamic { &dynamic } else { null() },
         layout,
@@ -400,15 +592,16 @@ pub fn round(
         inheritance_info: null(),
     };
     check!((f.begin_command_buffer)(commands, &begin));
-    let clear = CLEAR.map(f32::to_bits);
+    let depth_clear = variant.depth.map_or(1.0, |d| d.1);
+    let clear = [CLEAR.map(f32::to_bits), [depth_clear.to_bits(), 0, 0, 0]];
     let pass_begin = vk::RenderPassBeginInfo {
         s_type: vk::structure_type::RENDER_PASS_BEGIN_INFO,
         next: null(),
         render_pass: pass,
         framebuffer,
         render_area: whole,
-        clear_value_count: 1,
-        clear_values: &clear,
+        clear_value_count: 2,
+        clear_values: clear.as_ptr(),
     };
     let copy = vk::BufferImageCopy {
         buffer_offset: 0,
@@ -429,9 +622,18 @@ pub fn round(
             (f.cmd_set_viewport)(commands, 0, 1, &viewport);
             (f.cmd_set_scissor)(commands, 0, 1, &SCISSOR);
         }
-        let buffers = [positions.buffer, colors.buffer];
-        (f.cmd_bind_vertex_buffers)(commands, 0, 2, buffers.as_ptr(), [0u64, 4].as_ptr());
-        (f.cmd_draw)(commands, 3, 1, 0, 0);
+        let buffers = [positions.buffer, colors.buffer, places.buffer];
+        (f.cmd_bind_vertex_buffers)(commands, 0, 3, buffers.as_ptr(), [0u64, 4, 0].as_ptr());
+        let instances = variant.instances as u32;
+        let count = if instances > 1 { 6 } else { 3 };
+        match variant.index_bytes {
+            0 => (f.cmd_draw)(commands, count, instances, 0, 0),
+            bytes => {
+                let kind = u32::from(bytes == 4);
+                (f.cmd_bind_index_buffer)(commands, indices.buffer, 0, kind);
+                (f.cmd_draw_indexed)(commands, count, instances, 1, 1, 0);
+            }
+        }
         (f.cmd_end_render_pass)(commands);
         (f.cmd_copy_image_to_buffer)(commands, image, 6, readback.buffer, 1, &copy);
     }
@@ -448,9 +650,11 @@ pub fn round(
                 got.swap(0, 2);
             }
             let want = expected(variant, i as u32 % SIZE, i as u32 / SIZE);
+            // each blend rounds, so those may be one further off
+            let slack = if variant.blend { 2.0 } else { 1.0 };
             got.iter()
                 .zip(want)
-                .any(|(&g, w)| (f32::from(g) - w * 255.0).abs() > 1.0)
+                .any(|(&g, w)| (f32::from(g) - w * 255.0).abs() > slack)
         })
         .count();
 
@@ -466,8 +670,13 @@ pub fn round(
         (f.destroy_image_view)(device, view, null());
         (f.destroy_image)(device, image, null());
         (f.free_memory)(device, memory, null());
+        if let Some((image, memory, view)) = depth {
+            (f.destroy_image_view)(device, view, null());
+            (f.destroy_image)(device, image, null());
+            (f.free_memory)(device, memory, null());
+        }
     }
-    for buffer in [&positions, &colors, &readback] {
+    for buffer in [&positions, &colors, &places, &indices, &readback] {
         destroy_buffer(gpu, buffer);
     }
     Ok(wrong)

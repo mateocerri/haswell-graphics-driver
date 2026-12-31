@@ -39,3 +39,4 @@ loader once.
 `run-safe.ps1` leaves a marker in `captures\` while a program runs. A failure, a
 timeout or a display reset leaves it there, and further runs are refused. Find the
 cause, then `pwsh -File tools\run-safe.ps1 -Reset`.
+- A graphics round compiles two shaders, so the Vulkan test takes minutes on a busy machine: run it with `run-safe.ps1 -TimeoutSec 180`.

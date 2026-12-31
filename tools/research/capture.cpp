@@ -12,6 +12,10 @@
  *        capture.exe draw               a triangle: vertex shader, vertex buffer,
  *                                       interpolated colour
  *        capture.exe drawtex            the same, sampling a 4x4 texture
+ *        capture.exe drawstate          the same with a depth buffer, culling, blending,
+ *                                       an index buffer and two instances
+ *        capture.exe drawstate2         the same with every one of those set otherwise
+ *        capture.exe drawids            vertex and instance numbers, a per-instance input
  * The draw modes write each submission to its own captures\<mode>_<n>. */
 #include <windows.h>
 #include <stdio.h>
@@ -399,7 +403,7 @@ static void transition(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_R
 
 /* One triangle into a 64x64 image, through a vertex shader. */
 static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *ca,
-                ID3D12GraphicsCommandList *cl, ID3D12Fence *f, int textured)
+                ID3D12GraphicsCommandList *cl, ID3D12Fence *f, int textured, int state)
 {
     static const char hlsl[] =
         "struct V { float4 position : SV_Position; float4 color : COLOR; float2 uv : TEXCOORD; };\n"
@@ -414,9 +418,16 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         "  return v.color;\n"
         "#endif\n"
         "}\n";
+    static const char ids_hlsl[] =
+        "struct V { float4 position : SV_Position; float4 color : COLOR; float2 uv : TEXCOORD; };\n"
+        "V vs(float2 position : POSITION, float4 color : COLOR, float2 uv : TEXCOORD, float2 shift : SHIFT,\n"
+        "     uint vertex : SV_VertexID, uint instance : SV_InstanceID)\n"
+        "{ V v; v.position = float4(position + shift, 0.5, 1); v.color = color * (vertex + 1) * (instance + 1);\n"
+        "  v.uv = uv; return v; }\n";
     const D3D_SHADER_MACRO macros[] = { { "TEXTURED", "1" }, { NULL, NULL } };
     ID3DBlob *vs, *ps, *rsb, *err = NULL;
-    CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, &err));
+    const char *vs_source = state == 3 ? ids_hlsl : hlsl;
+    CHECK(D3DCompile(vs_source, strlen(vs_source), NULL, NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, &err));
     CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, textured ? macros : NULL, NULL, "ps", "ps_5_0", 0, 0, &ps, &err));
 
     D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
@@ -439,6 +450,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "SHIFT", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 2 },
     };
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
     pd.pRootSignature = rs;
@@ -449,11 +461,28 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     pd.RasterizerState.DepthClipEnable = TRUE;
-    pd.InputLayout = { layout, 3 };
+    pd.InputLayout = { layout, state == 3 ? 4u : 3u };
     pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pd.NumRenderTargets = 1;
     pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     pd.SampleDesc.Count = 1;
+    if (state == 1 || state == 2) {
+        D3D12_RENDER_TARGET_BLEND_DESC *b = &pd.BlendState.RenderTarget[0];
+        b->BlendEnable = TRUE;
+        b->SrcBlend = state == 1 ? D3D12_BLEND_SRC_ALPHA : D3D12_BLEND_ONE;
+        b->DestBlend = state == 1 ? D3D12_BLEND_INV_SRC_ALPHA : D3D12_BLEND_DEST_COLOR;
+        b->BlendOp = state == 1 ? D3D12_BLEND_OP_ADD : D3D12_BLEND_OP_REV_SUBTRACT;
+        b->SrcBlendAlpha = D3D12_BLEND_ONE;
+        b->DestBlendAlpha = D3D12_BLEND_ZERO;
+        b->BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        if (state == 2) b->RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN;
+        pd.RasterizerState.CullMode = state == 1 ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_FRONT;
+        pd.RasterizerState.FrontCounterClockwise = state == 2;
+        pd.DepthStencilState.DepthEnable = TRUE;
+        pd.DepthStencilState.DepthWriteMask = state == 1 ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+        pd.DepthStencilState.DepthFunc = state == 1 ? D3D12_COMPARISON_FUNC_LESS : D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    }
     ID3D12PipelineState *pso;
     CHECK(d->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)));
 
@@ -520,10 +549,49 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     }
     cl->RSSetViewports(1, &viewport);
     cl->RSSetScissorRects(1, &scissor);
-    cl->OMSetRenderTargets(1, &rtv, FALSE, NULL);
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv = {};
+    D3D12_INDEX_BUFFER_VIEW indices = {};
+    if (state == 1 || state == 2) {
+        D3D12_RESOURCE_DESC depth = image;
+        depth.Format = DXGI_FORMAT_D32_FLOAT;
+        depth.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        ID3D12Resource *depth_buffer;
+        CHECK(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &depth, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                         NULL, IID_PPV_ARGS(&depth_buffer)));
+        D3D12_DESCRIPTOR_HEAP_DESC dh = { D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1 };
+        ID3D12DescriptorHeap *dsvs;
+        CHECK(d->CreateDescriptorHeap(&dh, IID_PPV_ARGS(&dsvs)));
+        dsv = dsvs->GetCPUDescriptorHandleForHeapStart();
+        d->CreateDepthStencilView(depth_buffer, NULL, dsv);
+        cl->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, state == 1 ? 1.0f : 0.25f, 0, 0, NULL);
+        const float black[4] = { 0, 0, 0, 0 };
+        cl->ClearRenderTargetView(rtv, black, 0, NULL);
+
+        ID3D12Resource *ib = buffer(d, D3D12_HEAP_TYPE_UPLOAD, 64, D3D12_RESOURCE_STATE_GENERIC_READ);
+        CHECK(ib->Map(0, NULL, &mapped));
+        const UINT16 half[3] = { 0, 1, 2 };
+        const UINT32 full[3] = { 0, 1, 2 };
+        if (state == 1) memcpy(mapped, half, sizeof half);
+        else memcpy(mapped, full, sizeof full);
+        ib->Unmap(0, NULL);
+        indices.BufferLocation = ib->GetGPUVirtualAddress();
+        indices.SizeInBytes = state == 1 ? sizeof half : sizeof full;
+        indices.Format = state == 1 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+    }
+    cl->OMSetRenderTargets(1, &rtv, FALSE, state == 1 || state == 2 ? &dsv : NULL);
     cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl->IASetVertexBuffers(0, 1, &view);
-    cl->DrawInstanced(3, 1, 0, 0);
+    if (state == 3) {
+        D3D12_VERTEX_BUFFER_VIEW shifts = { vb->GetGPUVirtualAddress(), 32, 8 };
+        cl->IASetVertexBuffers(1, 1, &shifts);
+        cl->DrawInstanced(3, 4, 0, 0);
+    } else if (state) {
+        cl->IASetIndexBuffer(&indices);
+        if (state == 1) cl->DrawIndexedInstanced(3, 2, 0, 0, 0);
+        else cl->DrawIndexedInstanced(3, 1, 0, 0, 5);
+    } else {
+        cl->DrawInstanced(3, 1, 0, 0);
+    }
     if (run_list(q, ca, cl, f, "draw")) return 1;
 
     transition(cl, target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -542,7 +610,8 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
 int main(int argc, char **argv)
 {
     int is_compute = argc > 1 && !strcmp(argv[1], "compute");
-    int is_draw = argc > 1 && (!strcmp(argv[1], "draw") || !strcmp(argv[1], "drawtex"));
+    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : 0;
+    int is_draw = state || (argc > 1 && (!strcmp(argv[1], "draw") || !strcmp(argv[1], "drawtex")));
     if (is_draw) out_mode = argv[1];
     UINT64 bytes = argc > 1 && !is_compute && !is_draw ? strtoull(argv[1], NULL, 0) : 4096;
     InitializeCriticalSection(&cs);
@@ -561,7 +630,7 @@ int main(int argc, char **argv)
     CHECK(d->CreateCommandList(0, qd.Type, ca, NULL, IID_PPV_ARGS(&cl)));
     CHECK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)));
 
-    if (is_draw) return draw(d, q, ca, cl, f, !strcmp(argv[1], "drawtex"));
+    if (is_draw) return draw(d, q, ca, cl, f, !strcmp(argv[1], "drawtex"), state);
     if (is_compute) return compute(d, q, ca, cl, f, argc > 2 && !strcmp(argv[2], "branch"),
                                   argc > 2 && !strcmp(argv[2], "group"),
                                   argc > 2 && !strcmp(argv[2], "math") ? 8 :

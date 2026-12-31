@@ -282,6 +282,8 @@ functions! {
     cmd_end_render_pass = c"vkCmdEndRenderPass" : PfnCmdEndRenderPass,
     cmd_bind_vertex_buffers = c"vkCmdBindVertexBuffers" : PfnCmdBindVertexBuffers,
     cmd_draw = c"vkCmdDraw" : PfnCmdDraw,
+    cmd_draw_indexed = c"vkCmdDrawIndexed" : PfnCmdDrawIndexed,
+    cmd_bind_index_buffer = c"vkCmdBindIndexBuffer" : PfnCmdBindIndexBuffer,
     cmd_set_viewport = c"vkCmdSetViewport" : PfnCmdSetViewport,
     cmd_set_scissor = c"vkCmdSetScissor" : PfnCmdSetScissor,
     cmd_copy_image_to_buffer = c"vkCmdCopyImageToBuffer" : PfnCmdCopyImageToBuffer,
@@ -1491,9 +1493,12 @@ fn test_lifetimes(
         destroy_buffer(&gpu, &input);
         destroy_buffer(&gpu, &output);
 
-        // images, render passes and graphics pipelines, a draw each
-        let variant = graphics::VARIANTS[round as usize % 2];
-        wrong += i32::from(graphics::round(&gpu, queue, command_pool, variant, 997)? != 0);
+        // images, render passes and graphics pipelines, a draw each; in one round
+        // of four, since compiling the shaders takes most of the time
+        if round % 4 == 0 {
+            let variant = graphics::VARIANTS[round as usize / 4 % graphics::VARIANTS.len()];
+            wrong += i32::from(graphics::round(&gpu, queue, command_pool, variant, 997)? != 0);
+        }
     }
     let end = holdings();
     let (bytes, handles) = (end.0 - start.0, end.1 - start.1);
