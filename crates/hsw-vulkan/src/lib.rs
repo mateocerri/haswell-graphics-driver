@@ -443,6 +443,7 @@ unsafe extern "system" fn get_properties(_: PhysicalHandle, out: *mut u8) {
 
     word(at::LIMITS_MAXSTORAGEBUFFERRANGE, MAX_ALLOCATION as u32);
     word(at::LIMITS_MAXMEMORYALLOCATIONCOUNT, 4096);
+    word(at::LIMITS_MAXSAMPLERALLOCATIONCOUNT, 4000);
     word(at::LIMITS_MAXBOUNDDESCRIPTORSETS, ir::SETS as u32);
     let bindings = BINDINGS as u32;
     word(at::LIMITS_MAXPERSTAGEDESCRIPTORSTORAGEBUFFERS, bindings);
@@ -558,17 +559,56 @@ unsafe extern "system" fn get_format_properties(
 }
 
 unsafe extern "system" fn get_image_format_properties(
-    _: PhysicalHandle,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: *mut c_void,
+    physical: PhysicalHandle,
+    format: u32,
+    image_type: u32,
+    tiling: u32,
+    usage: u32,
+    flags: u32,
+    out: *mut vk::ImageFormatProperties,
 ) -> vk::Result {
-    vk::ERROR_FORMAT_NOT_SUPPORTED
+    let mut features = [0; 3];
+    get_format_properties(physical, format, &mut features);
+    // optimal tiling is 0; both are linear inside
+    let features = features[usize::from(tiling == 0)];
+    // the image usage bits and the format features each needs
+    let needs = [
+        (
+            vk::IMAGE_USAGE_SAMPLED_BIT,
+            vk::FORMAT_FEATURE_SAMPLED_IMAGE_BIT,
+        ),
+        (
+            vk::IMAGE_USAGE_STORAGE_BIT,
+            vk::FORMAT_FEATURE_STORAGE_IMAGE_BIT,
+        ),
+        (
+            vk::IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            vk::FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,
+        ),
+        (
+            vk::IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            vk::FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        ),
+    ];
+    let missing = needs
+        .iter()
+        .any(|&(used, feature)| usage & used != 0 && features & feature == 0);
+    if image_type != vk::IMAGE_TYPE_2D || features == 0 || flags != 0 || missing {
+        return vk::ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    out.write(vk::ImageFormatProperties {
+        max_extent: vk::Extent3D {
+            width: MAX_IMAGE,
+            height: MAX_IMAGE,
+            depth: 1,
+        },
+        max_mip_levels: 1,
+        max_array_layers: 1,
+        sample_counts: 1,
+        max_resource_size: MAX_ALLOCATION,
+    });
+    vk::SUCCESS
 }
-
 unsafe extern "system" fn get_sparse_image_format_properties(
     _: PhysicalHandle,
     _: u32,

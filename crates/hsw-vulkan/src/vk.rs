@@ -410,6 +410,7 @@ pub mod properties {
     pub const DEVICENAME: usize = 20;
     pub const LIMITS_MAXSTORAGEBUFFERRANGE: usize = 324;
     pub const LIMITS_MAXMEMORYALLOCATIONCOUNT: usize = 332;
+    pub const LIMITS_MAXSAMPLERALLOCATIONCOUNT: usize = 336;
     pub const LIMITS_MAXBOUNDDESCRIPTORSETS: usize = 360;
     pub const LIMITS_MAXPERSTAGEDESCRIPTORSTORAGEBUFFERS: usize = 372;
     pub const LIMITS_MAXDESCRIPTORSETSTORAGEBUFFERS: usize = 404;
@@ -1348,3 +1349,18 @@ pub type PfnCreateSampler = unsafe extern "system" fn(
 ) -> Result;
 
 pub const IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 2;
+
+#[repr(C)]
+pub struct ImageFormatProperties {
+    pub max_extent: Extent3D,
+    pub max_mip_levels: u32,
+    pub max_array_layers: u32,
+    pub sample_counts: u32,
+    pub max_resource_size: u64,
+}
+
+const _: () = assert!(size_of::<ImageFormatProperties>() == 32);
+pub const IMAGE_USAGE_SAMPLED_BIT: u32 = 4;
+pub const IMAGE_USAGE_STORAGE_BIT: u32 = 8;
+pub const IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: u32 = 0x20;
+pub const FORMAT_FEATURE_STORAGE_IMAGE_BIT: u32 = 0x2;

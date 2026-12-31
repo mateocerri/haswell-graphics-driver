@@ -10,10 +10,9 @@ hit them.
    dynamic buffers; immutable samplers.
 4. Images: mip levels, array layers, multisampling, 1D, 3D and cube; views in
    another format.
-5. Mandatory formats (8 and 16 bit, D16, depth with stencil) and
-   `vkGetPhysicalDeviceImageFormatProperties`.
+5. Mandatory formats (8 and 16 bit, D16, depth with stencil).
 6. Limits under the minimum: colour attachments, viewports, vertex attributes
-   (6, must be 16), stage interface components, sampler allocations.
+   (6, must be 16), stage interface components.
 7. Pipelines: lines and points, polygon modes, depth bias and clamp, stencil,
    logic ops, most blend factors.
 8. Shaders: flat inputs, descriptor sets other than 0, 8/16/64-bit types where
