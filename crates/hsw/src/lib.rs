@@ -2,3 +2,5 @@
 
 pub mod gen75;
 pub mod ir;
+pub mod kmt;
+pub mod spirv;

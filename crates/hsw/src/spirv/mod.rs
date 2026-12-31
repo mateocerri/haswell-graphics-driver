@@ -1,0 +1,490 @@
+//! SPIR-V compute shaders to IR.
+//!
+//! Function calls are inlined. Supported: workgroups of up to 1024 invocations;
+//! 32-bit int, uint, float and bool scalars, vectors, matrices, structs and
+//! arrays; local variables; storage buffers at bindings 0..63 of set 0 and push
+//! constants; the invocation and workgroup ids; if, switch, loops, break,
+//! continue, return and functions; shared variables, barriers and atomics.
+//! Anything else is reported as an error.
+//!
+//! A value or a local variable is a flat list of scalars, whatever its type:
+//! columns, elements and members one after another.
+
+mod flow;
+mod instructions;
+mod memory;
+mod numbers;
+
+use std::collections::HashMap;
+
+use crate::ir::{self, Op, Program};
+use numbers::{op, *};
+
+const MAX_IDS: u32 = 4096;
+/// Scalars in one value or local variable.
+const MAX_FLAT: usize = 256;
+/// Blocks translated: inlining and loop retries can grow exponentially.
+const MAX_BLOCKS: u32 = 100_000;
+
+type Result<T = ()> = std::result::Result<T, String>;
+
+fn unsupported<T>(what: &str, detail: u32) -> Result<T> {
+    Err(format!("{what} ({detail})"))
+}
+
+/// What a SPIR-V id stands for.
+#[derive(Clone, Default)]
+enum Kind {
+    #[default]
+    None,
+    /// The IR index of each scalar.
+    Value(Vec<u32>),
+    /// The `Op::Var` of each scalar.
+    Variable(Vec<u32>),
+    /// Part of a variable, at a position computed at run time:
+    /// `index * 1 + n * step` for any n, starting at `origin`.
+    Picked {
+        vars: Vec<u32>,
+        index: u32,
+        origin: u32,
+        step: u32,
+    },
+    /// A global block in this IR buffer.
+    Buffer(u32),
+    /// An invocation id vector; the `Op::Id` component of x.
+    IdVector(u32),
+    LocalIndex,
+    /// A shared variable; its first dword.
+    Shared(u32),
+    /// Into memory; `element` is the IR index of the first dword.
+    Pointer {
+        slot: u32,
+        element: u32,
+        shape: memory::Shape,
+    },
+    /// One component of an invocation id.
+    IdPointer(u32),
+    /// Its word offset.
+    Label(usize),
+}
+
+#[derive(Clone, Default)]
+struct Id {
+    kind: Kind,
+    /// Of scalar constants.
+    constant: Option<u32>,
+    binding: Option<u32>,
+    builtin: Option<u32>,
+    /// What a value is, or a pointer points to.
+    ty: u32,
+    /// Of pointer types.
+    pointee: u32,
+    /// Other types and functions: their instruction.
+    def: Option<usize>,
+    /// Of array types, in bytes.
+    stride: u32,
+}
+
+struct Phi {
+    at: usize,
+    /// One variable per scalar.
+    vars: Vec<u32>,
+}
+
+struct Translator<'w> {
+    w: &'w [u32],
+    ids: Vec<Id>,
+    p: Program,
+    zero: u32,
+    entry_point: u32,
+    depth: u32,
+    blocks: u32,
+    frame: flow::Frame,
+    innermost: flow::Breakable,
+    members: HashMap<(u32, u32), memory::Member>,
+    phis: Vec<Phi>,
+}
+
+impl<'w> Translator<'w> {
+    /// The instruction at word offset `at`.
+    fn instruction_at(&self, at: usize) -> Result<&'w [u32]> {
+        let words = self.w;
+        let length = words.get(at).map_or(0, |w| (w >> 16) as usize);
+        match words.get(at..at + length) {
+            Some(i) if length > 0 => Ok(i),
+            _ => unsupported("truncated module", at as u32),
+        }
+    }
+
+    fn id(&self, id: u32) -> Result<&Id> {
+        self.ids
+            .get(id as usize)
+            .ok_or_else(|| format!("id out of range ({id})"))
+    }
+
+    fn id_mut(&mut self, id: u32) -> Result<&mut Id> {
+        self.ids
+            .get_mut(id as usize)
+            .ok_or_else(|| format!("id out of range ({id})"))
+    }
+
+    fn define(&mut self, id: u32, kind: Kind) -> Result {
+        self.id_mut(id)?.kind = kind;
+        Ok(())
+    }
+
+    fn define_value(&mut self, id: u32, scalars: Vec<u32>) -> Result {
+        self.define(id, Kind::Value(scalars))
+    }
+
+    fn define_scalar(&mut self, id: u32, v: u32) -> Result {
+        self.define_value(id, vec![v])
+    }
+
+    /// Scalars in a value or variable; 0 for anything else.
+    fn width(&self, id: u32) -> Result<usize> {
+        Ok(match &self.id(id)?.kind {
+            Kind::Value(v) | Kind::Variable(v) => v.len(),
+            Kind::Picked { vars, .. } => vars.len(),
+            _ => 0,
+        })
+    }
+
+    /// Scalar c of a value; a scalar stands for all of them.
+    fn comp(&self, id: u32, c: usize) -> Result<u32> {
+        if let Kind::Value(v) = &self.id(id)?.kind {
+            if let Some(&v) = v.get(if v.len() == 1 { 0 } else { c }) {
+                return Ok(v);
+            }
+        }
+        unsupported("operand is not a supported value", id)
+    }
+
+    /// Every scalar of a value.
+    fn comps(&self, id: u32) -> Result<Vec<u32>> {
+        match &self.id(id)?.kind {
+            Kind::Value(v) => Ok(v.clone()),
+            _ => unsupported("operand is not a supported value", id),
+        }
+    }
+
+    fn scalar(&self, id: u32) -> Result<u32> {
+        if self.width(id)? != 1 {
+            return unsupported("operand is not a scalar", id);
+        }
+        self.comp(id, 0)
+    }
+
+    fn emit(&mut self, op: Op, a: u32, b: u32, c: u32, imm: u32) -> u32 {
+        self.p.emit(op, a, b, c, imm)
+    }
+
+    fn op1(&mut self, op: Op, a: u32) -> u32 {
+        self.emit(op, a, 0, 0, 0)
+    }
+
+    fn op2(&mut self, op: Op, a: u32, b: u32) -> u32 {
+        self.emit(op, a, b, 0, 0)
+    }
+
+    fn select(&mut self, condition: u32, a: u32, b: u32) -> u32 {
+        self.emit(Op::Select, a, b, condition, 0)
+    }
+
+    fn constant(&mut self, literal: u32) -> u32 {
+        self.emit(Op::Const, 0, 0, 0, literal)
+    }
+
+    fn float_constant(&mut self, f: f32) -> u32 {
+        self.constant(ir::from_float(f))
+    }
+
+    /// All ones: true, and the mask that inverts.
+    fn ones(&mut self) -> u32 {
+        self.constant(!0)
+    }
+
+    fn invert(&mut self, v: u32) -> u32 {
+        let ones = self.ones();
+        self.op2(Op::Xor, v, ones)
+    }
+
+    fn negate(&mut self, v: u32) -> u32 {
+        let inverted = self.invert(v);
+        let one = self.constant(1);
+        self.op2(Op::Add, inverted, one)
+    }
+
+    fn flip_sign(&mut self, v: u32) -> u32 {
+        let sign = self.constant(0x8000_0000);
+        self.op2(Op::Xor, v, sign)
+    }
+
+    /// A copy, which later stores to the original do not change.
+    fn copy(&mut self, v: u32) -> u32 {
+        self.op2(Op::Or, v, v)
+    }
+
+    fn too_long(&self) -> Result {
+        if self.p.inst.len() > ir::MAX {
+            return unsupported("shader too long", ir::MAX as u32);
+        }
+        Ok(())
+    }
+
+    /// A local or private variable: one `Op::Var` for each of its scalars.
+    fn variable(&mut self, w: &[u32]) -> Result {
+        let ty = self.id(w[1])?.pointee;
+        let n = self.flat(ty);
+        if n == 0 {
+            return unsupported("local variable too large or of an unsupported type", w[2]);
+        }
+        let mut vars = Vec::with_capacity(n);
+        for c in 0..n {
+            let initial = match w.get(4) {
+                Some(&init) => self.comp(init, c)?,
+                None => self.zero,
+            };
+            vars.push(self.op1(Op::Var, initial));
+        }
+        let id = self.id_mut(w[2])?;
+        id.kind = Kind::Variable(vars);
+        id.ty = ty;
+        self.too_long()
+    }
+
+    /// Declarations: constants, decorations, global variables, functions and
+    /// labels. Returns the entry point's OpFunction.
+    fn declarations(&mut self) -> Result<usize> {
+        let mut entry = None;
+        let mut shared = 0;
+        let mut constants = Vec::new();
+        let mut privates = Vec::new();
+        let mut in_function = false;
+
+        let mut at = 5;
+        while at < self.w.len() {
+            let w = self.instruction_at(at)?;
+            match w[0] & 0xFFFF {
+                op::ENTRY_POINT => self.entry_point = w[2],
+                op::EXECUTION_MODE if w[2] == EXECUTION_MODE_LOCAL_SIZE => {
+                    self.p.local = [w[3], w[4], w[5]];
+                }
+                op::DECORATE => match w[2] {
+                    DECORATION_BINDING => self.id_mut(w[1])?.binding = Some(w[3]),
+                    DECORATION_DESCRIPTOR_SET if w[3] != 0 => {
+                        return unsupported("only descriptor set 0", w[3]);
+                    }
+                    DECORATION_ARRAY_STRIDE => {
+                        if w[3] % 4 != 0 {
+                            return unsupported("unsupported array stride", w[3]);
+                        }
+                        self.id_mut(w[1])?.stride = w[3];
+                    }
+                    DECORATION_BUILT_IN => self.id_mut(w[1])?.builtin = Some(w[3]),
+                    _ => {}
+                },
+                op::MEMBER_DECORATE => {
+                    let member = self.members.entry((w[1], w[2])).or_default();
+                    match w[3] {
+                        DECORATION_ROW_MAJOR => member.row_major = true,
+                        DECORATION_OFFSET => member.offset = w[4],
+                        DECORATION_MATRIX_STRIDE => member.matrix_stride = w[4] / 4,
+                        _ => {}
+                    }
+                }
+                op::TYPE_INT | op::TYPE_FLOAT if w[2] != 32 => {
+                    return unsupported("only 32-bit types", w[2]);
+                }
+                op::TYPE_INT
+                | op::TYPE_FLOAT
+                | op::TYPE_BOOL
+                | op::TYPE_STRUCT
+                | op::TYPE_RUNTIME_ARRAY
+                | op::TYPE_VECTOR
+                | op::TYPE_ARRAY
+                | op::TYPE_MATRIX => self.id_mut(w[1])?.def = Some(at),
+                op::TYPE_POINTER => self.id_mut(w[1])?.pointee = w[3],
+                op::CONSTANT
+                | op::CONSTANT_TRUE
+                | op::CONSTANT_FALSE
+                | op::CONSTANT_COMPOSITE
+                | op::CONSTANT_NULL
+                | op::UNDEF
+                    if !in_function =>
+                {
+                    let literal = match w[0] & 0xFFFF {
+                        op::CONSTANT if w.len() == 4 => Some(w[3]),
+                        op::CONSTANT_TRUE => Some(!0),
+                        op::CONSTANT_FALSE => Some(0),
+                        op::CONSTANT => return unsupported("unsupported constant", w[2]),
+                        _ => None,
+                    };
+                    self.id_mut(w[2])?.constant = literal;
+                    constants.push(at);
+                }
+                op::VARIABLE if !in_function => {
+                    let storage = w[3];
+                    let pointee = self.id(w[1])?.pointee;
+                    let builtin = self.id(w[2])?.builtin;
+                    let binding = self.id(w[2])?.binding;
+                    let kind = match (storage, builtin) {
+                        (STORAGE_CLASS_PRIVATE, _) => {
+                            privates.push(at);
+                            None
+                        }
+                        (STORAGE_CLASS_WORKGROUP, _) => {
+                            let size = self.natural_size(pointee, 0);
+                            if size == 0 || shared + size > ir::MAX_SHARED {
+                                return unsupported("unsupported shared variable", w[2]);
+                            }
+                            shared += size;
+                            Some(Kind::Shared(shared - size))
+                        }
+                        (STORAGE_CLASS_INPUT, Some(BUILT_IN_GLOBAL_INVOCATION_ID)) => {
+                            Some(Kind::IdVector(0))
+                        }
+                        (STORAGE_CLASS_INPUT, Some(BUILT_IN_LOCAL_INVOCATION_ID)) => {
+                            Some(Kind::IdVector(3))
+                        }
+                        (STORAGE_CLASS_INPUT, Some(BUILT_IN_WORKGROUP_ID)) => {
+                            Some(Kind::IdVector(6))
+                        }
+                        (STORAGE_CLASS_INPUT, Some(BUILT_IN_LOCAL_INVOCATION_INDEX)) => {
+                            Some(Kind::LocalIndex)
+                        }
+                        (STORAGE_CLASS_UNIFORM | STORAGE_CLASS_STORAGE_BUFFER, _)
+                            if binding.is_some_and(|b| (b as usize) < ir::PUSH_BUFFER)
+                                && self.type_op(pointee) == op::TYPE_STRUCT =>
+                        {
+                            binding.map(Kind::Buffer)
+                        }
+                        (STORAGE_CLASS_PUSH_CONSTANT, _) => {
+                            Some(Kind::Buffer(ir::PUSH_BUFFER as u32))
+                        }
+                        _ => return unsupported("unsupported global variable", w[2]),
+                    };
+                    if let Some(kind) = kind {
+                        let id = self.id_mut(w[2])?;
+                        id.kind = kind;
+                        id.ty = pointee;
+                    }
+                }
+                op::FUNCTION => {
+                    in_function = true;
+                    self.id_mut(w[2])?.def = Some(at);
+                    if w[2] == self.entry_point {
+                        entry = Some(at);
+                    }
+                }
+                op::FUNCTION_END => in_function = false,
+                op::LABEL => self.define(w[1], Kind::Label(at))?,
+                op::PHI => self.phis.push(Phi {
+                    at,
+                    vars: Vec::new(),
+                }),
+                _ => {}
+            }
+            at += w.len();
+        }
+
+        let local = self.p.local;
+        if local.iter().any(|&n| n == 0 || n > ir::MAX_LOCAL)
+            || self.p.invocations() > u64::from(ir::MAX_LOCAL)
+        {
+            return unsupported("unsupported workgroup size", local[0]);
+        }
+        let Some(entry) = entry else {
+            return unsupported("no function", 0);
+        };
+        if shared != 0 {
+            self.p.shared = shared.next_power_of_two(); // so indices wrap
+        }
+
+        // Values that must be visible everywhere come before any control flow.
+        self.zero = self.constant(0);
+        for at in constants {
+            self.declare_constant(at)?;
+            self.too_long()?;
+        }
+        for at in privates {
+            let w = self.instruction_at(at)?;
+            self.variable(w)?;
+        }
+        for i in 0..self.phis.len() {
+            let w = self.instruction_at(self.phis[i].at)?;
+            let width = self.flat(w[1]);
+            if width == 0 {
+                return unsupported("unsupported phi", w[2]);
+            }
+            let zero = self.zero;
+            self.phis[i].vars = (0..width).map(|_| self.op1(Op::Var, zero)).collect();
+            self.too_long()?;
+        }
+        Ok(entry)
+    }
+
+    fn declare_constant(&mut self, at: usize) -> Result {
+        let w = self.instruction_at(at)?;
+        let (kind, ty, id) = (w[0] & 0xFFFF, w[1], w[2]);
+        if let Some(literal) = self.id(id)?.constant {
+            let v = self.constant(literal);
+            return self.define_scalar(id, v);
+        }
+        // composites too large to be values stay undefined and fail if used
+        let n = self.flat(ty);
+        if n == 0 {
+            return Ok(());
+        }
+        let mut scalars = Vec::with_capacity(n);
+        if kind == op::CONSTANT_COMPOSITE {
+            for &member in &w[3..] {
+                if let Kind::Value(v) = &self.id(member)?.kind {
+                    scalars.extend_from_slice(&v[..v.len().min(n - scalars.len())]);
+                }
+            }
+        } else {
+            scalars.resize(n, self.zero);
+        }
+        if scalars.len() != n {
+            return Ok(());
+        }
+        self.define_value(id, scalars)?;
+        self.id_mut(id)?.ty = ty;
+        Ok(())
+    }
+}
+
+fn run(words: &[u32]) -> Result<Program> {
+    if words.len() < 5 || words[0] != MAGIC {
+        return unsupported("not a SPIR-V module", 0);
+    }
+    if words[3] > MAX_IDS {
+        return unsupported("too many ids", words[3]);
+    }
+    let mut t = Translator {
+        w: words,
+        ids: vec![Id::default(); words[3] as usize],
+        p: Program::default(),
+        zero: 0,
+        entry_point: 0,
+        depth: 0,
+        blocks: 0,
+        frame: flow::Frame::default(),
+        innermost: flow::Breakable::default(),
+        members: HashMap::new(),
+        phis: Vec::new(),
+    };
+    let entry = t.declarations()?;
+    t.function_body(entry)?;
+    t.too_long()?;
+    Ok(t.p)
+}
+
+/// Translates a module. The error says what was not supported.
+pub fn translate(words: &[u32]) -> std::result::Result<Program, String> {
+    // A malformed module must not take the application down: operands are
+    // indexed directly, and a short instruction ends up here.
+    std::panic::catch_unwind(|| run(words))
+        .unwrap_or_else(|_| unsupported("malformed SPIR-V module", 0))
+}

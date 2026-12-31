@@ -12,3 +12,10 @@ version = "0.0.0"
 dependencies = [
  "hsw",
 ]
+
+[[package]]
+name = "hsw-vulkan"
+version = "0.0.0"
+dependencies = [
+ "hsw",
+]

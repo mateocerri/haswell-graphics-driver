@@ -1,3 +1,2 @@
-//! Code shared by the test programs.
-
+pub mod cli;
 pub mod random;
