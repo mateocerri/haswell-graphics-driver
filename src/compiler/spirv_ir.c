@@ -1,0 +1,369 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <spirv/unified1/spirv.h>
+#include "spirv_ir.h"
+
+#define MAX_IDS 4096
+#define MAX_PHIS 64
+
+/* what a SPIR-V id stands for */
+typedef enum {
+    K_NONE, K_VALUE, K_VARIABLE,            /* val: IR index */
+    K_BUFFER_IN, K_BUFFER_OUT, K_ID_VECTOR, /* global variables */
+    K_PTR_IN, K_PTR_OUT,                    /* val: IR index of the array index */
+    K_PTR_ID_X, K_LOADED_ID, K_LABEL        /* val of a label: its word offset */
+} kind;
+
+typedef struct {
+    kind k;
+    int val;
+    int is_const, binding, builtin;
+    uint32_t literal;
+} id_info;
+
+typedef struct {
+    const uint32_t *w;
+    size_t n;
+    id_info id[MAX_IDS];
+    uint32_t bound;
+    ir_program *p;
+    int zero, invocation, depth, failed;
+    char *error;
+    size_t error_size;
+    struct { size_t at; int var; } phi[MAX_PHIS];       /* each phi becomes a variable */
+    int phis;
+} parser;
+
+static void fail(parser *s, const char *what, unsigned detail)
+{
+    if (!s->failed) snprintf(s->error, s->error_size, "%s (%u)", what, detail);
+    s->failed = 1;
+}
+
+static id_info *ref(parser *s, uint32_t id)
+{
+    static id_info invalid;
+    if (id < s->bound) return &s->id[id];
+    fail(s, "id out of range", id);
+    memset(&invalid, 0, sizeof invalid);
+    return &invalid;
+}
+
+static int emit(parser *s, ir_op op, int a, int b, int c, uint32_t imm)
+{
+    int n = ir_emit3(s->p, op, a, b, c, imm);
+    if (n < 0) { fail(s, "shader too long", IR_MAX); return 0; }
+    return n;
+}
+
+static int value(parser *s, uint32_t id)
+{
+    const id_info *i = ref(s, id);
+    if (i->k != K_VALUE) { fail(s, "operand is not a supported value", id); return 0; }
+    return i->val;
+}
+
+static void define(parser *s, uint32_t id, kind k, int val)
+{
+    id_info *i = ref(s, id);
+    i->k = k;
+    i->val = val;
+}
+
+static int constant(parser *s, uint32_t literal) { return emit(s, IR_CONST, 0, 0, 0, literal); }
+static int invert(parser *s, int v) { return emit(s, IR_XOR, v, constant(s, ~0u), 0, 0); }
+
+/* Signed comparison is unsigned comparison with the sign bits flipped. */
+static int less_than(parser *s, int a, int b, int is_signed)
+{
+    if (is_signed) {
+        int sign = constant(s, 0x80000000u);
+        a = emit(s, IR_XOR, a, sign, 0, 0);
+        b = emit(s, IR_XOR, b, sign, 0, 0);
+    }
+    return emit(s, IR_ULT, a, b, 0, 0);
+}
+
+/* One non-branching instruction inside a function. */
+static void instruction(parser *s, unsigned op, const uint32_t *w, unsigned len)
+{
+#define NEED(n) do { if (len < (n)) { fail(s, "truncated instruction", op); return; } } while (0)
+    int a, b;
+    switch (op) {
+    case SpvOpPhi:
+        for (int i = 0; i < s->phis; i++)
+            if (s->w + s->phi[i].at == w)
+                define(s, w[2], K_VALUE, emit(s, IR_OR, s->phi[i].var, s->phi[i].var, 0, 0));
+        return;
+    case SpvOpVariable:
+        NEED(4);
+        define(s, w[2], K_VARIABLE, emit(s, IR_VAR, s->zero, 0, 0, 0));
+        return;
+    case SpvOpAccessChain: {
+        NEED(5);
+        const id_info *base = ref(s, w[3]);
+        if (base->k == K_ID_VECTOR && len == 5 && ref(s, w[4])->is_const && !ref(s, w[4])->literal)
+            define(s, w[2], K_PTR_ID_X, 0);
+        else if ((base->k == K_BUFFER_IN || base->k == K_BUFFER_OUT) && len == 6)
+            define(s, w[2], base->k == K_BUFFER_IN ? K_PTR_IN : K_PTR_OUT, value(s, w[5]));
+        else fail(s, "unsupported access chain", w[3]);
+        return;
+    }
+    case SpvOpLoad: {
+        NEED(4);
+        const id_info *from = ref(s, w[3]);
+        if (from->k == K_VARIABLE)      /* a copy, as later stores must not change it */
+            define(s, w[2], K_VALUE, emit(s, IR_OR, from->val, from->val, 0, 0));
+        else if (from->k == K_PTR_IN)  define(s, w[2], K_VALUE, emit(s, IR_LOAD, from->val, 0, 0, 0));
+        else if (from->k == K_PTR_ID_X) define(s, w[2], K_VALUE, s->invocation);
+        else if (from->k == K_ID_VECTOR) define(s, w[2], K_LOADED_ID, 0);
+        else fail(s, "unsupported load", w[3]);
+        return;
+    }
+    case SpvOpCompositeExtract:
+        NEED(5);
+        if (ref(s, w[3])->k != K_LOADED_ID || w[4] != 0) fail(s, "only gl_GlobalInvocationID.x", w[3]);
+        else define(s, w[2], K_VALUE, s->invocation);
+        return;
+    case SpvOpStore: {
+        NEED(3);
+        const id_info *to = ref(s, w[1]);
+        if (to->k == K_VARIABLE) emit(s, IR_STORE, to->val, value(s, w[2]), 0, 0);
+        else if (to->k == K_PTR_OUT) emit(s, IR_WRITE, to->val, value(s, w[2]), 0, 0);
+        else fail(s, "unsupported store", w[1]);
+        return;
+    }
+    default:
+        break;
+    }
+
+    /* result = f(operands) */
+    NEED(4);
+    a = value(s, w[3]);
+    if (op == SpvOpNot || op == SpvOpLogicalNot) { define(s, w[2], K_VALUE, invert(s, a)); return; }
+    if (op == SpvOpBitcast) { define(s, w[2], K_VALUE, a); return; }
+    if (op == SpvOpConvertUToF) { define(s, w[2], K_VALUE, emit(s, IR_U2F, a, 0, 0, 0)); return; }
+    NEED(5);
+    b = value(s, w[4]);
+    int r;
+    switch (op) {
+    case SpvOpIAdd:                 r = emit(s, IR_ADD, a, b, 0, 0); break;
+    case SpvOpISub:                 r = emit(s, IR_ADD, a, emit(s, IR_ADD, invert(s, b), constant(s, 1), 0, 0), 0, 0); break;
+    case SpvOpIMul:                 r = emit(s, IR_MUL, a, b, 0, 0); break;
+    case SpvOpBitwiseAnd: case SpvOpLogicalAnd: r = emit(s, IR_AND, a, b, 0, 0); break;
+    case SpvOpBitwiseOr:  case SpvOpLogicalOr:  r = emit(s, IR_OR, a, b, 0, 0); break;
+    case SpvOpBitwiseXor:           r = emit(s, IR_XOR, a, b, 0, 0); break;
+    case SpvOpShiftLeftLogical:     r = emit(s, IR_SHL, a, b, 0, 0); break;
+    case SpvOpShiftRightLogical:    r = emit(s, IR_SHR, a, b, 0, 0); break;
+    case SpvOpIEqual:               r = emit(s, IR_IEQ, a, b, 0, 0); break;
+    case SpvOpINotEqual:            r = invert(s, emit(s, IR_IEQ, a, b, 0, 0)); break;
+    case SpvOpULessThan:            r = less_than(s, a, b, 0); break;
+    case SpvOpSLessThan:            r = less_than(s, a, b, 1); break;
+    case SpvOpUGreaterThan:         r = less_than(s, b, a, 0); break;
+    case SpvOpSGreaterThan:         r = less_than(s, b, a, 1); break;
+    case SpvOpULessThanEqual:       r = invert(s, less_than(s, b, a, 0)); break;
+    case SpvOpSLessThanEqual:       r = invert(s, less_than(s, b, a, 1)); break;
+    case SpvOpUGreaterThanEqual:    r = invert(s, less_than(s, a, b, 0)); break;
+    case SpvOpSGreaterThanEqual:    r = invert(s, less_than(s, a, b, 1)); break;
+    case SpvOpFAdd:                 r = emit(s, IR_FADD, a, b, 0, 0); break;
+    case SpvOpFMul:                 r = emit(s, IR_FMUL, a, b, 0, 0); break;
+    case SpvOpSelect:
+        NEED(6);
+        r = emit(s, IR_SELECT, b, value(s, w[5]), a, 0);
+        break;
+    default:
+        fail(s, "unsupported SPIR-V opcode", op);
+        return;
+    }
+    define(s, w[2], K_VALUE, r);
+#undef NEED
+}
+
+static size_t label_offset(parser *s, uint32_t id)
+{
+    const id_info *i = ref(s, id);
+    if (i->k != K_LABEL) { fail(s, "not a label", id); return s->n; }
+    return (size_t)i->val;
+}
+
+/* At the end of a block: write the incoming value of every phi it feeds. */
+static void feed_phis(parser *s, uint32_t label)
+{
+    for (int i = 0; i < s->phis; i++) {
+        const uint32_t *w = s->w + s->phi[i].at;
+        unsigned len = w[0] >> 16;
+        for (unsigned k = 3; k + 1 < len; k += 2)
+            if (w[k + 1] == label) emit(s, IR_STORE, s->phi[i].var, value(s, w[k]), 0, 0);
+    }
+}
+
+/* The block at this label contains nothing but a branch to target. */
+static int only_branches_to(parser *s, uint32_t label, uint32_t target)
+{
+    size_t at = label_offset(s, label) + 2;
+    return target && at + 1 < s->n && (s->w[at] & 0xFFFF) == SpvOpBranch && s->w[at + 1] == target;
+}
+
+/* Translates blocks from label until control reaches stop (0: until return). */
+static void region(parser *s, uint32_t label, uint32_t stop, uint32_t break_target, uint32_t loop_header)
+{
+    if (++s->depth > 64) { fail(s, "control flow too deep", s->depth); return; }
+    while (!s->failed) {
+        size_t at = label_offset(s, label) + 2;
+        uint32_t merge = 0, continue_target = 0;
+        int next_block = 0;
+
+        while (!s->failed && !next_block) {
+            if (at >= s->n) { fail(s, "block without terminator", label); break; }
+            unsigned op = s->w[at] & 0xFFFF, len = s->w[at] >> 16;
+            const uint32_t *w = s->w + at;
+            if (!len || at + len > s->n) { fail(s, "truncated module", op); break; }
+            at += len;
+            if ((op == SpvOpBranch || op == SpvOpBranchConditional)) feed_phis(s, label);
+
+            if (op == SpvOpLoopMerge && len >= 3 && label != loop_header) {
+                /* the header block: translate the whole loop from here */
+                merge = w[1];
+                continue_target = w[2];
+                emit(s, IR_LOOP, 0, 0, 0, 0);
+                region(s, label, label, merge, label);      /* header .. back edge */
+                (void)continue_target;
+                emit(s, IR_ENDLOOP, 0, 0, 0, 0);
+                label = merge;
+                next_block = 1;
+            } else if (op == SpvOpLoopMerge) {
+                continue;                                   /* already inside it */
+            } else if (op == SpvOpSelectionMerge && len >= 2) {
+                merge = w[1];
+            } else if (op == SpvOpBranch && len >= 2) {
+                if (w[1] == stop) { s->depth--; return; }
+                if (w[1] == break_target) {             /* break inside an if */
+                    emit(s, IR_BREAK_IF, constant(s, ~0u), 0, 0, 0);
+                    s->depth--;
+                    return;
+                }
+                label = w[1];
+                next_block = 1;
+            } else if (op == SpvOpBranchConditional && len >= 4) {
+                int c = value(s, w[1]);
+                uint32_t yes = w[2], no = w[3];
+                if (!merge && no == break_target) {         /* loop condition */
+                    emit(s, IR_BREAK_IF, invert(s, c), 0, 0, 0);
+                    label = yes;
+                } else if (merge && no == merge && only_branches_to(s, yes, break_target)) {
+                    emit(s, IR_BREAK_IF, c, 0, 0, 0);       /* if (c) break; */
+                    label = merge;
+                } else if (merge) {
+                    emit(s, IR_IF, c, 0, 0, 0);
+                    if (yes != merge) region(s, yes, merge, break_target, loop_header);
+                    if (no != merge) {
+                        emit(s, IR_ELSE, 0, 0, 0, 0);
+                        region(s, no, merge, break_target, loop_header);
+                    }
+                    emit(s, IR_ENDIF, 0, 0, 0, 0);
+                    label = merge;
+                } else {
+                    fail(s, "unstructured branch", yes);
+                    break;
+                }
+                if (label == stop) { s->depth--; return; }
+                next_block = 1;
+            } else if (op == SpvOpReturn) {
+                if (stop) fail(s, "return inside control flow", label);
+                s->depth--;
+                return;
+            } else {
+                instruction(s, op, w, len);
+            }
+        }
+    }
+    s->depth--;
+}
+
+/* Declarations: constants, decorations, global variables, labels. Returns the
+ * label of the entry block. */
+static uint32_t declarations(parser *s)
+{
+    uint32_t entry = 0, constants[256];
+    int in_function = 0, functions = 0, nconstants = 0, local_size_ok = 0;
+
+    for (size_t at = 5; at < s->n && !s->failed;) {
+        unsigned op = s->w[at] & 0xFFFF, len = s->w[at] >> 16;
+        const uint32_t *w = s->w + at;
+        if (!len || at + len > s->n) { fail(s, "truncated module", op); break; }
+        if (op == SpvOpExecutionMode && len >= 6 && w[2] == SpvExecutionModeLocalSize)
+            local_size_ok = w[3] == 8 && w[4] == 1 && w[5] == 1;
+        else if (op == SpvOpDecorate && len >= 4 && w[2] == SpvDecorationBinding)
+            ref(s, w[1])->binding = (int)w[3] + 1;                  /* 0: none */
+        else if (op == SpvOpDecorate && len >= 4 && w[2] == SpvDecorationBuiltIn)
+            ref(s, w[1])->builtin = (int)w[3] + 1;
+        else if ((op == SpvOpTypeInt || op == SpvOpTypeFloat) && len >= 3 && w[2] != 32)
+            fail(s, "only 32-bit types", w[2]);
+        else if ((op == SpvOpConstant && len == 4) || ((op == SpvOpConstantTrue || op == SpvOpConstantFalse) && len == 3)) {
+            id_info *i = ref(s, w[2]);
+            i->is_const = 1;
+            i->literal = op == SpvOpConstant ? w[3] : op == SpvOpConstantTrue ? ~0u : 0;
+            if (nconstants < 256) constants[nconstants++] = w[2];
+            else fail(s, "too many constants", 256);
+        } else if (op == SpvOpVariable && len >= 4 && !in_function) {
+            id_info *i = ref(s, w[2]);
+            uint32_t storage = w[3];
+            if (storage == SpvStorageClassInput && i->builtin == SpvBuiltInGlobalInvocationId + 1)
+                i->k = K_ID_VECTOR;
+            else if ((storage == SpvStorageClassUniform || storage == SpvStorageClassStorageBuffer) && i->binding == 1)
+                i->k = K_BUFFER_IN;
+            else if ((storage == SpvStorageClassUniform || storage == SpvStorageClassStorageBuffer) && i->binding == 2)
+                i->k = K_BUFFER_OUT;
+            else
+                fail(s, "unsupported global variable", w[2]);
+        } else if (op == SpvOpFunction) {
+            in_function = 1;
+            if (++functions > 1) fail(s, "only one function", functions);
+        } else if (op == SpvOpFunctionEnd) {
+            in_function = 0;
+        } else if (op == SpvOpLabel && len >= 2) {
+            define(s, w[1], K_LABEL, (int)at);
+            if (!entry) entry = w[1];
+        } else if (op == SpvOpPhi) {
+            if (s->phis < MAX_PHIS) s->phi[s->phis++].at = at;
+            else fail(s, "too many phis", MAX_PHIS);
+        }
+        at += len;
+    }
+    if (!local_size_ok) fail(s, "local size must be 8x1x1", 0);
+    if (!entry) fail(s, "no function", 0);
+    if (s->failed) return 0;
+
+    /* Values that must be visible everywhere come before any control flow. */
+    s->zero = constant(s, 0);
+    s->invocation = emit(s, IR_ID, 0, 0, 0, 0);
+    for (int i = 0; i < nconstants; i++)
+        define(s, constants[i], K_VALUE, constant(s, s->id[constants[i]].literal));
+    for (int i = 0; i < s->phis; i++)
+        s->phi[i].var = emit(s, IR_VAR, s->zero, 0, 0, 0);
+    return entry;
+}
+
+int spirv_to_ir(const uint32_t *words, size_t count, ir_program *out, char *error, size_t error_size)
+{
+    parser *s = calloc(1, sizeof *s);
+    if (!s) return 1;
+    s->w = words;
+    s->n = count;
+    s->p = out;
+    s->error = error;
+    s->error_size = error_size;
+    out->count = 0;
+
+    if (count < 5 || words[0] != SpvMagicNumber) fail(s, "not a SPIR-V module", 0);
+    else if (words[3] > MAX_IDS) fail(s, "too many ids", words[3]);
+    else {
+        s->bound = words[3];
+        uint32_t entry = declarations(s);
+        if (!s->failed) region(s, entry, 0, 0, 0);
+    }
+    int failed = s->failed;
+    free(s);
+    return failed;
+}

@@ -1,0 +1,20 @@
+#version 450
+layout(local_size_x = 8) in;
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+
+/* Steps of the Collatz sequence: a loop whose length differs in every channel. */
+void main()
+{
+    uint n = gl_GlobalInvocationID.x + 1u;
+    uint steps = 0u;
+    while (n != 1u) {
+        if ((n & 1u) == 0u)
+            n = n >> 1;
+        else
+            n = n * 3u + 1u;
+        steps++;
+        if (steps >= 1000u)
+            break;
+    }
+    o[gl_GlobalInvocationID.x] = steps;
+}

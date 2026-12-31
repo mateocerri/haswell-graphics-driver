@@ -21,7 +21,9 @@ static int analyse(const ir_program *p, int last_use[IR_MAX])
     int block[IR_MAX];          /* innermost IF, ELSE or LOOP around each instruction */
     int open[IR_MAX], depth = 0;
 
-    if (p->count < 1 || p->count > IR_MAX || !ir_has_value(p->inst[p->count - 1].op)) return 1;
+    int writes = ir_has_writes(p);
+    if (p->count < 1 || p->count > IR_MAX) return 1;
+    if (!writes && !ir_has_value(p->inst[p->count - 1].op)) return 1;
     for (int n = 0; n < p->count; n++) {
         const ir_inst *i = &p->inst[n];
         const int operand[3] = { i->a, i->b, i->c };
@@ -58,7 +60,7 @@ static int analyse(const ir_program *p, int last_use[IR_MAX])
         if (i->op == IR_IF || i->op == IR_ELSE || i->op == IR_LOOP) open[depth++] = n;
     }
     if (depth) return 1;
-    last_use[p->count - 1] = p->count;          /* the result stays live */
+    if (!writes) last_use[p->count - 1] = p->count;     /* the result stays live */
     return 0;
 }
 
@@ -144,6 +146,12 @@ int gen75_compile(const ir_program *p, uint32_t in_offset, uint32_t out_offset,
             k = op2(k, EU_SHL, 0, TMP1, eu_grf(TMP1), eu_imm(2));
             eu_stateless_read8(k, dst, TMP0); NEXT;
             break;
+        case IR_WRITE:
+            k = op2(k, EU_AND, 0, ADDRESS, a, eu_imm(IR_OUTPUT_DWORDS - 1));
+            k = op2(k, EU_SHL, 0, ADDRESS, eu_grf(ADDRESS), eu_imm(2));
+            k = op2(k, EU_MOV, 0, DATA, b, none);
+            eu_stateless_write8(k, HEADER); NEXT;
+            break;
         case IR_VAR:   k = op2(k, EU_MOV, 0, dst, a, none); break;
         case IR_STORE: k = op2(k, EU_MOV, 0, reg[i->a], b, none); break;
         case IR_IF:
@@ -204,9 +212,11 @@ int gen75_compile(const ir_program *p, uint32_t in_offset, uint32_t out_offset,
     }
 #undef TO
 
-    k = op2(k, EU_SHL, 0, ADDRESS, eu_grf(ID), eu_imm(2));
-    k = op2(k, EU_MOV, 0, DATA, eu_grf(reg[p->count - 1]), none);
-    eu_stateless_write8(k, HEADER);                                                  NEXT;
+    if (!ir_has_writes(p)) {                    /* store the last value */
+        k = op2(k, EU_SHL, 0, ADDRESS, eu_grf(ID), eu_imm(2));
+        k = op2(k, EU_MOV, 0, DATA, eu_grf(reg[p->count - 1]), none);
+        eu_stateless_write8(k, HEADER);                                              NEXT;
+    }
     eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, END, 0, eu_grf(0), none);           NEXT;
     eu_thread_end(k, END);
 #undef NEXT

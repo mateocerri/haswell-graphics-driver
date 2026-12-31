@@ -216,7 +216,7 @@ int main(int argc, char **argv)
         memset(c.out, 0, GROUPS * GEN75_LOCAL_SIZE * 4);
         if (gen75_dispatch(&c, GROUPS, &p)) return 1;       /* stop at the first GPU error */
         for (uint32_t id = 0; id < GROUPS * GEN75_LOCAL_SIZE; id++) {
-            uint32_t want = ir_eval(&p, id, input);
+            uint32_t want = ir_eval(&p, id, input, NULL);
             if (c.out[id] != want && !(is_nan(c.out[id]) && is_nan(want))) {
                 if (failed < 10)
                     printf("seed %u (%d instructions): id %u gave %08X, expected %08X\n",

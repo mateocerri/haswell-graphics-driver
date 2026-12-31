@@ -15,6 +15,7 @@
 #define IR_MAX 128
 #define IR_LOOP_LIMIT 100000    /* interpreter only */
 #define IR_INPUT_DWORDS 256     /* size of the input buffer; a power of two */
+#define IR_OUTPUT_DWORDS 65536  /* size of the output buffer; a power of two */
 
 typedef enum {
     IR_ID,          /* global invocation index */
@@ -33,12 +34,14 @@ typedef enum {
     IR_ELSE, IR_ENDIF,
     IR_LOOP,
     IR_BREAK_IF,    /* leave the innermost loop if a != 0 */
-    IR_ENDLOOP
+    IR_ENDLOOP,
+    IR_WRITE        /* output[a mod IR_OUTPUT_DWORDS] = b; no value */
 } ir_op;
 
 typedef struct { ir_op op; int a, b, c; uint32_t imm; } ir_inst;
 
-/* The result of a program is its last instruction, which must be a value. */
+/* A program without WRITE stores its last instruction, which must then be a
+ * value, at output[invocation id]. */
 typedef struct { ir_inst inst[IR_MAX]; int count; } ir_program;
 
 static inline int ir_has_value(ir_op op) { return op <= IR_VAR; }
@@ -51,6 +54,13 @@ static inline int ir_operands(ir_op op)
     case IR_SELECT: return 3;
     default: return 2;
     }
+}
+
+static inline int ir_has_writes(const ir_program *p)
+{
+    for (int n = 0; n < p->count; n++)
+        if (p->inst[n].op == IR_WRITE) return 1;
+    return 0;
 }
 
 static inline int ir_emit3(ir_program *p, ir_op op, int a, int b, int c, uint32_t imm)
@@ -98,7 +108,8 @@ static inline int ir_block_end(const ir_program *p, int from)
 
 /* Reference interpreter, used to check what the hardware computes. The program
  * must be valid (gen75_compile accepts it). */
-static inline uint32_t ir_eval(const ir_program *p, uint32_t id, const uint32_t *input)
+static inline uint32_t ir_eval(const ir_program *p, uint32_t id, const uint32_t *input,
+                               uint32_t *output)
 {
     uint32_t v[IR_MAX] = { 0 };
     int loop[IR_MAX], depth = 0, iterations = 0;
@@ -124,6 +135,7 @@ static inline uint32_t ir_eval(const ir_program *p, uint32_t id, const uint32_t 
         case IR_FMUL:   v[n] = ir_from_float(ir_to_float(a) * ir_to_float(b)); break;
         case IR_U2F:    v[n] = ir_from_float((float)a); break;
         case IR_LOAD:   v[n] = input[a & (IR_INPUT_DWORDS - 1)]; break;
+        case IR_WRITE:  if (output) output[a & (IR_OUTPUT_DWORDS - 1)] = b; break;
         case IR_VAR:    v[n] = a; break;
         case IR_STORE:  v[i->a] = b; break;
         case IR_IF:

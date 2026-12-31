@@ -17,3 +17,6 @@ docs/process.md
 .codegraph/
 .vs/
 .vscode/
+
+# downloaded dependencies (tools\fetch-deps.ps1)
+third_party/

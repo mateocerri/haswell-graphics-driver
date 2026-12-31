@@ -38,8 +38,36 @@ add_executable(eu_test tests/eu_test.c)
 add_executable(compiler_test tests/compiler_test.c)
 target_link_libraries(compiler_test PRIVATE hsw)
 
+# SPIR-V front end. Its headers and glslang come from tools\fetch-deps.ps1.
+set(DEPS ${CMAKE_SOURCE_DIR}/third_party)
+if(EXISTS ${DEPS}/SPIRV-Headers/include AND EXISTS ${DEPS}/glslang/bin/glslang.exe)
+    set(HAVE_SPIRV TRUE)
+    set(SHADER_DIR ${CMAKE_BINARY_DIR}/shaders)
+    file(MAKE_DIRECTORY ${SHADER_DIR})
+    set(SPIRV_FILES)
+    foreach(name arithmetic collatz primes)
+        set(src ${CMAKE_SOURCE_DIR}/tests/shaders/${name}.comp)
+        add_custom_command(OUTPUT ${SHADER_DIR}/${name}.spv
+            COMMAND ${DEPS}/glslang/bin/glslang.exe -V --quiet ${src} -o ${SHADER_DIR}/${name}.spv
+            DEPENDS ${src} VERBATIM)
+        list(APPEND SPIRV_FILES ${SHADER_DIR}/${name}.spv)
+    endforeach()
+    add_custom_target(shaders DEPENDS ${SPIRV_FILES})
+
+    add_executable(spirv_test tests/spirv_test.c src/compiler/spirv_ir.c)
+    target_include_directories(spirv_test PRIVATE ${DEPS}/SPIRV-Headers/include)
+    target_compile_definitions(spirv_test PRIVATE SHADER_DIR="${SHADER_DIR}")
+    target_link_libraries(spirv_test PRIVATE hsw)
+    add_dependencies(spirv_test shaders)
+else()
+    message(STATUS "SPIR-V front end skipped: run tools/fetch-deps.ps1 to enable it")
+endif()
+
 # ctest runs only what needs no GPU. The GPU tests are run by hand through
 # tools/run-safe.ps1.
 enable_testing()
 add_test(NAME eu_encoding COMMAND eu_test)
 add_test(NAME compiler_offline COMMAND compiler_test 2000)
+if(HAVE_SPIRV)
+    add_test(NAME spirv_shaders COMMAND spirv_test)
+endif()

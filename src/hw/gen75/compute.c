@@ -13,7 +13,7 @@
 #define DESCRIPTOR   0x100u
 #define CURBE_BYTES  0x60u          /* 2 shared registers + local IDs */
 
-#define OUTPUT_BYTES (GEN75_MAX_GROUPS * GEN75_LOCAL_SIZE * 4)
+#define OUTPUT_BYTES (IR_OUTPUT_DWORDS * 4)           /* one per invocation at most */
 #define INPUT_AREA   (OUTPUT_AREA + OUTPUT_BYTES)     /* 1 KB aligned too */
 
 int gen75_compute_init(gen75_compute *c, hsw_device *dev)

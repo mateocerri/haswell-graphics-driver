@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 8) in;
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+
+/* Trial division without a divide instruction; nested loops, writes from
+ * inside an if. */
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    uint composite = 0u;
+    for (uint d = 2u; d * d <= id; d++) {
+        uint m = d * d;
+        while (m < id)
+            m += d;
+        if (m == id) {
+            composite = 1u;
+            break;
+        }
+    }
+    if (id > 1u && composite == 0u)
+        o[id] = 1u;
+    else
+        o[id] = 0u;
+}

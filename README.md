@@ -14,6 +14,8 @@ today:
 - running compute shaders
 - compiling a small integer and float intermediate representation, with branches and loops, to Haswell machine code,
   checked on the GPU against a CPU interpreter
+- translating a subset of SPIR-V compute shaders, written in GLSL, and running them
+  on the GPU (there is no Vulkan API yet)
 
 ## Goal
 
@@ -48,7 +50,8 @@ installs a driver or changes system settings.
 ## Build
 
 Needs Visual Studio 2022 (or Build Tools) with C++ and its CMake tools, and a
-Windows SDK. `build.cmd` configures with CMake, builds and runs the offline tests.
+Windows SDK. For the SPIR-V parts, first run `pwsh -File tools\fetch-deps.ps1`, which
+downloads Khronos headers and `glslang` into `third_party\`. `build.cmd` configures with CMake, builds and runs the offline tests.
 
 ```
 .\build.cmd
@@ -73,6 +76,7 @@ pwsh -File tools\run-safe.ps1 build\draw.exe triangle --submit    # build\triang
 pwsh -File tools\run-safe.ps1 build\draw.exe fill --submit
 pwsh -File tools\run-safe.ps1 build\compute.exe 128 --submit
 pwsh -File tools\run-safe.ps1 build\compiler_test.exe 300 12345 --submit
+pwsh -File tools\run-safe.ps1 build\spirv_test.exe --submit
 ```
 
 Research tools, which replay what Intel's driver does:
@@ -92,7 +96,7 @@ your user name and environment variables.
 ## Layout
 
 - `src/kmt/` kernel interface layer and test programs
-- `src/compiler/` intermediate representation
+- `src/compiler/` intermediate representation and SPIR-V front end
 - `src/hw/gen75/` Haswell commands, instruction encoding, code generation,
   renderer and compute
 - `tests/` `eu_test` and `compiler_test`; `ctest` runs their offline parts

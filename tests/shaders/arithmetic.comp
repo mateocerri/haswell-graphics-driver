@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x = 8) in;
+layout(set = 0, binding = 0) readonly buffer In { uint i[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    uint v = i[id & 255u];
+    int s = int(v) - 1000;
+    uint r = v * 2654435761u + (v >> 7) - id;
+    r ^= s < 0 ? 0x80000000u : 1u;
+    r += (id > 100u && (v & 1u) != 0u) ? 5u : 0u;
+    o[id] = r;
+}
