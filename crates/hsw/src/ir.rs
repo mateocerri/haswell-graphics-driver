@@ -79,6 +79,8 @@ ops! {
     Cmpxchg,
     /// Buffer imm, element a.
     Load,
+    /// Fragment stage: component imm % 4 of texture unit imm / 4 at (a, b).
+    Sample,
     /// A variable, initialised with a.
     Var,
     /// Variable a = b; no value, like all that follow.
@@ -161,6 +163,8 @@ pub struct Program {
     pub local: [u32; 3],
     /// Size of the shared memory in dwords, a power of two or 0.
     pub shared: u32,
+    /// The binding of each texture unit sampled.
+    pub textures: Vec<u32>,
 }
 
 impl Program {
@@ -235,6 +239,67 @@ fn atomic(op: u32, old: u32, value: u32) -> u32 {
     }
 }
 
+/// Texture units a program may sample.
+pub const MAX_TEXTURES: usize = 16;
+
+/// How a coordinate outside 0 to 1 is brought back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Address {
+    #[default]
+    Repeat,
+    Mirror,
+    Clamp,
+}
+
+/// A texture and how it is sampled, for the interpreter.
+#[derive(Clone, Default, Debug)]
+pub struct Texture {
+    pub width: u32,
+    pub height: u32,
+    pub texels: Vec<[f32; 4]>,
+    pub linear: bool,
+    pub address: [Address; 2],
+}
+
+impl Texture {
+    fn texel(&self, x: i64, y: i64) -> [f32; 4] {
+        let wrap = |v: i64, size: u32, mode: Address| {
+            let size = i64::from(size.max(1));
+            match mode {
+                Address::Repeat => v.rem_euclid(size),
+                Address::Mirror => {
+                    let v = v.rem_euclid(2 * size);
+                    v.min(2 * size - 1 - v)
+                }
+                Address::Clamp => v.clamp(0, size - 1),
+            }
+        };
+        let x = wrap(x, self.width, self.address[0]);
+        let y = wrap(y, self.height, self.address[1]);
+        let at = y * i64::from(self.width) + x;
+        self.texels.get(at as usize).copied().unwrap_or_default()
+    }
+
+    /// The colour at normalized coordinates, with one filter for both
+    /// directions: the level of detail is not known here.
+    pub fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+        let (x, y) = (u * self.width as f32, v * self.height as f32);
+        if !self.linear {
+            return self.texel(x.floor() as i64, y.floor() as i64);
+        }
+        let (x, y) = (x - 0.5, y - 0.5);
+        let (fx, fy) = (x - x.floor(), y - y.floor());
+        let (x, y) = (x.floor() as i64, y.floor() as i64);
+        let corners = [
+            (self.texel(x, y), (1.0 - fx) * (1.0 - fy)),
+            (self.texel(x + 1, y), fx * (1.0 - fy)),
+            (self.texel(x, y + 1), (1.0 - fx) * fy),
+            (self.texel(x + 1, y + 1), fx * fy),
+        ];
+        [0, 1, 2, 3].map(|c| corners.iter().map(|(color, w)| color[c] * w).sum())
+    }
+}
+
 /// The buffers a program runs on; an absent one reads as zero.
 #[derive(Default)]
 pub struct Memory<'a> {
@@ -243,6 +308,8 @@ pub struct Memory<'a> {
     /// wrote to each output slot.
     pub inputs: &'a [u32],
     pub outputs: [u32; 4 * MAX_SLOTS],
+    /// By texture unit.
+    pub textures: &'a [Texture],
 }
 
 impl<'a> Memory<'a> {
@@ -361,6 +428,12 @@ impl Invocation {
                 Op::Cos => Some(from_float(x.cos())),
                 Op::Pow => Some(from_float(x.powf(y))),
                 Op::Load => Some(element(memory, shared, i.imm as usize, a).map_or(0, |e| *e)),
+                Op::Sample => Some(
+                    memory
+                        .textures
+                        .get(i.imm as usize / 4)
+                        .map_or(0, |t| from_float(t.sample(x, y)[i.imm as usize % 4])),
+                ),
                 Op::Atomic | Op::Cmpxchg => {
                     let slot = (i.imm & 0xFF) as usize;
                     Some(element(memory, shared, slot, a).map_or(0, |e| {

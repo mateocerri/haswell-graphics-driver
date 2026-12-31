@@ -1299,3 +1299,52 @@ pub struct CommandBufferInheritanceInfo {
 const _: () = {
     assert!(size_of::<CommandBufferInheritanceInfo>() == 56);
 };
+
+#[repr(C)]
+pub struct SamplerCreateInfo {
+    pub s_type: u32,
+    pub next: *const c_void,
+    pub flags: u32,
+    pub mag_filter: u32,
+    pub min_filter: u32,
+    pub mipmap_mode: u32,
+    pub address_mode_u: u32,
+    pub address_mode_v: u32,
+    pub address_mode_w: u32,
+    pub mip_lod_bias: f32,
+    pub anisotropy_enable: u32,
+    pub max_anisotropy: f32,
+    pub compare_enable: u32,
+    pub compare_op: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub border_color: u32,
+    pub unnormalized_coordinates: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DescriptorImageInfo {
+    pub sampler: u64,
+    pub image_view: u64,
+    pub image_layout: u32,
+}
+
+const _: () = {
+    assert!(size_of::<SamplerCreateInfo>() == 80);
+    assert!(size_of::<DescriptorImageInfo>() == 24);
+};
+
+pub const DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: u32 = 1;
+pub const FORMAT_FEATURE_SAMPLED_IMAGE_BIT: u32 = 0x1;
+pub const FORMAT_FEATURE_BLIT_SRC_BIT: u32 = 0x400;
+pub const FORMAT_FEATURE_BLIT_DST_BIT: u32 = 0x800;
+pub const FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT: u32 = 0x1000;
+pub type PfnCreateSampler = unsafe extern "system" fn(
+    *mut c_void,
+    *const SamplerCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> Result;
+
+pub const IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 2;

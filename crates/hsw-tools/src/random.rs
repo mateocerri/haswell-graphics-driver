@@ -99,6 +99,10 @@ impl Generator<'_> {
         use Op::*;
         let choices = Var as u32 - Const as u32 + 1;
         let mut op = Op::ALL[(Const as u32 + self.rng.below(choices)) as usize];
+        // compute shaders cannot sample: the texture test covers that
+        if op == Sample {
+            op = Load;
+        }
         let (mut a, mut b, mut c, mut float, mut imm) = (0, 0, 0, false, 0);
         match op {
             Const => {

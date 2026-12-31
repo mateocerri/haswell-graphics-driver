@@ -282,6 +282,8 @@ functions! {
     cmd_end_render_pass = c"vkCmdEndRenderPass" : PfnCmdEndRenderPass,
     cmd_bind_vertex_buffers = c"vkCmdBindVertexBuffers" : PfnCmdBindVertexBuffers,
     cmd_draw = c"vkCmdDraw" : PfnCmdDraw,
+    create_sampler = c"vkCreateSampler" : PfnCreateSampler,
+    destroy_sampler = c"vkDestroySampler" : PfnDestroyEvent,
     cmd_draw_indirect = c"vkCmdDrawIndirect" : PfnCmdDrawIndirect,
     cmd_draw_indexed_indirect = c"vkCmdDrawIndexedIndirect" : PfnCmdDrawIndirect,
     cmd_execute_commands = c"vkCmdExecuteCommands" : PfnCmdExecuteCommands,
@@ -323,6 +325,8 @@ macro_rules! check {
 
 #[path = "../vulkan_graphics.rs"]
 mod graphics;
+#[path = "../vulkan_textures.rs"]
+mod textures;
 #[path = "../vulkan_transfers.rs"]
 mod transfers;
 
@@ -1514,6 +1518,8 @@ fn test_lifetimes(
         if round % 4 == 0 {
             let variant = graphics::VARIANTS[round as usize / 4 % graphics::VARIANTS.len()];
             wrong += i32::from(graphics::round(&gpu, queue, command_pool, variant, 997)? != 0);
+            let n = round as usize / 4;
+            wrong += i32::from(textures::recycle(&gpu, queue, command_pool, n)? != 0);
         }
     }
     let end = holdings();
@@ -1914,6 +1920,7 @@ fn run(args: &[String]) -> Result<i32, i32> {
         failed |= i32::from(wrong != 0);
     }
 
+    failed |= i32::from(textures::run(&gpu, queue, command_pool)?);
     failed |= i32::from(transfers::run(&gpu, queue, command_pool)?);
     failed |= i32::from(transfers::fragmentation(&gpu)?);
 

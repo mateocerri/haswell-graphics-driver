@@ -220,6 +220,16 @@ fn buffer_with(gpu: &Gpu, words: &[u32]) -> Result<Buffer, i32> {
 
 /// An image of the target's size with memory of its own, and a view of it.
 pub fn make_image(gpu: &Gpu, format: u32, usage: u32) -> Result<(u64, u64, u64), i32> {
+    make_image_of(gpu, format, usage, SIZE)
+}
+
+/// As `make_image`, a square of the given side.
+pub fn make_image_of(
+    gpu: &Gpu,
+    format: u32,
+    usage: u32,
+    side: u32,
+) -> Result<(u64, u64, u64), i32> {
     let f = &gpu.f;
     let device = gpu.device;
     let image_info = vk::ImageCreateInfo {
@@ -229,8 +239,8 @@ pub fn make_image(gpu: &Gpu, format: u32, usage: u32) -> Result<(u64, u64, u64),
         image_type: vk::IMAGE_TYPE_2D,
         format,
         extent: vk::Extent3D {
-            width: SIZE,
-            height: SIZE,
+            width: side,
+            height: side,
             depth: 1,
         },
         mip_levels: 1,

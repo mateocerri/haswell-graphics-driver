@@ -1,7 +1,7 @@
 //! Arithmetic, logic, composites, matrices and the GLSL.std.450 instructions.
 
 use super::numbers::{glsl, op};
-use super::{MAX_FLAT, Result, Translator, unsupported};
+use super::{Kind, MAX_FLAT, Result, Translator, unsupported};
 use crate::ir::Op;
 
 impl Translator<'_> {
@@ -26,6 +26,7 @@ impl Translator<'_> {
             op::LOAD => self.load(w),
             op::STORE => self.store(w),
             op::EXT_INST => self.extended(w),
+            op::IMAGE_SAMPLE_IMPLICIT_LOD => self.sample(w),
             _ => {
                 if self.composite(opcode, w)? || self.matrix(opcode, w)? {
                     return Ok(());
@@ -42,6 +43,27 @@ impl Translator<'_> {
                 self.define_value(w[2], r)
             }
         }
+    }
+
+    /// `texture(sampler2D, vec2)`: [op, type, result, image, coordinate].
+    fn sample(&mut self, w: &[u32]) -> Result {
+        // no bias or offset operands
+        if w.len() != 5 {
+            return unsupported("unsupported image operands", w[0] >> 16);
+        }
+        let Kind::Texture(unit) = self.id(w[3])?.kind else {
+            return unsupported("unsupported sampled image", w[3]);
+        };
+        let Kind::Value(at) = &self.id(w[4])?.kind else {
+            return unsupported("unsupported texture coordinate", w[4]);
+        };
+        let &[u, v] = at.as_slice() else {
+            return unsupported("unsupported texture coordinate", w[4]);
+        };
+        let r = (0..4)
+            .map(|c| self.emit(Op::Sample, u, v, 0, unit * 4 + c))
+            .collect();
+        self.define_value(w[2], r)
     }
 
     /// Signed comparison is unsigned comparison with the sign bits flipped.

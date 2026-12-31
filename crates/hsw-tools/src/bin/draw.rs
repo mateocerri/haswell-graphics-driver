@@ -333,6 +333,7 @@ fn direct_test(dev: &mut Device, vertex: &Program, pixel: &Program) -> Result<i3
     three_d.draw(
         dev,
         &Draw {
+            textures: &[],
             target: Target {
                 address: IMAGE_VA,
                 width: W,

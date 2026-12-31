@@ -15,6 +15,7 @@
 #![allow(linker_messages)]
 
 mod graphics;
+mod sampler;
 mod stubs;
 mod transfer;
 pub mod vk;
@@ -30,6 +31,7 @@ use hsw::gen75::compute::Compute;
 use hsw::gen75::render::{Draw, Pipeline3d};
 use hsw::ir::{self, Op, Program, Stage};
 use hsw::kmt;
+use sampler::*;
 use stubs::*;
 use transfer::*;
 
@@ -208,6 +210,8 @@ struct Shader {
     words: Vec<u32>,
 }
 
+// each one is already on the heap, behind its handle
+#[allow(clippy::large_enum_variant)]
 enum Pipeline {
     Compute(ComputePipeline),
     Graphics(graphics::GraphicsPipeline),
@@ -229,6 +233,9 @@ struct Binding {
     buffer: *const Buffer,
     offset: u64,
     range: u64,
+    /// Of a combined image sampler.
+    view: *const graphics::View,
+    sampler: *const hsw::gen75::render::Sampler,
 }
 
 struct Set {
@@ -518,11 +525,14 @@ unsafe extern "system" fn get_format_properties(
     // linear tiling, optimal tiling, buffers
     let attachment = vk::FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
     let vertex = vk::FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+    let color = attachment
+        | vk::FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+        | vk::FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+        | vk::FORMAT_FEATURE_BLIT_SRC_BIT
+        | vk::FORMAT_FEATURE_BLIT_DST_BIT;
     out.write(match format {
-        vk::FORMAT_R8G8B8A8_UNORM | vk::FORMAT_R32G32B32A32_SFLOAT => {
-            [attachment, attachment, vertex]
-        }
-        vk::FORMAT_B8G8R8A8_UNORM => [attachment, attachment, 0],
+        vk::FORMAT_R8G8B8A8_UNORM | vk::FORMAT_R32G32B32A32_SFLOAT => [color, color, vertex],
+        vk::FORMAT_B8G8R8A8_UNORM => [color, color, 0],
         vk::FORMAT_R32_SFLOAT | vk::FORMAT_R32G32_SFLOAT | vk::FORMAT_R32G32B32_SFLOAT => {
             [0, 0, vertex]
         }
@@ -730,11 +740,16 @@ unsafe extern "system" fn create_descriptor_set_layout(
     out: *mut u64,
 ) -> vk::Result {
     for b in slice((*info).bindings, (*info).binding_count) {
+        let sampled = b.descriptor_type == vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         if b.binding as usize >= BINDINGS
             || b.descriptor_count != 1
+            // samplers fixed in the layout are not implemented
+            || sampled && !b.immutable_samplers.is_null()
             || !matches!(
                 b.descriptor_type,
-                vk::DESCRIPTOR_TYPE_STORAGE_BUFFER | vk::DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                    | vk::DESCRIPTOR_TYPE_STORAGE_BUFFER
+                    | vk::DESCRIPTOR_TYPE_UNIFORM_BUFFER
             )
         {
             return vk::ERROR_FEATURE_NOT_PRESENT;
@@ -877,6 +892,8 @@ unsafe extern "system" fn allocate_descriptor_sets(
             buffer: ptr::null(),
             offset: 0,
             range: 0,
+            view: ptr::null(),
+            sampler: ptr::null(),
         };
         let mut set = Box::new(Set {
             bindings: [unbound; BINDINGS],
@@ -914,14 +931,20 @@ unsafe extern "system" fn update_descriptor_sets(
 ) {
     for write in slice(writes, count) {
         let set: &mut Set = object(write.dst_set);
-        let infos = slice(write.buffer_info, write.descriptor_count);
         let targets = set.bindings.iter_mut().skip(write.dst_binding as usize);
+        if write.descriptor_type == vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER {
+            let images = write.image_info.cast::<vk::DescriptorImageInfo>();
+            for (target, info) in targets.zip(slice(images, write.descriptor_count)) {
+                target.view = info.image_view as *const graphics::View;
+                target.sampler = info.sampler as *const _;
+            }
+            continue;
+        }
+        let infos = slice(write.buffer_info, write.descriptor_count);
         for (target, info) in targets.zip(infos) {
-            *target = Binding {
-                buffer: info.buffer as *const Buffer,
-                offset: info.offset,
-                range: info.range,
-            };
+            target.buffer = info.buffer as *const Buffer;
+            target.offset = info.offset;
+            target.range = info.range;
         }
     }
 }
@@ -1375,8 +1398,8 @@ fn find(name: &[u8]) -> *const c_void {
         b"vkCmdWaitEvents" => cmd_wait_events,
         b"vkCreateSemaphore" => create_semaphore,
         b"vkDestroySemaphore" => destroy_nothing,
-        b"vkCreateSampler" => create_unused,
-        b"vkDestroySampler" => destroy_nothing,
+        b"vkCreateSampler" => create_sampler,
+        b"vkDestroySampler" => destroy_sampler,
         b"vkCreateBufferView" => create_unused,
         b"vkDestroyBufferView" => destroy_nothing,
         b"vkCreatePipelineCache" => create_pipeline_cache,

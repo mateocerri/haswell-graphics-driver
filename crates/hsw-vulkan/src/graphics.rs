@@ -10,6 +10,7 @@ use hsw::gen75::render::{
     Indices, Scissor, State, Target, Topology, VertexBinding, Viewport,
 };
 
+use super::sampler;
 use super::*;
 
 /// Vertex buffer binding numbers.
@@ -43,7 +44,7 @@ impl Image {
             .then(|| memory.bytes.as_ptr().add(self.offset as usize))
     }
 
-    unsafe fn address(&self) -> Option<u32> {
+    pub unsafe fn address(&self) -> Option<u32> {
         self.pixels()?;
         Some((self.memory.as_ref()?.bytes.address() + self.offset) as u32)
     }
@@ -60,7 +61,7 @@ impl Image {
 }
 
 pub(super) struct View {
-    image: *const Image,
+    pub image: *const Image,
 }
 
 /// Where each subpass's attachments are among the framebuffer's, and which of
@@ -261,7 +262,11 @@ pub(super) unsafe extern "system" fn get_image_memory_requirements(
     out: *mut vk::MemoryRequirements,
 ) {
     out.write(vk::MemoryRequirements {
-        size: object::<Image>(image).size().next_multiple_of(PAGE_BYTES),
+        // the sampler may read past the last row: leave room for it
+        size: {
+            let i: &Image = object(image);
+            (i.size() + 2 * u64::from(i.pitch)).next_multiple_of(PAGE_BYTES)
+        },
         alignment: PAGE_BYTES,
         memory_type_bits: 1,
     });
@@ -516,6 +521,9 @@ unsafe fn stage(
             Op::Load if (i.imm as usize) < BINDINGS => uses |= 1 << i.imm,
             _ => {}
         }
+    }
+    if program.textures.iter().any(|&b| b as usize >= BINDINGS) {
+        return Err("texture binding out of range".into());
     }
     // where the buffers are is only known at the draw
     let anywhere: Buffers = [codegen::Buffer {
@@ -1151,6 +1159,11 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
             };
             let (_, vertex, pixel) = &kernels[at];
             let image = bound.attachments.color.as_ref()?;
+            let mut textures = Vec::new();
+            for &binding in &pipeline.pixel.textures {
+                let at = &bound.set.as_ref()?.bindings[binding as usize];
+                textures.push(sampler::sampled(at.view, at.sampler)?);
+            }
             // the bindings the pipeline reads, numbered from 0
             let mut bindings = Vec::new();
             let mut numbers = [None; VERTEX_BINDINGS];
@@ -1179,6 +1192,7 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 attributes: &attributes,
                 vertex,
                 pixel,
+                textures: &textures,
                 locations: pipeline.locations,
                 viewport: pipeline.viewport.or(bound.viewport)?,
                 scissor: pipeline.scissor.or(bound.scissor)?,

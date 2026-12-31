@@ -19,6 +19,9 @@ pub mod op {
     pub const ENTRY_POINT: u32 = 15;
     pub const EXECUTION_MODE: u32 = 16;
     pub const TYPE_BOOL: u32 = 20;
+    pub const TYPE_IMAGE: u32 = 25;
+    pub const TYPE_SAMPLED_IMAGE: u32 = 27;
+    pub const IMAGE_SAMPLE_IMPLICIT_LOD: u32 = 87;
     pub const TYPE_INT: u32 = 21;
     pub const TYPE_FLOAT: u32 = 22;
     pub const TYPE_VECTOR: u32 = 23;
@@ -232,6 +235,8 @@ pub const BUILT_IN_VERTEX_INDEX: u32 = 42;
 pub const BUILT_IN_INSTANCE_INDEX: u32 = 43;
 pub const EXECUTION_MODEL_COMPUTE: u32 = 5;
 pub const STORAGE_CLASS_OUTPUT: u32 = 3;
+/// OpTypeImage's Dim2D.
+pub const DIM_2D: u32 = 1;
 pub const DECORATION_ARRAY_STRIDE: u32 = 6;
 pub const DECORATION_BINDING: u32 = 33;
 pub const DECORATION_BUILT_IN: u32 = 11;
@@ -242,6 +247,7 @@ pub const DECORATION_ROW_MAJOR: u32 = 4;
 pub const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
 pub const MEMORY_SEMANTICS_UNIFORM_MEMORY_MASK: u32 = 64;
 pub const SCOPE_WORKGROUP: u32 = 2;
+pub const STORAGE_CLASS_UNIFORM_CONSTANT: u32 = 0;
 pub const STORAGE_CLASS_INPUT: u32 = 1;
 pub const STORAGE_CLASS_PRIVATE: u32 = 6;
 pub const STORAGE_CLASS_PUSH_CONSTANT: u32 = 9;

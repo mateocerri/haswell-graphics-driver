@@ -16,6 +16,8 @@
  *                                       an index buffer and two instances
  *        capture.exe drawstate2         the same with every one of those set otherwise
  *        capture.exe drawids            vertex and instance numbers, a per-instance input
+ *        capture.exe drawsampler        drawtex with other filters and address modes
+ *        capture.exe drawsampler2       drawtex sampling through two samplers
  * The draw modes write each submission to its own captures\<mode>_<n>. */
 #include <windows.h>
 #include <stdio.h>
@@ -409,11 +411,15 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         "struct V { float4 position : SV_Position; float4 color : COLOR; float2 uv : TEXCOORD; };\n"
         "V vs(float2 position : POSITION, float4 color : COLOR, float2 uv : TEXCOORD)\n"
         "{ V v; v.position = float4(position, 0.5, 1); v.color = color; v.uv = uv; return v; }\n"
-        "Texture2D t : register(t0); SamplerState s : register(s0);\n"
+        "Texture2D t : register(t0); SamplerState s : register(s0); SamplerState s1 : register(s1);\n"
         "float4 ps(V v) : SV_Target\n"
         "{\n"
         "#ifdef TEXTURED\n"
+        "#ifdef TWO"
+        "\n  return t.Sample(s, v.uv) * t.Sample(s1, v.uv) * v.color;\n"
+        "#else\n"
         "  return t.Sample(s, v.uv) * v.color;\n"
+        "#endif\n"
         "#else\n"
         "  return v.color;\n"
         "#endif\n"
@@ -424,7 +430,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         "     uint vertex : SV_VertexID, uint instance : SV_InstanceID)\n"
         "{ V v; v.position = float4(position + shift, 0.5, 1); v.color = color * (vertex + 1) * (instance + 1);\n"
         "  v.uv = uv; return v; }\n";
-    const D3D_SHADER_MACRO macros[] = { { "TEXTURED", "1" }, { NULL, NULL } };
+    const D3D_SHADER_MACRO macros[] = { { "TEXTURED", "1" }, { state == 5 ? "TWO" : "ONE", "1" }, { NULL, NULL } };
     ID3DBlob *vs, *ps, *rsb, *err = NULL;
     const char *vs_source = state == 3 ? ids_hlsl : hlsl;
     CHECK(D3DCompile(vs_source, strlen(vs_source), NULL, NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, &err));
@@ -439,8 +445,17 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
     sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    if (state == 4) {
+        sampler.Filter = D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT;
+        sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+    }
     sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    D3D12_ROOT_SIGNATURE_DESC rsd = { textured ? 1u : 0u, &param, textured ? 1u : 0u, &sampler,
+    D3D12_STATIC_SAMPLER_DESC samplers[2] = { sampler, sampler };
+    samplers[1].ShaderRegister = 1;
+    samplers[1].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    samplers[1].AddressU = samplers[1].AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    D3D12_ROOT_SIGNATURE_DESC rsd = { textured ? 1u : 0u, &param, textured ? (state == 5 ? 2u : 1u) : 0u, samplers,
                                       D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
     ID3D12RootSignature *rs;
     CHECK(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &err));
@@ -585,7 +600,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         D3D12_VERTEX_BUFFER_VIEW shifts = { vb->GetGPUVirtualAddress(), 32, 8 };
         cl->IASetVertexBuffers(1, 1, &shifts);
         cl->DrawInstanced(3, 4, 0, 0);
-    } else if (state) {
+    } else if (state && state < 4) {
         cl->IASetIndexBuffer(&indices);
         if (state == 1) cl->DrawIndexedInstanced(3, 2, 0, 0, 0);
         else cl->DrawIndexedInstanced(3, 1, 0, 0, 5);
@@ -610,7 +625,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
 int main(int argc, char **argv)
 {
     int is_compute = argc > 1 && !strcmp(argv[1], "compute");
-    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : 0;
+    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : 0;
     int is_draw = state || (argc > 1 && (!strcmp(argv[1], "draw") || !strcmp(argv[1], "drawtex")));
     if (is_draw) out_mode = argv[1];
     UINT64 bytes = argc > 1 && !is_compute && !is_draw ? strtoull(argv[1], NULL, 0) : 4096;
@@ -630,7 +645,7 @@ int main(int argc, char **argv)
     CHECK(d->CreateCommandList(0, qd.Type, ca, NULL, IID_PPV_ARGS(&cl)));
     CHECK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)));
 
-    if (is_draw) return draw(d, q, ca, cl, f, !strcmp(argv[1], "drawtex"), state);
+    if (is_draw) return draw(d, q, ca, cl, f, !strcmp(argv[1], "drawtex") || state >= 4, state);
     if (is_compute) return compute(d, q, ca, cl, f, argc > 2 && !strcmp(argv[2], "branch"),
                                   argc > 2 && !strcmp(argv[2], "group"),
                                   argc > 2 && !strcmp(argv[2], "math") ? 8 :

@@ -14,8 +14,8 @@ pub(super) unsafe extern "system" fn create_semaphore(
     vk::SUCCESS
 }
 
-/// A sampler or a view of a buffer: nothing can read through one yet, and a
-/// pipeline that tries fails to build.
+/// A view of a buffer: nothing can read through one yet, and a pipeline that
+/// tries fails to build.
 pub(super) unsafe extern "system" fn create_unused(
     _: DeviceHandle,
     _: *const c_void,

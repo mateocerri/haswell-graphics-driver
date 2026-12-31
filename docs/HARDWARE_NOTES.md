@@ -95,7 +95,16 @@ buffers are mapped below that.
   table entry is an offset from the surface state base that reaches far beyond it.
 - A third vertex attribute arrives in planes g8 and g9, and `3DSTATE_SBE` dword 1
   grows to `0x00C01010`.
-
+- With several samplers Intel does not use the descriptor's sampler number: it
+  sets header dword 3 to that sampler's own state, 32-byte aligned, before each
+  `sample`, and keeps the descriptor.
+- `SAMPLER_STATE` dword 0: bit 14 linear minification, bit 17 linear
+  magnification, bits 20-21 the mip filter (1 nearest, 3 linear). Dword 3: bits
+  6-8 the U address mode and 3-5 the V one (0 wrap, 1 mirror, 2 clamp), with
+  `0x0007E000` for address rounding.
+- A sampled surface is described like a render target
+  (`0x2001_0000 | format << 18`). The driver leaves two rows of room after an
+  image, as the sampler may read past the last one.
 ## Single program flow
 
 Bit 31 of `3DSTATE_PS` dword 2 makes a thread's channels follow one instruction

@@ -53,6 +53,8 @@ enum Kind {
     },
     /// A global block in this IR buffer.
     Buffer(u32),
+    /// A sampled image, or its variable; the texture unit.
+    Texture(u32),
     /// An invocation id vector; the `Op::Id` component of x.
     IdVector(u32),
     LocalIndex,
@@ -388,6 +390,8 @@ impl<'w> Translator<'w> {
                 op::TYPE_INT
                 | op::TYPE_FLOAT
                 | op::TYPE_BOOL
+                | op::TYPE_IMAGE
+                | op::TYPE_SAMPLED_IMAGE
                 | op::TYPE_STRUCT
                 | op::TYPE_RUNTIME_ARRAY
                 | op::TYPE_VECTOR
@@ -502,6 +506,18 @@ impl<'w> Translator<'w> {
                         {
                             binding.map(Kind::Buffer)
                         }
+                        (STORAGE_CLASS_UNIFORM_CONSTANT, _)
+                            if fragment && self.sampled_2d(pointee) =>
+                        {
+                            let Some(binding) = binding else {
+                                return unsupported("texture without a binding", w[2]);
+                            };
+                            if self.p.textures.len() == ir::MAX_TEXTURES {
+                                return unsupported("too many textures", w[2]);
+                            }
+                            self.p.textures.push(binding);
+                            Some(Kind::Texture(self.p.textures.len() as u32 - 1))
+                        }
                         (STORAGE_CLASS_PUSH_CONSTANT, _) => {
                             Some(Kind::Buffer(ir::PUSH_BUFFER as u32))
                         }
@@ -586,6 +602,20 @@ impl<'w> Translator<'w> {
             self.too_long()?;
         }
         Ok(entry)
+    }
+
+    /// Whether a type is a sampled image this can sample: two-dimensional, not
+    /// an array, one sample per texel, not a depth comparison.
+    fn sampled_2d(&self, ty: u32) -> bool {
+        let words = |ty: u32| {
+            let def = self.id(ty).ok().and_then(|id| id.def);
+            def.and_then(|at| self.instruction_at(at).ok())
+        };
+        let Some(&[first, _, image]) = words(ty) else {
+            return false;
+        };
+        first & 0xFFFF == op::TYPE_SAMPLED_IMAGE
+            && matches!(words(image), Some(&[_, _, _, DIM_2D, depth, 0, 0, ..]) if depth != 1)
     }
 
     /// The value of an OpSpecConstantOp: [type, result, opcode, operands].

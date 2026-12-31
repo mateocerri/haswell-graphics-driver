@@ -40,6 +40,8 @@ const LOCAL: u32 = 3;
 const END: u32 = 127;
 const LAST: u32 = 126;
 const COLOUR: u32 = 124;
+/// Texture unit 0 in the binding table of a pixel kernel.
+const TEXTURE_ENTRY: u32 = 2;
 /// Plane coefficients of location 0 in a fragment thread.
 const PLANES: u32 = 4;
 const BARYCENTRICS: u32 = 2;
@@ -396,6 +398,14 @@ fn attempt(
         r.last = urb - 1;
     }
     let (w, exec) = (r.w, r.exec);
+    // a sample's message (header, u, v) and the four registers it returns
+    let samples = p.inst.iter().any(|i| i.op == Op::Sample);
+    let message = if samples {
+        r.last -= 7;
+        r.last + 1
+    } else {
+        0
+    };
     if let Some(registers) = registers {
         r.last = r.last.min(r.first + registers * w - 1);
     }
@@ -626,6 +636,37 @@ fn attempt(
                 };
                 e.code.push(eu::math(function, exec, 0, eu::F, dst, a, b));
             }
+            Op::Sample => {
+                let (unit, component) = (i.imm / 4, i.imm % 4);
+                // the four components of one sample follow each other, and
+                // one message brings them all
+                let asked = n > 0 && {
+                    let last = p.inst[n - 1];
+                    last.op == Op::Sample && (last.a, last.b, last.imm / 4) == (i.a, i.b, unit)
+                };
+                if !asked {
+                    // the thread's header, dword 3 pointing at this unit's
+                    // sampler state
+                    e.mov_all(eu::SIMD8, message, 0, Src::Grf(0));
+                    e.mov_all(eu::SIMD1, message, 2, Src::Imm(0));
+                    if unit > 0 {
+                        e.code.push(eu::alu(
+                            eu::ADD,
+                            eu::SIMD1,
+                            eu::ALL_CHANNELS,
+                            (message, 3),
+                            Src::Scalar(0, 3),
+                            Src::Imm(32 * unit),
+                        ));
+                    }
+                    e.op(eu::MOV, 0, message + 1, a, Src::None);
+                    e.op(eu::MOV, 0, message + 2, b, Src::None);
+                    e.code
+                        .push(eu::sample8_2d(message + 3, message, TEXTURE_ENTRY + unit));
+                }
+                let from = Src::Grf(message + 3 + component);
+                e.op(eu::MOV, 0, dst, from, Src::None);
+            }
             Op::Load | Op::Write | Op::Atomic | Op::Cmpxchg => {
                 let atomic = matches!(i.op, Op::Atomic | Op::Cmpxchg);
                 let slot = if atomic { i.imm & 0xFF } else { i.imm } as usize;
@@ -784,8 +825,15 @@ pub fn compile_limited(
     let last_use = analyse(p).ok_or(Error::Invalid)?;
     let foreign = p.inst.iter().any(|i| match p.stage {
         Stage::Compute => matches!(i.op, Op::Input | Op::Output),
-        Stage::Fragment | Stage::Vertex => matches!(i.op, Op::Id | Op::Barrier | Op::Fence),
+        Stage::Fragment => matches!(i.op, Op::Id | Op::Barrier | Op::Fence),
+        Stage::Vertex => matches!(i.op, Op::Id | Op::Barrier | Op::Fence | Op::Sample),
     });
+    let textured = |i: &ir::Inst| {
+        i.op == Op::Sample && (p.stage != Stage::Fragment || i.imm / 4 >= ir::MAX_TEXTURES as u32)
+    };
+    if p.inst.iter().any(textured) {
+        return Err(Error::Invalid);
+    }
     let outputs = match p.stage {
         Stage::Vertex => 4 * ir::MAX_SLOTS as u32,
         _ => 4,

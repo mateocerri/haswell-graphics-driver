@@ -26,12 +26,14 @@ const SCISSOR: u32 = 0x000;
 const SF_CLIP_VP: u32 = 0x040;
 const CC_VP: u32 = 0x080;
 const DEPTH_STENCIL: u32 = 0x0C0;
-const SAMPLER: u32 = 0x0E0;
+/// The sampler states, 32 bytes apart, one for each texture unit.
+const SAMPLER: u32 = 0x200;
 const BLEND: u32 = 0x100;
 const COLOR_CALC: u32 = 0x140;
 
-const SURFACE_STATE: u32 = 0x40; // offset in the surface area
-const TEXTURE_STATE: u32 = 0x60;
+// offsets in the surface area, after the binding table
+const SURFACE_STATE: u32 = 0x80;
+const TEXTURE_STATE: u32 = 0xA0; // and 32 bytes on for each unit after the first
 /// The widest and tallest texture `TEXTURE_AREA` holds.
 pub const MAX_TEXTURE: u32 = 64;
 /// SURFACE_STATE dword 0: a linear 2D image of R8G8B8A8_UNORM, to be sampled.
@@ -76,6 +78,46 @@ pub struct Texture<'t> {
     pub filter: Filter,
 }
 
+/// How a `Draw` samples one texture: a linear 2D image with one level.
+#[derive(Clone, Copy, Debug)]
+pub struct Sampled {
+    pub address: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub format: Format,
+    pub sampler: Sampler,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sampler {
+    pub min_linear: bool,
+    pub mag_linear: bool,
+    pub address: [ir::Address; 2],
+}
+
+impl Sampler {
+    /// SAMPLER_STATE, as captured from Intel's driver: the filters, then the
+    /// address modes among the rounding bits.
+    fn words(self) -> [u32; 4] {
+        let mode = |a| match a {
+            ir::Address::Repeat => 0,
+            ir::Address::Mirror => 1,
+            ir::Address::Clamp => 2,
+        };
+        let [u, v] = self.address.map(mode);
+        let filters = (u32::from(self.min_linear) << 14) | (u32::from(self.mag_linear) << 17);
+        // nearest mip level: there is only one
+        [
+            0x0010_0001 | filters,
+            0x000E_0003,
+            0,
+            // round addresses, as captured with every filter
+            0x0007_E000 | (u << 6) | (v << 3),
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Topology {
     /// three vertices per triangle
@@ -112,7 +154,9 @@ pub struct Renderer<'a> {
 /// The state that does not change between draws, as (byte offset, dwords).
 fn state(width: u32, height: u32) -> Vec<(u32, Vec<u32>)> {
     // shaders write entry 1 and sample entry 2
-    let binding_table = vec![0, SURFACE_STATE, TEXTURE_STATE];
+    let mut binding_table = vec![0, SURFACE_STATE];
+    let units = 0..ir::MAX_TEXTURES as u32;
+    binding_table.extend(units.map(|unit| TEXTURE_STATE + 32 * unit));
     let surface = vec![
         UINT_SURFACE,
         BASE + IMAGE_AREA,
@@ -888,6 +932,8 @@ pub struct Draw<'a> {
     /// `ir::SYSTEM_LOCATION`.
     pub numbered: bool,
     pub state: State,
+    /// What the pixel shader's texture units sample.
+    pub textures: &'a [Sampled],
 }
 
 /// BLEND_STATE: two dwords.
@@ -959,6 +1005,33 @@ impl Pipeline3d {
         let bottom = s.y.saturating_add(s.height).min(t.height);
         if d.count == 0 || d.instances == 0 || s.x >= right || s.y >= bottom {
             return Ok(());
+        }
+        let aligned = |s: &Sampled| {
+            (1..=MAX_SIZE).contains(&s.width)
+                && (1..=MAX_SIZE).contains(&s.height)
+                && s.pitch >= s.width * s.format.bytes()
+                && s.pitch <= 0x4_0000
+                && s.address.is_multiple_of(s.format.bytes())
+        };
+        if d.textures.len() > ir::MAX_TEXTURES || !d.textures.iter().all(aligned) {
+            return Err("unsupported texture".into());
+        }
+        for (unit, s) in d.textures.iter().enumerate() {
+            let surface = [
+                0x2001_0000 | ((s.format as u32) << 18),
+                s.address,
+                ((s.height - 1) << 16) | (s.width - 1),
+                s.pitch - 1,
+                0,
+                0x0005_0000,
+                0,
+                0x0977_0000,
+            ];
+            let at = unit * 32;
+            self.bo
+                .write((SURFACE_AREA + TEXTURE_STATE) as usize + at, &surface);
+            self.bo
+                .write((DYNAMIC_AREA + SAMPLER) as usize + at, &s.sampler.words());
         }
         let state = &d.state;
         if let Some(z) = state.depth
@@ -1092,5 +1165,21 @@ impl Pipeline3d {
             pipe,
         });
         dev.submit(&batch)
+    }
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+
+    #[test]
+    fn matches_the_captured_sampler_state() {
+        // point minification, linear magnification, clamp U, mirror V
+        let sampler = Sampler {
+            min_linear: false,
+            mag_linear: true,
+            address: [ir::Address::Clamp, ir::Address::Mirror],
+        };
+        assert_eq!(sampler.words(), [0x0012_0001, 0x000E_0003, 0, 0x0007_E088]);
     }
 }

@@ -27,6 +27,8 @@ Not released yet.
 - Vulkan graphics, offscreen: images, render passes, framebuffers, graphics
   pipelines, vertex buffers, draws and copies
 - `gl_VertexIndex` and `gl_InstanceIndex`
+- Textures in Vulkan fragment shaders: `texture()` on up to 16 combined image
+  samplers, nearest and linear filters, repeat, mirror and clamp
 - Uniform buffers and push constants in vertex and fragment shaders
 - Every Vulkan 1.0 core function exists: transfers, clears, blits, indirect draws
   and dispatches, secondary command buffers, subpasses, events, semaphores and
