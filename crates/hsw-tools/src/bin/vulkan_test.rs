@@ -329,6 +329,8 @@ mod graphics;
 mod textures;
 #[path = "../vulkan_transfers.rs"]
 mod transfers;
+#[path = "../vulkan_window.rs"]
+mod window;
 
 /// The mapping of a buffer this test made and uses alone.
 fn mapped<'a>(data: *mut u32, words: usize) -> &'a mut [u32] {
@@ -1335,7 +1337,7 @@ fn test_lifetimes(
     device_info: &vk::DeviceCreateInfo,
 ) -> Result<bool, i32> {
     const ROUNDS: u32 = 2000;
-    const WARMUP: u32 = 100;
+    const WARMUP: u32 = 500;
     const DEVICES: u32 = 60;
     const MIB: i64 = 1 << 20;
 
@@ -1605,6 +1607,8 @@ fn run(args: &[String]) -> Result<i32, i32> {
         }
     );
 
+    let instance_extensions = [c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()];
+    let device_extensions = [c"VK_KHR_swapchain".as_ptr()];
     let instance_info = vk::InstanceCreateInfo {
         s_type: vk::structure_type::INSTANCE_CREATE_INFO,
         next: null(),
@@ -1612,8 +1616,8 @@ fn run(args: &[String]) -> Result<i32, i32> {
         application_info: null(),
         enabled_layer_count: 0,
         enabled_layer_names: null(),
-        enabled_extension_count: 0,
-        enabled_extension_names: null(),
+        enabled_extension_count: 2,
+        enabled_extension_names: instance_extensions.as_ptr(),
     };
     let mut instance: *mut c_void = null_mut();
     check!((loader.create_instance)(
@@ -1669,8 +1673,8 @@ fn run(args: &[String]) -> Result<i32, i32> {
         queue_create_infos: &queue_info,
         enabled_layer_count: 0,
         enabled_layer_names: null(),
-        enabled_extension_count: 0,
-        enabled_extension_names: null(),
+        enabled_extension_count: 1,
+        enabled_extension_names: device_extensions.as_ptr(),
         enabled_features: null(),
     };
     let mut device: *mut c_void = null_mut();
@@ -1930,6 +1934,15 @@ fn run(args: &[String]) -> Result<i32, i32> {
     failed |= i32::from(textures::run(&gpu, queue, command_pool)?);
     failed |= i32::from(transfers::run(&gpu, queue, command_pool)?);
     failed |= i32::from(transfers::fragmentation(&gpu)?);
+
+    failed |= i32::from(window::run(
+        &gpu,
+        loader.get,
+        instance,
+        physical,
+        queue,
+        command_pool,
+    )?);
 
     failed |= match test_buffers(&gpu, queue, commands) {
         Ok(bad) => bad as i32,

@@ -1373,3 +1373,76 @@ pub const FORMAT_B8G8R8A8_SRGB: u32 = 50;
 pub const FORMAT_R16G16B16A16_SFLOAT: u32 = 97;
 pub const DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: u32 = 8;
 pub const DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: u32 = 9;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Extent2D {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[repr(C)]
+pub struct ExtensionProperties {
+    pub name: [u8; 256],
+    pub spec_version: u32,
+}
+
+#[repr(C)]
+pub struct Win32SurfaceCreateInfo {
+    pub s_type: u32,
+    pub next: *const c_void,
+    pub flags: u32,
+    pub instance: isize,
+    pub window: isize,
+}
+
+#[repr(C)]
+pub struct SurfaceCapabilities {
+    pub min_image_count: u32,
+    pub max_image_count: u32,
+    pub current_extent: Extent2D,
+    pub min_image_extent: Extent2D,
+    pub max_image_extent: Extent2D,
+    pub max_image_array_layers: u32,
+    pub supported_transforms: u32,
+    pub current_transform: u32,
+    pub supported_composite_alpha: u32,
+    pub supported_usage_flags: u32,
+}
+
+#[repr(C)]
+pub struct SwapchainCreateInfo {
+    pub s_type: u32,
+    pub next: *const c_void,
+    pub flags: u32,
+    pub surface: u64,
+    pub min_image_count: u32,
+    pub image_format: u32,
+    pub image_color_space: u32,
+    pub image_extent: Extent2D,
+    pub image_array_layers: u32,
+    pub image_usage: u32,
+    pub sharing_mode: u32,
+    pub queue_family_index_count: u32,
+    pub queue_family_indices: *const u32,
+    pub pre_transform: u32,
+    pub composite_alpha: u32,
+    pub present_mode: u32,
+    pub clipped: u32,
+    pub old_swapchain: u64,
+}
+
+#[repr(C)]
+pub struct PresentInfo {
+    pub s_type: u32,
+    pub next: *const c_void,
+    pub wait_semaphore_count: u32,
+    pub wait_semaphores: *const u64,
+    pub swapchain_count: u32,
+    pub swapchains: *const u64,
+    pub image_indices: *const u32,
+    pub results: *mut Result,
+}
+
+const _: () = assert!(size_of::<SwapchainCreateInfo>() == 104);
+const _: () = assert!(size_of::<SurfaceCapabilities>() == 52);

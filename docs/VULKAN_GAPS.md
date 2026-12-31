@@ -4,7 +4,8 @@ From a search of the driver's refusals and limits, not from the conformance
 suite, and not every line has been checked. Roughly in the order programs would
 hit them.
 
-1. Window surfaces and `VK_KHR_swapchain`: nothing can present.
+1. Presenting copies every frame through GDI on the CPU; no flip or blit by the
+   GPU yet. Only B8G8R8A8 swapchains.
 2. With several descriptor sets, binding numbers above 15. Shaders are compiled
    again for every new dynamic offset, which is slow with many of them.
 3. Descriptor arrays; separate sampled images and samplers, storage images,

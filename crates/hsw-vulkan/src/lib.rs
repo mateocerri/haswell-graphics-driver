@@ -19,6 +19,7 @@ mod sampler;
 mod stubs;
 mod transfer;
 pub mod vk;
+mod wsi;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -34,6 +35,7 @@ use hsw::kmt;
 use sampler::*;
 use stubs::*;
 use transfer::*;
+use wsi::*;
 
 /// Where application memory is mapped: above the dispatch buffer, below the
 /// 2 GB that general state reaches.
@@ -407,7 +409,8 @@ unsafe extern "system" fn create_instance(
     _: Allocator,
     out: *mut InstanceHandle,
 ) -> vk::Result {
-    if (*info).enabled_extension_count != 0 {
+    let names = (*info).enabled_extension_names;
+    if !offered(&INSTANCE_EXTENSIONS, names, (*info).enabled_extension_count) {
         return vk::ERROR_EXTENSION_NOT_PRESENT;
     }
     *out = dispatchable(Instance {
@@ -423,25 +426,60 @@ unsafe extern "system" fn destroy_instance(instance: InstanceHandle, _: Allocato
     destroy::<Dispatchable<Instance>>(instance as u64);
 }
 
+/// The extensions, with the revision of each that is implemented.
+const INSTANCE_EXTENSIONS: [(&str, u32); 2] = [("VK_KHR_surface", 25), ("VK_KHR_win32_surface", 6)];
+const DEVICE_EXTENSIONS: [(&str, u32); 1] = [("VK_KHR_swapchain", 70)];
+
+unsafe fn extensions(
+    of: &[(&str, u32)],
+    count: *mut u32,
+    out: *mut vk::ExtensionProperties,
+) -> vk::Result {
+    if out.is_null() {
+        *count = of.len() as u32;
+        return vk::SUCCESS;
+    }
+    let n = (*count as usize).min(of.len());
+    for (i, &(name, spec_version)) in of[..n].iter().enumerate() {
+        let mut to = vk::ExtensionProperties {
+            name: [0; 256],
+            spec_version,
+        };
+        to.name[..name.len()].copy_from_slice(name.as_bytes());
+        out.add(i).write(to);
+    }
+    *count = n as u32;
+    if n < of.len() {
+        vk::INCOMPLETE
+    } else {
+        vk::SUCCESS
+    }
+}
+
+/// Whether every extension asked for is one of these.
+unsafe fn offered(of: &[(&str, u32)], names: *const *const c_char, count: u32) -> bool {
+    slice(names, count).iter().all(|&name| {
+        let name = CStr::from_ptr(name).to_bytes();
+        of.iter().any(|(known, _)| known.as_bytes() == name)
+    })
+}
+
 unsafe extern "system" fn enumerate_instance_extensions(
     _: *const c_char,
     count: *mut u32,
-    _: *mut c_void,
+    out: *mut vk::ExtensionProperties,
 ) -> vk::Result {
-    *count = 0;
-    vk::SUCCESS
+    extensions(&INSTANCE_EXTENSIONS, count, out)
 }
 
 unsafe extern "system" fn enumerate_device_extensions(
     _: PhysicalHandle,
     _: *const c_char,
     count: *mut u32,
-    _: *mut c_void,
+    out: *mut vk::ExtensionProperties,
 ) -> vk::Result {
-    *count = 0;
-    vk::SUCCESS
+    extensions(&DEVICE_EXTENSIONS, count, out)
 }
-
 unsafe extern "system" fn enumerate_physical_devices(
     instance: InstanceHandle,
     count: *mut u32,
@@ -667,7 +705,8 @@ unsafe extern "system" fn create_device(
     _: Allocator,
     out: *mut DeviceHandle,
 ) -> vk::Result {
-    if (*info).enabled_extension_count != 0 {
+    let names = (*info).enabled_extension_names;
+    if !offered(&DEVICE_EXTENSIONS, names, (*info).enabled_extension_count) {
         return vk::ERROR_EXTENSION_NOT_PRESENT;
     }
     let Some(mut gpu) = gpu() else {
@@ -1459,6 +1498,18 @@ fn find(name: &[u8]) -> *const c_void {
     }
     table! {
         b"vkCreateInstance" => create_instance,
+        b"vkCreateWin32SurfaceKHR" => create_surface,
+        b"vkDestroySurfaceKHR" => destroy_surface,
+        b"vkGetPhysicalDeviceWin32PresentationSupportKHR" => win32_presentation_support,
+        b"vkGetPhysicalDeviceSurfaceSupportKHR" => surface_support,
+        b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => surface_capabilities,
+        b"vkGetPhysicalDeviceSurfaceFormatsKHR" => surface_formats,
+        b"vkGetPhysicalDeviceSurfacePresentModesKHR" => surface_present_modes,
+        b"vkCreateSwapchainKHR" => create_swapchain,
+        b"vkDestroySwapchainKHR" => destroy_swapchain,
+        b"vkGetSwapchainImagesKHR" => swapchain_images,
+        b"vkAcquireNextImageKHR" => acquire_next_image,
+        b"vkQueuePresentKHR" => queue_present,
         b"vkDestroyInstance" => destroy_instance,
         b"vkEnumerateInstanceExtensionProperties" => enumerate_instance_extensions,
         b"vkEnumerateDeviceExtensionProperties" => enumerate_device_extensions,
