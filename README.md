@@ -42,6 +42,8 @@ Features the chip lacks are to be emulated, on the GPU where possible and on the
 CPU otherwise. Expect the heavier ones to be slow. Mesa is a reference, not a
 dependency.
 
+The plan, in phases and milestones, is in [docs/ROADMAP.md](docs/ROADMAP.md).
+
 Versions are built up in order:
 
 - Vulkan 1.0, 1.1, 1.2

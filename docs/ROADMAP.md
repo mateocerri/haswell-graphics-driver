@@ -1,0 +1,206 @@
+# Roadmap
+
+The goal is OpenGL 4.6, Vulkan 1.2 and DirectX 12 (feature levels 12_0 to 12_2)
+on Intel Haswell, with missing hardware features emulated on the GPU where
+possible and on the CPU otherwise.
+
+This is a plan, not a promise. It has no dates. Items marked **spike** are
+questions that must be answered by an experiment before the work after them can be
+planned properly.
+
+Sizes are relative: **S** a sitting, **M** several, **L** a subsystem, **XL** a
+project of its own.
+
+## Overview
+
+| Phase | Name | Ends when | State |
+|---|---|---|---|
+| 0 | Bring-up | Our own commands, triangle and compute kernel run | Done |
+| 1 | Shader compiler | Real-world compute shaders build and run | In progress |
+| 2 | Driver foundations | Memory, submission and errors behave like a driver | Next |
+| 3 | 3D pipeline | Textured, depth-tested 3D scenes render | |
+| 4 | On screen | A program shows frames in a window | |
+| 5 | Vulkan 1.0 | Chosen conformance groups pass; simple games or demos run | |
+| 6 | Vulkan 1.1 and 1.2 | Version reported honestly | |
+| 7 | OpenGL 3.3 to 4.6 | Each version passes its tests in turn | |
+| 8 | DirectX 12 11_0 and 11_1 | D3D12 samples run on our driver | |
+| 9 | Feature levels 12_0 to 12_2 | Each emulated feature passes its tests | |
+
+Phases 1 to 4 are shared by all three APIs. Phases 7 and 8 can start once 5 is
+stable, in either order.
+
+---
+
+## Phase 0: bring-up (done)
+
+- [x] Submit our own command buffers through D3DKMT
+- [x] Replay Intel's copy draw, then replace its state piece by piece
+- [x] Solid fill and triangle with our own pipeline state and pixel shader
+- [x] Compute dispatch with our own kernel
+- [x] Instruction encoder checked against captured encodings
+- [x] Guarded test runner that stops after a failure or display reset
+
+## Phase 1: shader compiler
+
+### M1.1 Compute language (mostly done)
+- [x] Integer and float maths, comparisons, conversions
+- [x] If, loops, break, continue, early return, inlined functions
+- [x] Division and built-in maths, precision measured
+- [x] Storage buffers, push constants, vectors, structs, arrays
+- [x] Shared memory, barriers, atomics
+- [x] SIMD8 and SIMD16, register spilling to scratch memory
+- [ ] S: `switch`
+- [ ] M: matrices and their built-ins
+- [ ] S: local arrays with computed indices
+- [ ] S: specialization constants
+- [ ] S: remaining GLSL built-ins (bit counting, pack/unpack, `isnan`, `isinf`, asin and friends)
+- [ ] M: 8, 16 and 64-bit integers (64-bit floats only if a target version needs them)
+- [ ] M: subgroup operations
+
+### M1.2 Code quality
+- [ ] M: dead code and copy elimination
+- [ ] M: constant folding and reuse of addresses
+- [ ] L: a better register allocator (spill less, spill cheaper)
+- [ ] M: fetch and store whole vectors in one message
+- [ ] S: a shader benchmark, so changes are measured and not guessed
+- [ ] M: compare with Intel's driver on the same shaders
+
+### M1.3 Robustness
+- [ ] S: replace fixed limits (instructions, ids, phis, constants) with growable storage
+- [ ] M: fuzz the SPIR-V front end; no input may crash it or hang the GPU
+- [ ] M: a bound on runaway loops, or a tested recovery from them
+
+## Phase 2: driver foundations
+
+- [ ] **spike** S: preemption and timeout behaviour: how long may a batch run, and what survives a reset
+- [ ] M: allocate GPU memory on demand (today: one fixed heap)
+- [ ] M: GPU virtual address management
+- [ ] L: asynchronous submission with fences, several batches in flight
+- [ ] M: cache flushes and barriers derived from what the application asks for
+- [ ] M: device-lost handling: report it, do not crash the application
+- [ ] M: thread safety
+- [ ] S: debug logging and a way to dump our batches and kernels
+- [ ] M: a second Haswell part or driver build, to find what is specific to this machine
+
+## Phase 3: 3D pipeline
+
+The largest shared piece. Each step starts by capturing what Intel's driver sends.
+
+### M3.1 Geometry
+- [ ] M: vertex and index buffers, the usual vertex formats
+- [ ] L: vertex shaders from SPIR-V (a second backend mode beside compute)
+- [ ] M: clipping, culling, viewport and scissor
+- [ ] M: interpolation between vertex and pixel shader
+
+### M3.2 Pixels
+- [ ] L: pixel shaders from SPIR-V, including derivatives and discard
+- [ ] M: depth and stencil, including hierarchical depth
+- [ ] M: blending and colour masks
+- [ ] M: several render targets
+- [ ] M: multisampling and resolve
+
+### M3.3 Images
+- [ ] M: surface layouts and tiling
+- [ ] L: texture sampling: all dimensions, mipmaps, arrays, cube maps, filtering
+- [ ] M: samplers, including anisotropy and depth comparison
+- [ ] M: storage images and typed access
+- [ ] M: compressed formats (BC; ETC2 by emulation if required)
+- [ ] M: copies, clears and blits on the GPU
+- [ ] L: the format table: every format, what the hardware does and what we emulate
+
+### M3.4 Remaining stages
+- [ ] L: geometry shaders
+- [ ] L: tessellation
+- [ ] M: transform feedback
+- [ ] M: occlusion, timestamp and statistics queries
+- [ ] M: indirect draws and dispatches
+
+## Phase 4: on screen
+
+- [ ] **spike** M: how to present without replacing Intel's driver (`D3DKMTPresent`, or a copy through GDI)
+- [ ] M: windowed presentation
+- [ ] S: vertical sync and frame pacing
+- [ ] M: full screen and resizing
+
+## Phase 5: Vulkan 1.0
+
+- [ ] L: the whole 1.0 API surface: descriptor sets, pipeline layouts and cache, render passes, secondary command buffers, events, semaphores, sparse left out
+- [ ] M: swapchain extensions on top of phase 4
+- [ ] S: run under the validation layers with no errors
+- [ ] **spike** S: build the Khronos conformance suite (VK-GL-CTS) and run a first subset
+- [ ] XL: fix what the suite finds, group by group
+- [ ] M: run public sample programs, then a simple game
+- [ ] M: an installer and uninstaller, opt-in, with a restore point
+
+## Phase 6: Vulkan 1.1 and 1.2
+
+- [ ] M: 1.1: multiview, subgroups, protected memory left unsupported, external memory as needed
+- [ ] M: 1.2: timeline semaphores, descriptor indexing, buffer device address, separate depth and stencil layouts
+- [ ] S: extensions worth having: fragment shader interlock (Haswell has pixel ordering in hardware), dynamic rendering, extended dynamic state, transform feedback, robustness2
+
+## Phase 7: OpenGL
+
+- [ ] **spike** S: how applications load us (an `opengl32.dll` beside the program, or a registered ICD)
+- [ ] L: GLSL front end (compile to SPIR-V with glslang)
+- [ ] XL: OpenGL state machine and objects on top of the shared core
+- [ ] L: 3.3, then 4.3, 4.4, 4.5 (direct state access) and 4.6 (SPIR-V shaders)
+- [ ] S: `GL_ARB_shading_language_include`
+- [ ] M: bindless textures and parallel shader compile
+
+## Phase 8: DirectX 12, levels 11_0 and 11_1
+
+- [ ] **spike** M: whether the Direct3D 12 runtime will load our user-mode driver, and what installing it takes. This is the biggest open question: it may require replacing Intel's driver registration.
+- [ ] XL: the D3D12 user-mode driver interface
+- [ ] L: DXBC shader front end
+- [ ] XL: DXIL shader front end
+- [ ] M: root signatures, descriptor heaps, command lists, fences
+- [ ] L: tests against the public D3D12 samples
+
+## Phase 9: feature levels 12_0 to 12_2
+
+A level is reported only when all of its features pass their tests. Expect several
+of these to be slow.
+
+| Level | Feature | Approach on Haswell | Size |
+|---|---|---|---|
+| 12_0 | Typed UAV loads in more formats | Untyped reads plus format conversion in the shader | M |
+| 12_0 | Resource binding tier 2 | Stateless and bindless-style access | M |
+| 12_0 | Tiled resources tier 2 | GPU page table control if the kernel driver allows it (**spike**), else indirection in the shader | L |
+| 12_1 | Rasterizer ordered views | Hardware pixel ordering | M |
+| 12_1 | Conservative rasterization | Expand triangles in a geometry or compute stage | M |
+| 12_2 | Variable rate shading | Render at reduced rate and reconstruct | L |
+| 12_2 | Sampler feedback | Record accesses from the shader | L |
+| 12_2 | Mesh and amplification shaders | Compute to generate geometry, then draw indirectly | L |
+| 12_2 | Ray tracing 1.1 | Acceleration structures and traversal in compute | XL |
+| 12_2 | Wave operations, 64-bit integers, shader model 6.5 | Compiler work | L |
+
+- [ ] **spike** S: the full official requirement list of each level, checked item by item against the hardware
+- [ ] **spike** S: whether the runtime accepts 12_2 from a WDDM 2.0 system at all. If not, these features are reachable only through Vulkan.
+
+---
+
+## Across all phases
+
+- [ ] Every GPU feature has a test that compares against a CPU result
+- [ ] Offline tests in continuous integration (no GPU there)
+- [ ] Performance numbers kept per release
+- [ ] Contributor guide: how captures work, and why they must never be shared
+- [ ] First public release once phase 1 is complete and the build works from a fresh clone
+
+## Main risks
+
+| Risk | Effect | Response |
+|---|---|---|
+| Direct3D will not load a side-by-side driver | DirectX goal needs a system change or is dropped | Answer the phase 8 spike early |
+| Private kernel driver data differs between builds | Works on one machine only | Detect and refuse; support builds one at a time |
+| A GPU hang or blue screen during development | Lost work | Guarded runs, one change at a time |
+| Scope: three APIs is very large for a small project | Nothing gets finished | One API at a time; each phase ends in something usable |
+| Emulated features are too slow to be useful | Level is technically met, practically not | Measure; say so in the documentation |
+
+## Suggested order for the next steps
+
+1. Finish M1.1: `switch`, matrices, local arrays.
+2. The phase 8 spike on loading a D3D12 driver, since its answer may change the goal.
+3. M2: on-demand memory and asynchronous submission.
+4. M3.3 surfaces and sampling together with M3.1 vertex shaders.
+5. Phase 4, to see it on screen.
