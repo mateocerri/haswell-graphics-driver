@@ -165,6 +165,9 @@ pub struct Program {
     pub shared: u32,
     /// The binding of each texture unit sampled.
     pub textures: Vec<u32>,
+    /// A fragment shader's inputs that are not interpolated, a bit for each
+    /// location: they take the first vertex's value.
+    pub flat: u32,
 }
 
 impl Program {

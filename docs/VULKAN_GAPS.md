@@ -15,8 +15,7 @@ hit them.
    (6, must be 16), stage interface components.
 7. Pipelines: lines and points, polygon modes, depth bias and clamp, stencil,
    logic ops, most blend factors.
-8. Shaders: flat inputs, descriptor sets other than 0, 8/16/64-bit types where
-   required.
+8. Shaders: integer values between stages, 8/16/64-bit types where required.
 9. Vertex attribute formats other than 32-bit floats and `R8G8B8A8_UNORM`.
 10. Query pools (occlusion, timestamps) and buffer views.
 

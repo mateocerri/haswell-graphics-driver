@@ -57,6 +57,8 @@ pub struct Variant {
     pub indirect: bool,
     /// The draw is recorded in a secondary command buffer.
     pub secondary: bool,
+    /// The colour is not interpolated: each triangle takes its first vertex's.
+    pub flat: bool,
 }
 
 const PLAIN: Variant = Variant {
@@ -70,9 +72,17 @@ const PLAIN: Variant = Variant {
     instances: 1,
     indirect: false,
     secondary: false,
+    flat: false,
 };
 
-pub const VARIANTS: [Variant; 7] = [
+pub const VARIANTS: [Variant; 8] = [
+    Variant {
+        name: "flat",
+        flat: true,
+        instances: 3,
+        indirect: true,
+        ..PLAIN
+    },
     Variant {
         name: "indirect",
         index_bytes: 2,
@@ -188,6 +198,11 @@ fn expected(variant: Variant, x: u32, y: u32) -> [f32; 4] {
                     2 => tinted + (corners * 3 + i + 1) as f32 / 32.0,
                     _ => tinted,
                 }
+            };
+            let weights = if variant.flat {
+                [1.0, 0.0, 0.0]
+            } else {
+                weights
             };
             let mix = |c: usize| (0..3).map(|i| weights[i] * color(i, c)).sum::<f32>();
             let gain = |c: usize| PUSHED.1[c] * UNIFORM.1[c];
@@ -529,7 +544,14 @@ pub fn round(
     ));
     let modules = [
         create_module(gpu, &read_shader("triangle_vert")?)?,
-        create_module(gpu, &read_shader("triangle_frag")?)?,
+        create_module(
+            gpu,
+            &read_shader(if variant.flat {
+                "triangle_flat"
+            } else {
+                "triangle_frag"
+            })?,
+        )?,
     ];
     let stages: [vk::PipelineShaderStageCreateInfo; 2] =
         std::array::from_fn(|i| vk::PipelineShaderStageCreateInfo {

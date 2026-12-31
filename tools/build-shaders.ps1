@@ -25,6 +25,7 @@ Invoke-Glslang 'pixel' 'pixel' @() 'frag'
 Invoke-Glslang 'vertex' 'vertex' @() 'vert'
 Invoke-Glslang 'triangle' 'triangle_vert' @() 'vert'
 Invoke-Glslang 'triangle' 'triangle_frag' @() 'frag'
+Invoke-Glslang 'triangle_flat' 'triangle_flat' @() 'frag'
 Invoke-Glslang 'textured' 'textured_vert' @() 'vert'
 Invoke-Glslang 'textured' 'textured_frag' @() 'frag'
 # the same shaders with workgroups large enough to need SIMD16

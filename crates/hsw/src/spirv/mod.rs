@@ -78,6 +78,7 @@ struct Id {
     /// Of scalar constants.
     constant: Option<u32>,
     binding: Option<u32>,
+    flat: bool,
     /// The descriptor set, 0 if not said.
     set: u32,
     builtin: Option<u32>,
@@ -307,6 +308,9 @@ impl<'w> Translator<'w> {
         if location >= ir::MAX_LOCATIONS {
             return unsupported("unsupported location", location);
         }
+        if input && self.p.stage == Stage::Fragment && self.id(w[2])?.flat {
+            self.p.flat |= 1 << location;
+        }
         let mut vars = Vec::with_capacity(n);
         for c in 0..n {
             let initial = if input {
@@ -370,7 +374,7 @@ impl<'w> Translator<'w> {
                     }
                     DECORATION_BUILT_IN => self.id_mut(w[1])?.builtin = Some(w[3]),
                     DECORATION_LOCATION => self.id_mut(w[1])?.location = Some(w[3]),
-                    DECORATION_FLAT => return unsupported("flat inputs", w[1]),
+                    DECORATION_FLAT => self.id_mut(w[1])?.flat = true,
                     DECORATION_SPEC_ID => self.id_mut(w[1])?.spec_id = Some(w[3]),
                     _ => {}
                 },

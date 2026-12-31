@@ -1196,6 +1196,7 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 pixel,
                 textures: &textures,
                 locations: pipeline.locations,
+                flat: pipeline.pixel.flat,
                 viewport: pipeline.viewport.or(bound.viewport)?,
                 scissor: pipeline.scissor.or(bound.scissor)?,
                 topology: pipeline.topology,

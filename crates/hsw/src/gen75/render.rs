@@ -131,16 +131,14 @@ pub enum Topology {
 #[derive(Clone, Copy)]
 struct Varyings {
     count: u32,
-    first_is_flat: bool,
+    /// A bit for each attribute that is not interpolated.
+    flat: u32,
 }
 
 /// What the built-in vertex shader passes on: the position again, which nothing
 /// interpolates, the colour and, for textures, the coordinate.
 const fn built_in(count: u32) -> Varyings {
-    Varyings {
-        count,
-        first_is_flat: true,
-    }
+    Varyings { count, flat: 1 }
 }
 
 /// A linear image, with the state for drawing into it.
@@ -418,7 +416,7 @@ fn build_batch(job: &Job) -> Vec<u32> {
         0x000D_000C,
         0x000F_000E,
         0,
-        u32::from(job.varyings.first_is_flat),
+        job.varyings.flat,
         0,
         0,
     ]); // SBE
@@ -542,10 +540,7 @@ impl<'a> Renderer<'a> {
             self.bo.write(offset, &one);
         }
 
-        let none = Varyings {
-            count: 2,
-            first_is_flat: false,
-        };
+        let none = Varyings { count: 2, flat: 0 };
         let elements = [
             0x0200_0000,
             0x2222_0000,
@@ -634,7 +629,7 @@ impl<'a> Renderer<'a> {
     ) -> Result {
         let varyings = Varyings {
             count: locations.max(1),
-            first_is_flat: false,
+            flat: 0,
         };
         self.draw_shaded(vertices, vertex, pixel, varyings)
     }
@@ -919,6 +914,8 @@ pub struct Draw<'a> {
     pub pixel: &'a [u32],
     /// Locations the pixel shader takes from the vertex shader.
     pub locations: u32,
+    /// A bit for each location the pixel shader takes without interpolation.
+    pub flat: u32,
     pub viewport: Viewport,
     pub scissor: Scissor,
     pub topology: Topology,
@@ -1155,7 +1152,7 @@ impl Pipeline3d {
             vertex_stage: true,
             varyings: Varyings {
                 count: d.locations.max(1),
-                first_is_flat: false,
+                flat: d.flat,
             },
             input_pairs: attributes.div_ceil(2).max(1),
             first_pixel: (s.y << 16) | s.x,
