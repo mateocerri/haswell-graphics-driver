@@ -20,6 +20,35 @@ pub const DEVICEEXECUTION_ACTIVE: u32 = 1;
 pub const WAIT_OBJECT_0: u32 = 0;
 pub const MEM_COMMIT_RESERVE: u32 = 0x3000;
 pub const PAGE_READWRITE: u32 = 4;
+pub const MEM_RELEASE: u32 = 0x8000;
+
+/// The argument of the calls that destroy or close one object.
+#[repr(C)]
+pub struct OneHandle {
+    pub handle: Handle,
+}
+
+#[repr(C)]
+pub struct Unlock2 {
+    pub hDevice: Handle,
+    pub hAllocation: Handle,
+}
+
+#[repr(C)]
+pub struct FreeGpuVirtualAddress {
+    pub hAdapter: Handle,
+    pub BaseAddress: u64,
+    pub Size: u64,
+}
+
+#[repr(C)]
+pub struct DestroyAllocation2 {
+    pub hDevice: Handle,
+    pub hResource: Handle,
+    pub phAllocationList: *const Handle,
+    pub AllocationCount: u32,
+    pub Flags: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -223,6 +252,14 @@ unsafe extern "system" {
     pub fn D3DKMTSignalSynchronizationObjectFromGpu(a: *const SignalFromGpu) -> NtStatus;
     pub fn D3DKMTWaitForSynchronizationObjectFromCpu(a: *const WaitFromCpu) -> NtStatus;
     pub fn D3DKMTGetDeviceState(a: *mut GetDeviceState) -> NtStatus;
+    pub fn D3DKMTUnlock2(a: *const Unlock2) -> NtStatus;
+    pub fn D3DKMTFreeGpuVirtualAddress(a: *const FreeGpuVirtualAddress) -> NtStatus;
+    pub fn D3DKMTDestroyAllocation2(a: *const DestroyAllocation2) -> NtStatus;
+    pub fn D3DKMTDestroySynchronizationObject(a: *const OneHandle) -> NtStatus;
+    pub fn D3DKMTDestroyContext(a: *const OneHandle) -> NtStatus;
+    pub fn D3DKMTDestroyPagingQueue(a: *mut OneHandle) -> NtStatus;
+    pub fn D3DKMTDestroyDevice(a: *const OneHandle) -> NtStatus;
+    pub fn D3DKMTCloseAdapter(a: *const OneHandle) -> NtStatus;
 }
 
 #[link(name = "kernel32")]
@@ -236,10 +273,17 @@ unsafe extern "system" {
     pub fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
     pub fn CloseHandle(handle: *mut c_void) -> i32;
     pub fn VirtualAlloc(address: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+    pub fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32;
     pub fn GetCurrentProcessId() -> u32;
 }
 
 const _: () = {
+    assert!(size_of::<OneHandle>() == 4);
+    assert!(size_of::<Unlock2>() == 8);
+    assert!(size_of::<FreeGpuVirtualAddress>() == 24);
+    assert!(offset_of!(FreeGpuVirtualAddress, BaseAddress) == 8);
+    assert!(size_of::<DestroyAllocation2>() == 24);
+    assert!(offset_of!(DestroyAllocation2, AllocationCount) == 16);
     assert!(size_of::<AdapterInfo>() == 20);
     assert!(offset_of!(AdapterInfo, hAdapter) == 0);
     assert!(size_of::<EnumAdapters2>() == 16);

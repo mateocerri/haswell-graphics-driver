@@ -22,6 +22,8 @@ Not released yet.
 ### Driver
 - Vulkan 1.0 compute driver, loadable through the Khronos loader
 - Pipelines keep their compiled kernels instead of compiling on every dispatch
+- Everything is released when destroyed; freeing and resetting command buffers and
+  descriptor sets
 
 ### Hardware
 - Own command submission through D3DKMT

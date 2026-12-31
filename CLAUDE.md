@@ -45,6 +45,11 @@ GPU tests and when to run them: `docs/TESTING.md`.
 - Every GPU feature has a test that compares with a CPU result: the interpreter
   in `crates/hsw/src/ir.rs`, or reference code in the test.
 - Commits: `feat|fix|refactor|test|chore: subject`, at most 70 characters.
+- Every object, handle and page is released by its owner. Anything that creates
+  objects gets a place in the recycling test of `vulkan_test`.
+- Write down what you learn: hardware facts in `docs/HARDWARE_NOTES.md`,
+  problems and their fixes in `docs/PROBLEMS.md`, and the story in
+  `docs/process.md` (personal, never committed), in the same session.
 - A finished item is ticked in `docs/ROADMAP.md` and noted in `CHANGELOG.md`, in
   the same commit.
 

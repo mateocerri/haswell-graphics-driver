@@ -535,6 +535,13 @@ pub type PfnCreateFence = unsafe extern "system" fn(
     *mut u64,
 ) -> Result;
 pub type PfnDestroyFence = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+pub type PfnFreeCommandBuffers =
+    unsafe extern "system" fn(*mut c_void, u64, u32, *const *mut c_void);
+pub type PfnResetCommandBuffer = unsafe extern "system" fn(*mut c_void, u32) -> Result;
+pub type PfnResetCommandPool = unsafe extern "system" fn(*mut c_void, u64, u32) -> Result;
+pub type PfnFreeDescriptorSets =
+    unsafe extern "system" fn(*mut c_void, u64, u32, *const u64) -> Result;
+pub type PfnResetDescriptorPool = unsafe extern "system" fn(*mut c_void, u64, u32) -> Result;
 pub type PfnQueueSubmit =
     unsafe extern "system" fn(*mut c_void, u32, *const SubmitInfo, u64) -> Result;
 pub type PfnWaitForFences =

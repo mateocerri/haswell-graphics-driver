@@ -29,7 +29,7 @@ CPU otherwise. Expect the heavier ones to be slow. Mesa is a reference, not a
 dependency.
 
 Progress and plan: [docs/ROADMAP.md](docs/ROADMAP.md). Also: [architecture](docs/ARCHITECTURE.md),
-[testing](docs/TESTING.md), [hardware notes](docs/HARDWARE_NOTES.md),
+[testing](docs/TESTING.md), [hardware notes](docs/HARDWARE_NOTES.md), [problems and fixes](docs/PROBLEMS.md),
 [contributing](CONTRIBUTING.md), [changelog](CHANGELOG.md).
 
 Versions are built up in order:

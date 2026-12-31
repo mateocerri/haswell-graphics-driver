@@ -1,12 +1,13 @@
 //! Minimal hardware layer over D3DKMT and Intel's Haswell kernel driver.
 //! Private data layouts were captured from driver 20.19.15.4531.
 //!
-//! Kernel objects are released when the process exits.
+//! Every kernel object and page is released when its owner is dropped.
 
 mod sys;
 
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
 
 use sys::*;
 
@@ -25,31 +26,87 @@ fn check(what: &str, status: NtStatus) -> Result<NtStatus> {
     Ok(status)
 }
 
-/// Fresh zeroed pages that are never freed.
-fn pages(size: usize) -> Result<NonNull<u8>> {
-    // SAFETY: asks for new memory; nothing is aliased.
-    let p = unsafe { VirtualAlloc(ptr::null_mut(), size, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
-    NonNull::new(p.cast()).ok_or_else(|| "VirtualAlloc failed".into())
+/// Zeroed pages of our own.
+struct Pages(NonNull<u8>);
+
+impl Pages {
+    fn new(size: usize) -> Result<Pages> {
+        // SAFETY: asks for new memory; nothing is aliased.
+        let p = unsafe { VirtualAlloc(ptr::null_mut(), size, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
+        NonNull::new(p.cast())
+            .map(Pages)
+            .ok_or_else(|| "VirtualAlloc failed".into())
+    }
+
+    fn as_ptr(&self) -> *mut u8 {
+        self.0.as_ptr()
+    }
 }
 
-pub struct Device {
+impl Drop for Pages {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `new`, and whoever used them is gone.
+        unsafe { VirtualFree(self.0.as_ptr().cast(), 0, MEM_RELEASE) };
+    }
+}
+
+/// The kernel objects of an open device, shared with its buffers so that they
+/// are destroyed after the last of them. A handle of 0 was never created.
+#[derive(Default)]
+struct Objects {
+    adapter: Handle,
     device: Handle,
     paging_queue: Handle,
     paging_sync: Handle,
     context: Handle,
     fence: Handle,
-    fence_value: u64,
-    /// Where batches are written before submission.
-    batch: NonNull<u8>,
-    /// What the private data of a submission points to. Kept, as the kernel
-    /// driver is given its address.
-    descriptor: NonNull<u64>,
+    /// The pages the context private data points to.
+    context_object: Option<Pages>,
 }
 
-// SAFETY: the handles and the batch memory belong to this value alone, and
+// SAFETY: handles are numbers the kernel accepts from any thread, and the page
+// is only held to be freed.
+unsafe impl Send for Objects {}
+unsafe impl Sync for Objects {}
+
+impl Drop for Objects {
+    fn drop(&mut self) {
+        let one = |handle| OneHandle { handle };
+        // SAFETY (all calls): each handle is ours and used nowhere else. The
+        // results are ignored: there is nothing to do about a failure here.
+        unsafe {
+            if self.fence != 0 {
+                D3DKMTDestroySynchronizationObject(&one(self.fence));
+            }
+            if self.context != 0 {
+                D3DKMTDestroyContext(&one(self.context));
+            }
+            if self.paging_queue != 0 {
+                D3DKMTDestroyPagingQueue(&mut one(self.paging_queue));
+            }
+            if self.device != 0 {
+                D3DKMTDestroyDevice(&one(self.device));
+            }
+            if self.adapter != 0 {
+                D3DKMTCloseAdapter(&one(self.adapter));
+            }
+        }
+    }
+}
+
+pub struct Device {
+    objects: Arc<Objects>,
+    fence_value: u64,
+    /// Where batches are written before submission.
+    batch: Pages,
+    /// What the private data of a submission points to. Kept, as the kernel
+    /// driver is given its address.
+    descriptor: Pages,
+}
+
+// SAFETY: the handles and pages belong to this value and its buffers, and
 // everything that uses them takes `&mut self`.
 unsafe impl Send for Device {}
-
 /// Only the hardware and driver build that have been tested.
 fn find_adapter() -> Result<Handle> {
     let mut info = [AdapterInfo::default(); 16];
@@ -59,6 +116,8 @@ fn find_adapter() -> Result<Handle> {
     };
     // SAFETY: the array has NumAdapters elements.
     check("EnumAdapters2", unsafe { D3DKMTEnumAdapters2(&mut list) })?;
+    // enumerating opens every adapter: all but the one returned are closed
+    let mut chosen = None;
     for adapter in info.iter().take(list.NumAdapters as usize) {
         let mut ids = QueryDeviceIds::default();
         let mut version = 0u64;
@@ -73,25 +132,67 @@ fn find_adapter() -> Result<Handle> {
             unsafe { D3DKMTQueryAdapterInfo(&q) >= 0 }
         };
         let ids_data = (&raw mut ids).cast();
-        if !query(KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, ids_data, 28)
-            || ids.VendorID != 0x8086
-            || ids.DeviceID != 0x0412
-        {
-            continue;
-        }
         let version_data = (&raw mut version).cast();
-        if query(KMTQAITYPE_UMD_DRIVER_VERSION, version_data, 8) && version == DRIVER_VERSION {
-            return Ok(adapter.hAdapter);
+        if chosen.is_none()
+            && query(KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, ids_data, 28)
+            && ids.VendorID == 0x8086
+            && ids.DeviceID == 0x0412
+            && query(KMTQAITYPE_UMD_DRIVER_VERSION, version_data, 8)
+            && version == DRIVER_VERSION
+        {
+            chosen = Some(adapter.hAdapter);
+        } else {
+            let close = OneHandle {
+                handle: adapter.hAdapter,
+            };
+            // SAFETY: opened by the enumeration and not used again.
+            unsafe { D3DKMTCloseAdapter(&close) };
         }
     }
-    Err("no supported adapter and driver (8086:0412, 20.19.15.4531)".into())
+    chosen.ok_or_else(|| "no supported adapter and driver (8086:0412, 20.19.15.4531)".into())
 }
 
 /// A resident buffer at a fixed GPU address, mapped for the CPU.
 pub struct Buffer {
+    objects: Arc<Objects>,
+    allocation: Handle,
+    /// Whether `va` is mapped and `cpu` locked, so that a partly made buffer
+    /// is released correctly.
+    mapped: bool,
+    locked: bool,
     cpu: NonNull<u8>,
     va: u64,
     size: usize,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        let device = self.objects.device;
+        // SAFETY (all calls): the allocation is ours, and the GPU is done with
+        // it, as submissions are waited for.
+        unsafe {
+            if self.locked {
+                D3DKMTUnlock2(&Unlock2 {
+                    hDevice: device,
+                    hAllocation: self.allocation,
+                });
+            }
+            if self.mapped {
+                D3DKMTFreeGpuVirtualAddress(&FreeGpuVirtualAddress {
+                    hAdapter: self.objects.adapter,
+                    BaseAddress: self.va,
+                    Size: self.size as u64,
+                });
+            }
+            D3DKMTDestroyAllocation2(&DestroyAllocation2 {
+                hDevice: device,
+                hResource: 0,
+                phAllocationList: &self.allocation,
+                AllocationCount: 1,
+                Flags: 0,
+            });
+        }
+    }
 }
 
 // SAFETY: the mapping belongs to this value alone.
@@ -103,7 +204,7 @@ impl Buffer {
     }
 
     /// The CPU mapping, for callers that hand it on, as `vkMapMemory` does. It
-    /// stays valid until the process exits.
+    /// stays valid until the buffer is dropped.
     pub fn as_ptr(&self) -> *mut u8 {
         self.cpu.as_ptr()
     }
@@ -146,11 +247,13 @@ impl Buffer {
 
 impl Device {
     pub fn open() -> Result<Device> {
-        let adapter = find_adapter()?;
+        // released by its drop if anything below fails
+        let mut objects = Objects::default();
+        objects.adapter = find_adapter()?;
         // SAFETY (all calls): each structure is fully initialised, and the
         // pointers in it outlive the call.
         let mut create = CreateDevice {
-            hAdapter: adapter.into(),
+            hAdapter: objects.adapter.into(),
             Flags: 2,
             hDevice: 0,
             pCommandBuffer: ptr::null_mut(),
@@ -161,10 +264,10 @@ impl Device {
             PatchLocationListSize: 0,
         };
         check("CreateDevice", unsafe { D3DKMTCreateDevice(&mut create) })?;
-        let device = create.hDevice;
+        objects.device = create.hDevice;
 
         let mut queue = CreatePagingQueue {
-            hDevice: device,
+            hDevice: objects.device,
             Priority: 0,
             hPagingQueue: 0,
             hSyncObject: 0,
@@ -174,17 +277,21 @@ impl Device {
         check("CreatePagingQueue", unsafe {
             D3DKMTCreatePagingQueue(&mut queue)
         })?;
+        objects.paging_queue = queue.hPagingQueue;
+        objects.paging_sync = queue.hSyncObject;
 
         // Context private data: pointer to a driver-side object (zeroed),
         // process id, and a constant.
-        let object = pages(0x1000)?.as_ptr() as u64;
+        let pages = Pages::new(0x1000)?;
+        let object = pages.as_ptr() as u64;
+        objects.context_object = Some(pages);
         let mut private = [0u32; 8];
         private[0] = object as u32;
         private[1] = (object >> 32) as u32;
         private[3] = unsafe { GetCurrentProcessId() };
         private[5] = 0x100;
         let mut context = CreateContextVirtual {
-            hDevice: device,
+            hDevice: objects.device,
             NodeOrdinal: 0,
             EngineAffinity: 0,
             Flags: 0,
@@ -196,9 +303,10 @@ impl Device {
         check("CreateContextVirtual", unsafe {
             D3DKMTCreateContextVirtual(&mut context)
         })?;
+        objects.context = context.hContext;
 
         let mut sync = CreateSynchronizationObject2 {
-            hDevice: device,
+            hDevice: objects.device,
             Info: [0; 10],
             hSyncObject: 0,
         };
@@ -206,25 +314,21 @@ impl Device {
         check("CreateSynchronizationObject2", unsafe {
             D3DKMTCreateSynchronizationObject2(&mut sync)
         })?;
+        objects.fence = sync.hSyncObject;
 
         Ok(Device {
-            device,
-            paging_queue: queue.hPagingQueue,
-            paging_sync: queue.hSyncObject,
-            context: context.hContext,
-            fence: sync.hSyncObject,
+            objects: Arc::new(objects),
             fence_value: 0,
-            batch: pages(BATCH_BYTES)?,
-            descriptor: pages(64)?.cast(),
+            batch: Pages::new(BATCH_BYTES)?,
+            descriptor: Pages::new(64)?,
         })
     }
-
     fn wait(&self, sync: Handle, value: u64) -> Result {
         // SAFETY: the arrays have one element and live until the wait ends.
         unsafe {
             let event = CreateEventW(ptr::null(), 0, 0, ptr::null());
             let wait = WaitFromCpu {
-                hDevice: self.device,
+                hDevice: self.objects.device,
                 ObjectCount: 1,
                 ObjectHandleArray: &sync,
                 FenceValueArray: &value,
@@ -300,7 +404,7 @@ impl Device {
             Reserved: [0; 5],
         };
         let mut allocation = CreateAllocation {
-            hDevice: self.device,
+            hDevice: self.objects.device,
             hResource: 0,
             hGlobalShare: 0,
             pPrivateRuntimeData: ptr::null(),
@@ -317,10 +421,20 @@ impl Device {
             D3DKMTCreateAllocation2(&mut allocation)
         })?;
         let handle = info.hAllocation;
+        // from here on, returning releases what has been made
+        let mut buffer = Buffer {
+            objects: Arc::clone(&self.objects),
+            allocation: handle,
+            mapped: false,
+            locked: false,
+            cpu: NonNull::dangling(),
+            va,
+            size: count * 4096,
+        };
 
         let mut paging = 0;
         let mut resident = MakeResident {
-            hPagingQueue: self.paging_queue,
+            hPagingQueue: self.objects.paging_queue,
             NumAllocations: 1,
             AllocationList: &handle,
             PriorityList: ptr::null(),
@@ -334,7 +448,7 @@ impl Device {
         }
 
         let mut map = MapGpuVirtualAddress {
-            hPagingQueue: self.paging_queue,
+            hPagingQueue: self.objects.paging_queue,
             BaseAddress: va,
             MinimumAddress: 0,
             MaximumAddress: 0,
@@ -354,26 +468,24 @@ impl Device {
         if map.VirtualAddress != va {
             return Err(format!("GPU address 0x{va:X} not available"));
         }
+        buffer.mapped = true;
         if status == STATUS_PENDING {
             paging = map.PagingFenceValue;
         }
         if paging != 0 {
-            self.wait(self.paging_sync, paging)?;
+            self.wait(self.objects.paging_sync, paging)?;
         }
 
         let mut lock = Lock2 {
-            hDevice: self.device,
+            hDevice: self.objects.device,
             hAllocation: handle,
             Flags: 0,
             pData: ptr::null_mut(),
         };
         check("Lock2", unsafe { D3DKMTLock2(&mut lock) })?;
-        let cpu = NonNull::new(lock.pData.cast()).ok_or("Lock2 gave no memory")?;
-        Ok(Buffer {
-            cpu,
-            va,
-            size: count * 4096,
-        })
+        buffer.cpu = NonNull::new(lock.pData.cast()).ok_or("Lock2 gave no memory")?;
+        buffer.locked = true;
+        Ok(buffer)
     }
 
     /// Runs a batch, which ends in MI_BATCH_BUFFER_END, and waits for it.
@@ -389,12 +501,10 @@ impl Device {
         }
         let commands = self.batch.as_ptr() as u64;
         // SAFETY: the page holds these two quadwords and only this writes it.
+        let descriptor = self.descriptor.as_ptr().cast::<u64>();
         unsafe {
-            self.descriptor.as_ptr().write(commands);
-            self.descriptor
-                .as_ptr()
-                .add(1)
-                .write((used as u64 + 63) & !63);
+            descriptor.write(commands);
+            descriptor.add(1).write((used as u64 + 63) & !63);
         }
         let mut private = [0u32; 20];
         private[0] = 0x0017_11B3;
@@ -419,7 +529,7 @@ impl Device {
             NumHistoryBuffers: 0,
             HistoryBufferArray: ptr::null_mut(),
         };
-        command.BroadcastContext[0] = self.context;
+        command.BroadcastContext[0] = self.objects.context;
         // A crash from here on must not lose what was already printed.
         let _ = std::io::Write::flush(&mut std::io::stdout());
         // SAFETY: the private data lives until the call returns, the rest for good.
@@ -427,19 +537,19 @@ impl Device {
 
         self.fence_value += 1;
         let signal = SignalFromGpu {
-            hContext: self.context,
+            hContext: self.objects.context,
             ObjectCount: 1,
-            ObjectHandleArray: &self.fence,
+            ObjectHandleArray: &self.objects.fence,
             MonitoredFenceValueArray: &self.fence_value,
             Reserved: [0; 7],
         };
         check("SignalSynchronizationObjectFromGpu", unsafe {
             D3DKMTSignalSynchronizationObjectFromGpu(&signal)
         })?;
-        self.wait(self.fence, self.fence_value)?;
+        self.wait(self.objects.fence, self.fence_value)?;
 
         let mut state = GetDeviceState {
-            hDevice: self.device,
+            hDevice: self.objects.device,
             StateType: DEVICESTATE_EXECUTION,
             ExecutionState: 0,
             Rest: [0; 11],

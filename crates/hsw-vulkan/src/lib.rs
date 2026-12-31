@@ -19,7 +19,7 @@ pub mod vk;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 
 use hsw::gen75::codegen::{self, Buffers};
 use hsw::gen75::compute::Compute;
@@ -69,18 +69,51 @@ impl Gpu {
     }
 }
 
-fn gpu() -> Option<MutexGuard<'static, Gpu>> {
-    static GPU: OnceLock<Option<Mutex<Gpu>>> = OnceLock::new();
-    let gpu = GPU.get_or_init(|| match Gpu::open() {
-        Ok(gpu) => Some(Mutex::new(gpu)),
-        Err(error) => {
-            eprintln!("hsw-umd: {error}");
-            None
-        }
-    });
-    Some(gpu.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()))
+/// Opened at the first use, closed with the last logical device, so that an
+/// application which is done with Vulkan gets the memory back.
+struct State {
+    gpu: Option<Gpu>,
+    devices: usize,
 }
 
+static STATE: Mutex<State> = Mutex::new(State {
+    gpu: None,
+    devices: 0,
+});
+
+fn state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The open GPU, locked.
+struct Locked(MutexGuard<'static, State>);
+
+impl std::ops::Deref for Locked {
+    type Target = Gpu;
+    fn deref(&self) -> &Gpu {
+        self.0.gpu.as_ref().expect("opened by gpu()")
+    }
+}
+
+impl std::ops::DerefMut for Locked {
+    fn deref_mut(&mut self) -> &mut Gpu {
+        self.0.gpu.as_mut().expect("opened by gpu()")
+    }
+}
+
+fn gpu() -> Option<Locked> {
+    let mut state = state();
+    if state.gpu.is_none() {
+        match Gpu::open() {
+            Ok(gpu) => state.gpu = Some(gpu),
+            Err(error) => {
+                eprintln!("hsw-umd: {error}");
+                return None;
+            }
+        }
+    }
+    Some(Locked(state))
+}
 /* ---- objects ---- */
 
 /// Dispatchable objects start with a slot the Vulkan loader owns.
@@ -283,6 +316,12 @@ unsafe extern "system" fn enumerate_physical_devices(
 ) -> vk::Result {
     let physical: PhysicalHandle = &raw mut (*instance).object.physical;
     let found = usize::from(gpu().is_some());
+    // only a logical device keeps the GPU open
+    let mut state = state();
+    if state.devices == 0 {
+        state.gpu = None;
+    }
+    drop(state);
     enumerate(&[physical][..found], count, out)
 }
 
@@ -394,9 +433,11 @@ unsafe extern "system" fn create_device(
     if (*info).enabled_extension_count != 0 {
         return vk::ERROR_EXTENSION_NOT_PRESENT;
     }
-    if gpu().is_none() {
+    let Some(mut gpu) = gpu() else {
         return vk::ERROR_INITIALIZATION_FAILED;
-    }
+    };
+    gpu.0.devices += 1;
+    drop(gpu);
     *out = dispatchable(Device {
         queue: Dispatchable {
             loader: vk::LOADER_MAGIC,
@@ -407,7 +448,15 @@ unsafe extern "system" fn create_device(
 }
 
 unsafe extern "system" fn destroy_device(device: DeviceHandle, _: Allocator) {
+    if device.is_null() {
+        return;
+    }
     destroy::<Dispatchable<Device>>(device as u64);
+    let mut state = state();
+    state.devices = state.devices.saturating_sub(1);
+    if state.devices == 0 {
+        state.gpu = None;
+    }
 }
 
 unsafe extern "system" fn get_device_queue(
@@ -704,6 +753,24 @@ unsafe extern "system" fn allocate_descriptor_sets(
     vk::SUCCESS
 }
 
+unsafe extern "system" fn free_descriptor_sets(
+    _: DeviceHandle,
+    pool: u64,
+    count: u32,
+    sets: *const u64,
+) -> vk::Result {
+    let pool: &mut DescriptorPool = object(pool);
+    let sets = slice(sets, count);
+    pool.sets
+        .retain(|set| !sets.contains(&(&raw const **set as u64)));
+    vk::SUCCESS
+}
+
+unsafe extern "system" fn reset_descriptor_pool(_: DeviceHandle, pool: u64, _: u32) -> vk::Result {
+    object::<DescriptorPool>(pool).sets = Vec::new();
+    vk::SUCCESS
+}
+
 unsafe extern "system" fn update_descriptor_sets(
     _: DeviceHandle,
     count: u32,
@@ -757,6 +824,34 @@ unsafe extern "system" fn allocate_command_buffers(
         let commands = dispatchable(Commands::new()); // freed with the pool
         pool.buffers.push(commands);
         *out.add(i) = commands;
+    }
+    vk::SUCCESS
+}
+
+unsafe extern "system" fn free_command_buffers(
+    _: DeviceHandle,
+    pool: u64,
+    count: u32,
+    buffers: *const CommandsHandle,
+) {
+    let pool: &mut CommandPool = object(pool);
+    for &commands in slice(buffers, count) {
+        // only what this pool still owns, so that nothing is freed twice
+        if let Some(at) = pool.buffers.iter().position(|&own| own == commands) {
+            pool.buffers.swap_remove(at);
+            destroy::<Dispatchable<Commands>>(commands as u64);
+        }
+    }
+}
+
+unsafe extern "system" fn reset_command_buffer(commands: CommandsHandle, _: u32) -> vk::Result {
+    (*commands).object = Commands::new();
+    vk::SUCCESS
+}
+
+unsafe extern "system" fn reset_command_pool(_: DeviceHandle, pool: u64, _: u32) -> vk::Result {
+    for &commands in &object::<CommandPool>(pool).buffers {
+        (*commands).object = Commands::new();
     }
     vk::SUCCESS
 }
@@ -1054,10 +1149,15 @@ fn find(name: &[u8]) -> *const c_void {
         b"vkCreateDescriptorPool" => create_descriptor_pool,
         b"vkDestroyDescriptorPool" => destroy_descriptor_pool,
         b"vkAllocateDescriptorSets" => allocate_descriptor_sets,
+        b"vkFreeDescriptorSets" => free_descriptor_sets,
+        b"vkResetDescriptorPool" => reset_descriptor_pool,
         b"vkUpdateDescriptorSets" => update_descriptor_sets,
         b"vkCreateCommandPool" => create_command_pool,
         b"vkDestroyCommandPool" => destroy_command_pool,
         b"vkAllocateCommandBuffers" => allocate_command_buffers,
+        b"vkFreeCommandBuffers" => free_command_buffers,
+        b"vkResetCommandBuffer" => reset_command_buffer,
+        b"vkResetCommandPool" => reset_command_pool,
         b"vkBeginCommandBuffer" => begin_command_buffer,
         b"vkEndCommandBuffer" => end_command_buffer,
         b"vkCmdBindPipeline" => cmd_bind_pipeline,

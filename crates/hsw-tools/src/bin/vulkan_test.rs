@@ -204,6 +204,7 @@ fn load_driver(loader: Option<&str>) -> Result<Loader, i32> {
 /// The entry points that take the instance, loaded by name as the C test does.
 macro_rules! functions {
     ($( $field:ident = $name:literal : $ty:ident ),* $(,)?) => {
+        #[derive(Clone, Copy)]
         struct Functions {
             $( $field: vk::$ty, )*
         }
@@ -260,6 +261,11 @@ functions! {
     create_fence = c"vkCreateFence" : PfnCreateFence,
     destroy_fence = c"vkDestroyFence" : PfnDestroyFence,
     queue_submit = c"vkQueueSubmit" : PfnQueueSubmit,
+    free_command_buffers = c"vkFreeCommandBuffers" : PfnFreeCommandBuffers,
+    reset_command_buffer = c"vkResetCommandBuffer" : PfnResetCommandBuffer,
+    reset_command_pool = c"vkResetCommandPool" : PfnResetCommandPool,
+    free_descriptor_sets = c"vkFreeDescriptorSets" : PfnFreeDescriptorSets,
+    reset_descriptor_pool = c"vkResetDescriptorPool" : PfnResetDescriptorPool,
     wait_for_fences = c"vkWaitForFences" : PfnWaitForFences,
 }
 
@@ -1241,6 +1247,269 @@ fn test_buffers(gpu: &Gpu, queue: *mut c_void, commands: *mut c_void) -> Result<
     Ok(wrong != 0)
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemory {
+    size: u32,
+    page_faults: u32,
+    /// Working sets, pool usage and page file use, not looked at.
+    other: [usize; 8],
+    private_bytes: usize,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> *mut c_void;
+    fn K32GetProcessMemoryInfo(process: *mut c_void, out: *mut ProcessMemory, size: u32) -> i32;
+    fn GetProcessHandleCount(process: *mut c_void, count: *mut u32) -> i32;
+}
+
+/// What this process holds: private bytes and handles. Memory given to the GPU
+/// is not part of either, nor of the system's commit figure: what shows a leaked
+/// device is the memory its bookkeeping takes.
+fn holdings() -> (i64, i64) {
+    let mut process = ProcessMemory::default();
+    let mut handles = 0;
+    unsafe {
+        let size = size_of::<ProcessMemory>() as u32;
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process, size);
+        GetProcessHandleCount(GetCurrentProcess(), &mut handles);
+    }
+    (process.private_bytes as i64, i64::from(handles))
+}
+/// Creates, uses and releases everything, over and over: within one device with
+/// long-lived pools, then whole devices. What the process holds must not grow.
+fn test_lifetimes(
+    f: Functions,
+    physical: *mut c_void,
+    device_info: &vk::DeviceCreateInfo,
+) -> Result<bool, i32> {
+    const ROUNDS: u32 = 2000;
+    const WARMUP: u32 = 100;
+    const DEVICES: u32 = 60;
+    const MIB: i64 = 1 << 20;
+
+    let mut device: *mut c_void = null_mut();
+    check!((f.create_device)(
+        physical,
+        device_info,
+        null(),
+        &mut device
+    ));
+    let gpu = Gpu { f, device };
+    let mut queue: *mut c_void = null_mut();
+    unsafe { (gpu.f.get_device_queue)(device, 0, 0, &mut queue) };
+
+    let bindings: [vk::DescriptorSetLayoutBinding; 2] =
+        std::array::from_fn(|i| vk::DescriptorSetLayoutBinding {
+            binding: i as u32,
+            descriptor_type: vk::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: 1,
+            stage_flags: vk::SHADER_STAGE_COMPUTE_BIT,
+            immutable_samplers: null(),
+        });
+    let set_layout_info = vk::DescriptorSetLayoutCreateInfo {
+        s_type: vk::structure_type::DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        next: null(),
+        flags: 0,
+        binding_count: 2,
+        bindings: bindings.as_ptr(),
+    };
+    let mut set_layout = 0u64;
+    check!((gpu.f.create_descriptor_set_layout)(
+        device,
+        &set_layout_info,
+        null(),
+        &mut set_layout
+    ));
+    let layout_info = vk::PipelineLayoutCreateInfo {
+        s_type: vk::structure_type::PIPELINE_LAYOUT_CREATE_INFO,
+        next: null(),
+        flags: 0,
+        set_layout_count: 1,
+        set_layouts: &set_layout,
+        push_constant_range_count: 0,
+        push_constant_ranges: null(),
+    };
+    let mut layout = 0u64;
+    check!((gpu.f.create_pipeline_layout)(
+        device,
+        &layout_info,
+        null(),
+        &mut layout
+    ));
+    let pool_size = vk::DescriptorPoolSize {
+        descriptor_type: vk::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        descriptor_count: 2,
+    };
+    let pool_info = vk::DescriptorPoolCreateInfo {
+        s_type: vk::structure_type::DESCRIPTOR_POOL_CREATE_INFO,
+        next: null(),
+        flags: 0,
+        max_sets: 1,
+        pool_size_count: 1,
+        pool_sizes: &pool_size,
+    };
+    let command_pool_info = vk::CommandPoolCreateInfo {
+        s_type: vk::structure_type::COMMAND_POOL_CREATE_INFO,
+        next: null(),
+        flags: 0,
+        queue_family_index: 0,
+    };
+    let mut pool = 0u64;
+    let mut command_pool = 0u64;
+    check!((gpu.f.create_descriptor_pool)(
+        device,
+        &pool_info,
+        null(),
+        &mut pool
+    ));
+    check!((gpu.f.create_command_pool)(
+        device,
+        &command_pool_info,
+        null(),
+        &mut command_pool
+    ));
+
+    let shader = read_shader("arithmetic")?;
+    let mut wrong = 0;
+    let mut start = (0, 0);
+    for round in 0..ROUNDS {
+        if round == WARMUP {
+            start = holdings();
+        }
+        let input = make_buffer(&gpu, IN_BYTES)?;
+        let output = make_buffer(&gpu, OUT_BYTES as u64)?;
+        for (i, word) in mapped(input.data, 256).iter_mut().enumerate() {
+            *word = input_at(i as u32);
+        }
+        let module = create_module(&gpu, &shader)?;
+        let pipeline = new_pipeline(&gpu, module, layout, None)?;
+
+        let alloc = vk::DescriptorSetAllocateInfo {
+            s_type: vk::structure_type::DESCRIPTOR_SET_ALLOCATE_INFO,
+            next: null(),
+            descriptor_pool: pool,
+            descriptor_set_count: 1,
+            set_layouts: &set_layout,
+        };
+        let mut set = 0u64;
+        check!((gpu.f.allocate_descriptor_sets)(device, &alloc, &mut set));
+        let infos = [&input, &output].map(|b| vk::DescriptorBufferInfo {
+            buffer: b.buffer,
+            offset: 0,
+            range: vk::WHOLE_SIZE,
+        });
+        let write = vk::WriteDescriptorSet {
+            s_type: vk::structure_type::WRITE_DESCRIPTOR_SET,
+            next: null(),
+            dst_set: set,
+            dst_binding: 0,
+            dst_array_element: 0,
+            descriptor_count: 2,
+            descriptor_type: vk::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            image_info: null(),
+            buffer_info: infos.as_ptr(),
+            texel_buffer_view: null(),
+        };
+        unsafe { (gpu.f.update_descriptor_sets)(device, 1, &write, 0, null()) };
+
+        let cb_alloc = vk::CommandBufferAllocateInfo {
+            s_type: vk::structure_type::COMMAND_BUFFER_ALLOCATE_INFO,
+            next: null(),
+            command_pool,
+            level: vk::COMMAND_BUFFER_LEVEL_PRIMARY,
+            command_buffer_count: 2,
+        };
+        let mut commands = [null_mut::<c_void>(); 2];
+        check!((gpu.f.allocate_command_buffers)(
+            device,
+            &cb_alloc,
+            commands.as_mut_ptr()
+        ));
+        let begin = vk::CommandBufferBeginInfo {
+            s_type: vk::structure_type::COMMAND_BUFFER_BEGIN_INFO,
+            next: null(),
+            flags: 0,
+            inheritance_info: null(),
+        };
+        check!((gpu.f.begin_command_buffer)(commands[0], &begin));
+        unsafe {
+            (gpu.f.cmd_bind_pipeline)(commands[0], vk::PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            (gpu.f.cmd_bind_descriptor_sets)(
+                commands[0],
+                vk::PIPELINE_BIND_POINT_COMPUTE,
+                layout,
+                0,
+                1,
+                &set,
+                0,
+                null(),
+            );
+            (gpu.f.cmd_dispatch)(commands[0], 128, 1, 1);
+        }
+        check!((gpu.f.end_command_buffer)(commands[0]));
+        submit(&gpu, queue, commands[0], vk::NULL_HANDLE)?;
+        let results = mapped(output.data, OUT_BYTES / 4);
+        wrong += i32::from(results[1023] != arithmetic(1023));
+
+        // every way of giving things back, in turn
+        if round % 2 == 0 {
+            check!((gpu.f.reset_command_buffer)(commands[0], 0));
+            check!((gpu.f.free_descriptor_sets)(device, pool, 1, &set));
+        } else {
+            check!((gpu.f.reset_command_pool)(device, command_pool, 0));
+            check!((gpu.f.reset_descriptor_pool)(device, pool, 0));
+        }
+        unsafe {
+            (gpu.f.free_command_buffers)(device, command_pool, 2, commands.as_ptr());
+            (gpu.f.destroy_pipeline)(device, pipeline, null());
+            (gpu.f.destroy_shader_module)(device, module, null());
+        }
+        destroy_buffer(&gpu, &input);
+        destroy_buffer(&gpu, &output);
+    }
+    let end = holdings();
+    let (bytes, handles) = (end.0 - start.0, end.1 - start.1);
+    let leaked = bytes > MIB / 2 || handles > 8;
+    println!(
+        "recycling    {ROUNDS} rounds, {wrong} wrong, grew {} KiB and {handles} handles",
+        bytes / 1024
+    );
+    unsafe {
+        (gpu.f.destroy_command_pool)(device, command_pool, null());
+        (gpu.f.destroy_descriptor_pool)(device, pool, null());
+        (gpu.f.destroy_device)(device, null());
+    }
+
+    let mut start = (0, 0);
+    for cycle in 0..DEVICES {
+        if cycle == 2 {
+            start = holdings();
+        }
+        let mut device: *mut c_void = null_mut();
+        check!((gpu.f.create_device)(
+            physical,
+            device_info,
+            null(),
+            &mut device
+        ));
+        let gpu = Gpu { f: gpu.f, device };
+        let buffer = make_buffer(&gpu, MIB as u64)?;
+        destroy_buffer(&gpu, &buffer);
+        unsafe { (gpu.f.destroy_device)(device, null()) };
+    }
+    let end = holdings();
+    let (bytes, handles) = (end.0 - start.0, end.1 - start.1);
+    // a device that is not released keeps about 70 KiB here
+    let devices_leaked = bytes > MIB || handles > 8;
+    println!(
+        "devices      {DEVICES} cycles, grew {} KiB and {handles} handles",
+        bytes / 1024
+    );
+    Ok(wrong != 0 || leaked || devices_leaked)
+}
+
 fn run(args: &[String]) -> Result<i32, i32> {
     if args.len() < 2 || args[1] != "--submit" {
         println!("usage: vulkan_test.exe --submit");
@@ -1586,6 +1855,12 @@ fn run(args: &[String]) -> Result<i32, i32> {
     destroy_buffer(&gpu, &neighbour);
     unsafe {
         (gpu.f.destroy_device)(device, null());
+    }
+    failed |= match test_lifetimes(gpu.f, physical, &device_info) {
+        Ok(bad) => bad as i32,
+        Err(code) => code,
+    };
+    unsafe {
         (gpu.f.destroy_instance)(instance, null());
     }
     Ok((failed != 0) as i32)

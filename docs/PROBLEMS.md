@@ -1,0 +1,63 @@
+# Problems and how they were solved
+
+What went wrong or surprised us, newest first. Hardware facts are in
+[HARDWARE_NOTES.md](HARDWARE_NOTES.md).
+
+## Memory that was never released
+
+Some drivers grow while a program runs and never shrink. An audit found that ours
+would have:
+
+| Problem | Fix |
+|---|---|
+| GPU buffers, contexts and devices lived until the process exited | each is destroyed when its owner is dropped; buffers keep their device alive until then |
+| Enumerating adapters opened every one and closed none | all but the chosen one are closed at once |
+| The Vulkan driver kept its 64 MB heap after the last device was destroyed | the GPU is closed with the last logical device |
+| `vkFreeCommandBuffers`, `vkResetCommandBuffer`, `vkResetCommandPool`, `vkFreeDescriptorSets` and `vkResetDescriptorPool` were missing, so a program that recycles objects every frame could only allocate more | implemented |
+
+`vulkan_test` now creates, uses and releases everything 2000 times, then opens and
+closes 60 devices, and fails if private memory or handles grow. To check that it
+can fail, two releases were removed on purpose: it reported 712 KiB and 4 MiB of
+growth.
+
+Limit: memory given to the GPU does not show in the process's private bytes or in
+the system's commit figure. A leak is seen through the bookkeeping that goes with
+it, about 70 KiB per device, so a GPU allocation leaked without it could be missed.
+
+## Shaders are found from an instruction base
+
+The first disassembly of the captured vertex shader was empty. Kernel pointers in
+the state are offsets from the instruction base set by `STATE_BASE_ADDRESS`, not
+addresses, and a later `STATE_BASE_ADDRESS` in the same batch leaves it unchanged
+when its modify bit is clear.
+
+## Compact instructions
+
+Intel's kernels use an 8-byte form that needs tables to expand. We write the
+16-byte form of the same operation instead, and confirm it on the GPU against a
+CPU result (`pln`).
+
+## References that were stricter than the specification
+
+`ldexp` results too small for a normal float came back as zero: the GPU flushes
+them, as GLSL allows. The CPU reference now does the same.
+
+## An unfair comparison
+
+Our maths shader first looked 4.1 times longer than Intel's partly because the
+GLSL used a loop where the HLSL did not. Both sources now do the same work.
+
+## Porting from C to Rust
+
+- The code generator could be checked byte for byte: 80,000 random programs gave
+  identical kernels.
+- The SPIR-V front end could not: the C code emitted instructions in the order
+  MSVC happened to evaluate function arguments. Shader tests verify it instead.
+- The C front end used global state, so two threads could not compile at once.
+
+## Building and loading
+
+- The Vulkan loader ignores `VK_DRIVER_FILES` in elevated processes. The test
+  lowers its own integrity level first.
+- A compiler cache configured for the whole machine but not on `PATH` broke every
+  build. A git-ignored `.cargo/config.toml` in the repository turns it off.

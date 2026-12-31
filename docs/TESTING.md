@@ -26,6 +26,7 @@ pwsh -File tools\run-safe.ps1 target\release\spirv_test.exe --submit
 | the same with `--wide` | SIMD16 | code generator |
 | the same with `--spill` | scratch memory | code generator |
 | `vulkan_test.exe --submit third_party\build-loader\loader\vulkan-1.dll` | the driver through the loader, with out-of-bounds checks | driver |
+| the same | objects created and released 2000 times, 60 devices: memory must not grow | anything that allocates |
 | `math_test.exe --submit` | float precision | maths |
 | `compute_test.exe 8192 --submit` | a large dispatch | compute |
 | `draw.exe triangle --submit` | pixel-exact coverage | renderer |
