@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "render.h"
+#include "common.h"
 #include "eu.h"
 
 /* One buffer at a fixed GPU address, split into areas. */
@@ -58,36 +59,13 @@ static void write_state(const gen75_renderer *r)
     at(r, DYNAMIC_AREA + COLOR_CALC, color_calc, sizeof color_calc);
 }
 
-#define EMIT(...) do { const UINT32 c_[] = { __VA_ARGS__ }; \
-                       memcpy(p, c_, sizeof c_); p += sizeof c_ / 4; } while (0)
-
 /* Returns the number of bytes up to and including MI_BATCH_BUFFER_END. */
 static UINT build_batch(gen75_renderer *r, gen75_topology topology, UINT count)
 {
     UINT32 *p = r->batch;
     memset(p, 0, HSW_BATCH_BYTES);
 
-    EMIT(0x69040000);                                        /* PIPELINE_SELECT: 3D */
-    EMIT(0x7A000003, 0x01100002, 0, 0, 0);                   /* PIPE_CONTROL */
-    /* Register setup (MI_LOAD_REGISTER_IMM), values as observed. */
-    EMIT(0x11000001, 0x20C0, 0x004060C0);
-    EMIT(0x11000001, 0xB010, 0x01610000);                    /* L3 cache layout */
-    EMIT(0x11000001, 0xB020, 0x00080040);
-    EMIT(0x11000001, 0xB024, 0x00000000);
-    EMIT(0x11000001, 0x4040, 0x27FD007F);
-    EMIT(0x0C800000, 0x00280200);                            /* MI_URB_CLEAR */
-    EMIT(0x790A0001, 0x00540092, 0x00350092);
-    EMIT(0x680B0001);                                        /* 3DSTATE_VF_STATISTICS */
-    EMIT(0x79000002, 0, 0x3FFF3FFF, 0);                      /* DRAWING_RECTANGLE */
-    EMIT(0x11000001, 0x2418, 1);
-    EMIT(0x11000001, 0x241C, 1);
-    EMIT(0x11000001, 0xE184, 0x02000200);
-
-    EMIT(0x7A000003, 0x01000C1C, 0, 0, 0);                   /* flush, invalidate */
-    EMIT(0x61010008,                                         /* STATE_BASE_ADDRESS */
-         BASE | 0x551, (BASE + SURFACE_AREA) | 0x501, (BASE + DYNAMIC_AREA) | 0x501,
-         0x501, (BASE + SHADER_AREA) | 0x501,
-         0x80000001, 0x80000001, 0x00000001, 0x80000001);
+    p = gen75_preamble(p, BASE, BASE + SURFACE_AREA, BASE + DYNAMIC_AREA, BASE + SHADER_AREA);
     EMIT(0x780A5001, 0x40, 0);
     EMIT(0x11000001, 0x2418, 1);
 
@@ -174,7 +152,8 @@ int gen75_draw(gen75_renderer *r, gen75_topology topology, const float *xy, UINT
 
     /* SIMD8 pixel shader: colour into g124..g127, then the render target write. */
     UINT32 *code = (UINT32 *)((char *)r->bo.cpu + SHADER_AREA);
-    for (int i = 0; i < 4; i++) eu_mov8_imm_ud(code + i * 4, 124 + i, color[i]);
+    for (int i = 0; i < 4; i++)
+        eu_alu(code + i * 4, EU_MOV, EU_SIMD8, 0, 124 + i, 0, eu_imm(color[i]), eu_none());
     eu_rt_write8_eot(code + 16);
 
     float *v = (float *)((char *)r->bo.cpu + VERTEX_AREA);

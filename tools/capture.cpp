@@ -1,10 +1,12 @@
 /* Capture what Intel's D3D12 driver sends to its KMD, inside our own process.
  * Hooks the win32u syscall stubs; runs a plain buffer copy on the official driver.
- * usage: capture.exe [buffer_bytes] */
+ * usage: capture.exe [buffer_bytes]     a buffer copy
+ *        capture.exe compute            a small compute dispatch */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 
 typedef LONG NTSTATUS;
 #include <d3dkmthk.h>
@@ -149,6 +151,8 @@ static void report(int id, void *arg, NTSTATUS s)
     fflush(stdout);
 }
 
+static const char *out_dir = "captures\\bin";
+
 static void save(const char *kind, UINT64 va, const void *p, SIZE_T n)
 {
     char path[128];
@@ -156,8 +160,8 @@ static void save(const char *kind, UINT64 va, const void *p, SIZE_T n)
     SIZE_T got = 0;
     if (n > sizeof copy) n = sizeof copy;
     if (!ReadProcessMemory(GetCurrentProcess(), p, copy, n, &got)) return;
-    CreateDirectoryA("captures\\bin", NULL);
-    snprintf(path, sizeof path, "captures\\bin\\%s_%06llX.bin", kind, va);
+    CreateDirectoryA(out_dir, NULL);
+    snprintf(path, sizeof path, "%s\\%s_%06llX.bin", out_dir, kind, va);
     FILE *f = fopen(path, "wb");
     if (f) { fwrite(copy, 1, got, f); fclose(f); }
 }
@@ -175,11 +179,14 @@ static void before(int id, void *arg)
     } else if (id == H_SUBMIT) {
         D3DKMT_SUBMITCOMMAND *a = (D3DKMT_SUBMITCOMMAND *)arg;
         printf("-- before SubmitCommand commands=%llX\n", a->Commands);
+        static int submits;
+        out_dir = submits++ ? "captures\\bin_later" : "captures\\bin";
         save("batch", 0, (void *)a->Commands, a->CommandLength);
         for (int i = 0; i < 512; i++)
             if (allocs[i].cpu && allocs[i].va) save("alloc", allocs[i].va, allocs[i].cpu, allocs[i].bytes);
         {   /* everything replay.c needs to rebuild these buffers */
-            FILE *m = fopen("captures\\bin\\manifest.txt", "w");
+            char mp[64]; snprintf(mp, sizeof mp, "%s\\manifest.txt", out_dir);
+            FILE *m = fopen(mp, "w");
             for (int i = 0; m && i < 512; i++)
                 if (allocs[i].va && allocs[i].priv_size) {
                     fprintf(m, "%llX %llX %X %X\n", allocs[i].va, allocs[i].bytes / 4096, allocs[i].cflags, allocs[i].aflags);
@@ -236,9 +243,67 @@ static ID3D12Resource *buffer(ID3D12Device *d, D3D12_HEAP_TYPE type, UINT64 n, D
     return r;
 }
 
+/* One dispatch of 4 groups of 8 threads writing id * 3 + 7 into a buffer. */
+static int compute(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *ca,
+                   ID3D12GraphicsCommandList *cl, ID3D12Fence *f)
+{
+    static const char hlsl[] =
+        "RWByteAddressBuffer o : register(u0);\n"
+        "[numthreads(8,1,1)] void main(uint3 id : SV_DispatchThreadID)\n"
+        "{ o.Store(id.x * 4, id.x * 3 + 7); }\n";
+    ID3DBlob *cs, *rsb, *err = NULL;
+    ID3D12RootSignature *rs; ID3D12PipelineState *pso;
+    CHECK(D3DCompile(hlsl, sizeof hlsl - 1, NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &cs, &err));
+
+    D3D12_ROOT_PARAMETER param = { D3D12_ROOT_PARAMETER_TYPE_UAV };
+    D3D12_ROOT_SIGNATURE_DESC rsd = { 1, &param };
+    CHECK(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &err));
+    CHECK(d->CreateRootSignature(0, rsb->GetBufferPointer(), rsb->GetBufferSize(), IID_PPV_ARGS(&rs)));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+    pd.pRootSignature = rs; pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
+    CHECK(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso)));
+
+    D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
+    D3D12_RESOURCE_DESC bd = { D3D12_RESOURCE_DIMENSION_BUFFER, 0, 4096, 1, 1, 1, DXGI_FORMAT_UNKNOWN,
+                               { 1, 0 }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+    ID3D12Resource *uav;
+    CHECK(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                     NULL, IID_PPV_ARGS(&uav)));
+    ID3D12Resource *down = buffer(d, D3D12_HEAP_TYPE_READBACK, 4096, D3D12_RESOURCE_STATE_COPY_DEST);
+
+    cl->SetComputeRootSignature(rs);
+    cl->SetPipelineState(pso);
+    cl->SetComputeRootUnorderedAccessView(0, uav->GetGPUVirtualAddress());
+    cl->Dispatch(4, 1, 1);
+    CHECK(cl->Close());
+    printf("#### ExecuteCommandLists (compute)\n");
+    ID3D12CommandList *lists[] = { cl };
+    q->ExecuteCommandLists(1, lists);
+    CHECK(q->Signal(f, 1));
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(f->SetEventOnCompletion(1, ev));
+    if (WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) { printf("dispatch timed out\n"); return 1; }
+
+    /* Copy the result out in a second submission, so the first stays pure compute. */
+    CHECK(ca->Reset());
+    CHECK(cl->Reset(ca, NULL));
+    cl->CopyBufferRegion(down, 0, uav, 0, 4096);
+    CHECK(cl->Close());
+    printf("#### copy out\n");
+    q->ExecuteCommandLists(1, lists);
+    CHECK(q->Signal(f, 2));
+    CHECK(f->SetEventOnCompletion(2, ev));
+    if (WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) return 1;
+    UINT32 *p;
+    CHECK(down->Map(0, NULL, (void **)&p));
+    printf("#### compute result: %u %u %u %u\n", p[0], p[1], p[2], p[31]);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    UINT64 bytes = argc > 1 ? strtoull(argv[1], NULL, 0) : 4096;
+    int is_compute = argc > 1 && !strcmp(argv[1], "compute");
+    UINT64 bytes = argc > 1 && !is_compute ? strtoull(argv[1], NULL, 0) : 4096;
     InitializeCriticalSection(&cs);
     KMTFN hooks[H_COUNT] = { hook<0>, hook<1>, hook<2>, hook<3>, hook<4>, hook<5>, hook<6>, hook<7>, hook<8>, hook<9> };
     for (int i = 0; i < H_COUNT; i++)
@@ -254,6 +319,8 @@ int main(int argc, char **argv)
     CHECK(d->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&ca)));
     CHECK(d->CreateCommandList(0, qd.Type, ca, NULL, IID_PPV_ARGS(&cl)));
     CHECK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)));
+
+    if (is_compute) return compute(d, q, ca, cl, f);
 
     ID3D12Resource *up = buffer(d, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *down = buffer(d, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
