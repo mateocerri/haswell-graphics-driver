@@ -136,7 +136,7 @@ static int load_shader(const char *name, VkShaderModule *module)
  * command buffer with different constants. */
 static int test_buffers(VkQueue queue, VkCommandBuffer commands)
 {
-    static const uint32_t binding[4] = { 0, 2, 3, 7 };
+    static const uint32_t binding[4] = { 0, 2, 31, 63 };
     VkBuffer buffer[4];
     VkDeviceMemory memory[4];
     uint32_t *data[4];

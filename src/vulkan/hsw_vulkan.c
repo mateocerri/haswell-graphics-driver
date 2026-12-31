@@ -35,7 +35,7 @@ struct VkDevice_T         { VK_LOADER_DATA loader; struct VkQueue_T queue; };
 typedef struct { uint32_t page, pages; } memory;
 typedef struct { VkDeviceSize size, offset; memory *mem; } buffer;
 typedef struct { uint32_t *words; size_t count; } shader;
-typedef struct { ir_program program; uint32_t uses; } pipeline;    /* uses: a bit per IR buffer */
+typedef struct { ir_program program; uint64_t uses; } pipeline;    /* uses: a bit per binding */
 typedef struct { struct { buffer *buf; VkDeviceSize offset, range; } binding[BINDINGS]; } set;
 typedef struct set_node { set s; struct set_node *next; } set_node;
 typedef struct { set_node *sets; } pool;
@@ -338,7 +338,7 @@ static pipeline *build_pipeline(const VkComputePipelineCreateInfo *info)
     if (gen75_compile(&p->program, any, code)) { strcpy(error, "shader does not fit the registers"); goto fail; }
     for (int n = 0; n < p->program.count; n++) {
         const ir_inst *i = &p->program.inst[n];
-        if (i->op == IR_LOAD || i->op == IR_WRITE) p->uses |= 1u << i->imm;
+        if ((i->op == IR_LOAD || i->op == IR_WRITE) && i->imm < BINDINGS) p->uses |= 1ull << i->imm;
     }
     free(code);
     return p;
@@ -516,7 +516,7 @@ static VkResult run(const dispatch *d)
 {
     gen75_buffer buffers[IR_BUFFERS] = { { 0, 0 } };
     for (int i = 0; i < BINDINGS; i++)
-        if ((d->pipe->uses & (1u << i)) && resolve(d->set, i, &buffers[i])) return VK_ERROR_UNKNOWN;
+        if ((d->pipe->uses >> i & 1) && resolve(d->set, i, &buffers[i])) return VK_ERROR_UNKNOWN;
     memcpy(gpu.heap.cpu, d->push, sizeof d->push);
     buffers[IR_PUSH_BUFFER] = (gen75_buffer){ (uint32_t)(HEAP_VA - gpu.compute.bo.va), PUSH_BYTES / 4 };
     return gen75_run(&gpu.compute, d->groups, &d->pipe->program, buffers) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;

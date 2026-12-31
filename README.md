@@ -17,7 +17,7 @@ today:
 - translating a subset of SPIR-V compute shaders, written in GLSL, and running them
   on the GPU
 - the start of a Vulkan driver: ordinary compute programs run on it, with up to
-  8 storage buffers, push constants, workgroups of up to 512 invocations and 3D
+  64 storage buffers, push constants, workgroups of up to 512 invocations and 3D
   dispatches. It is not conformant, reports Vulkan 1.0, and has only been loaded
   directly by the test, not yet through the Khronos loader
 

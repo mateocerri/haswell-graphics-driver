@@ -2,8 +2,8 @@
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) readonly buffer A { uint a[]; };
 layout(set = 0, binding = 2) readonly buffer B { uint count; uint other; uint b[]; };
-layout(set = 0, binding = 3) buffer Sum { uint total[]; };
-layout(set = 0, binding = 7) writeonly buffer Out { uint o[]; };
+layout(set = 0, binding = 31) buffer Sum { uint total[]; };
+layout(set = 0, binding = 63) writeonly buffer Out { uint o[]; };
 layout(push_constant) uniform Push { uint scale; uint bias; float factor; };
 
 /* Several buffers, block members, a buffer both read and written, and push

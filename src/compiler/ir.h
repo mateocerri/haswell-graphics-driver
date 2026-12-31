@@ -16,8 +16,8 @@
 #define IR_LOOP_LIMIT 100000    /* interpreter only */
 /* Buffers are addressed by dword. An index outside one is wrapped if its length
  * is a power of two and otherwise clamped to the last element. */
-#define IR_BUFFERS       9
-#define IR_PUSH_BUFFER   8      /* push constants; 0..7 are descriptor bindings */
+#define IR_BUFFERS       65
+#define IR_PUSH_BUFFER   64     /* push constants; 0..63 are descriptor bindings */
 /* the sizes of buffers 0 and 1 in the one-input, one-output tests */
 #define IR_INPUT_DWORDS  256
 #define IR_OUTPUT_DWORDS 65536
