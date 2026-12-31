@@ -309,6 +309,9 @@ the order programs are likely to miss them.
 - [ ] L: `EXT_memory_object` and `EXT_semaphore` for Windows, to share with Vulkan
 - [ ] L: `KHR_blend_equation_advanced`, `ARB_fragment_shader_interlock`
 - [ ] XL: sparse textures, conservative rasterisation, mesh shaders (emulated)
+      Conservative rasterisation is needed anyway for feature levels 12_1 (tier 1)
+      and 12_2 (tier 3); Haswell has none. Expose it as the NVIDIA or Intel
+      extension: there is no ARB one.
 - [ ] **spike** M: `NV_DX_interop2`, sharing with a Direct3D that is not ours
 
 ---
