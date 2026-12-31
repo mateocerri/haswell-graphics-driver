@@ -102,3 +102,13 @@ Bit 31 of `3DSTATE_PS` dword 2 makes a thread's channels follow one instruction
 pointer. Intel sets it for kernels without flow control. With it set, a loop whose
 channels need different numbers of turns stops for all of them when the first is
 done. We leave it clear.
+
+## Scalar code on a SIMD4x2 vertex thread
+
+A vertex thread has two vertices, each attribute register holding one in each
+half. Reading component c with the region `<4;4,0>` from dword c gives channels
+0-3 the first vertex's value and 4-7 the second's, so scalar code runs unchanged
+as SIMD8, with three of every four channels wasted. Outputs are moved dword by
+dword into the URB message. The vertex entry is: header, position, then
+locations; the pixel shader reads from the second 256-bit unit, so its attribute
+n is location n.

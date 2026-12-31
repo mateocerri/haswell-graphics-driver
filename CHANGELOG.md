@@ -22,7 +22,8 @@ Not released yet.
 ### Driver
 - Vulkan 1.0 compute driver, loadable through the Khronos loader
 - Pipelines keep their compiled kernels instead of compiling on every dispatch
-- Fragment shaders compiled from SPIR-V: inputs, outputs, control flow and math
+- Vertex and fragment shaders compiled from SPIR-V: inputs, outputs, control flow
+  and math
 - Textures: nearest and linear sampling with wrapping, in the draw test
 - A third-party Vulkan compute program runs unmodified; `tools/run-app.ps1` runs
   a program on the driver without installing it

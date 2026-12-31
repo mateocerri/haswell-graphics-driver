@@ -1,9 +1,10 @@
 //! Render with our own state, shader and vertices, and check every pixel.
 //! Needs no captured files.
-//! usage: draw fill|triangle|vertex|color|nearest|linear|shader [--submit]
+//! usage: draw fill|triangle|vertex|color|nearest|linear|shader|shaders [--submit]
 //! From vertex on there is a vertex shader and colours are interpolated; the last
 //! two of these also sample a texture. shader runs tests/shaders/pixel.frag,
-//! compiled, and compares with the interpreter.
+//! compiled, and `shaders` adds tests/shaders/vertex.vert; both are compared
+//! with the interpreter.
 
 use hsw::gen75::codegen::{self, Buffer, Buffers};
 use hsw::gen75::render::{Filter, Renderer, Texture, Topology, Vertex};
@@ -77,8 +78,13 @@ fn sampled([u, v]: [f32; 2], filter: Filter) -> Option<[f32; 4]> {
 
 /// The values of the corners at a pixel centre, weighted by the areas opposite
 /// them.
-fn interpolated<const N: usize>(values: &[[f32; N]; 3], x: f32, y: f32) -> [f32; N] {
-    let corner = |i: usize| (TRI[i % 3 * 2], TRI[i % 3 * 2 + 1]);
+fn interpolated<const N: usize>(
+    corners: &[f32; 6],
+    values: &[[f32; N]; 3],
+    x: f32,
+    y: f32,
+) -> [f32; N] {
+    let corner = |i: usize| (corners[i % 3 * 2], corners[i % 3 * 2 + 1]);
     let area = |(ax, ay): (f32, f32), (bx, by): (f32, f32), (cx, cy): (f32, f32)| {
         (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
     };
@@ -98,11 +104,55 @@ enum Pixels {
     Interpolated,
     Textured(Filter),
     Compiled(Box<Program>),
+    Programs(Box<(Program, Program)>),
+}
+
+/// A triangle: corners in pixels, and what each carries to the pixel shader.
+#[derive(Clone, Copy)]
+struct Scene {
+    corners: [f32; 6],
+    colors: [[f32; 4]; 3],
+    uv: [[f32; 2]; 3],
+}
+
+const PLAIN: Scene = Scene {
+    corners: TRI,
+    colors: COLORS,
+    uv: UV,
+};
+
+/// What the vertex shader in `p` makes of `PLAIN`, run on the interpreter.
+fn transformed(p: &Program) -> Scene {
+    let mut scene = PLAIN;
+    for i in 0..3 {
+        let mut inputs = [0u32; 12];
+        let position = [
+            TRI[i * 2] / W as f32 * 2.0 - 1.0,
+            1.0 - TRI[i * 2 + 1] / H as f32 * 2.0,
+            0.0,
+            1.0,
+        ];
+        let attributes = position.iter().chain(&COLORS[i]).chain(&UV[i]);
+        for (to, from) in inputs.iter_mut().zip(attributes) {
+            *to = from.to_bits();
+        }
+        let mut memory = ir::Memory::new();
+        memory.inputs = &inputs;
+        ir::eval_at(p, &[0; 9], &mut memory);
+        let out = memory.outputs.map(f32::from_bits);
+        scene.corners[i * 2] = (out[0] + 1.0) * W as f32 / 2.0;
+        scene.corners[i * 2 + 1] = (1.0 - out[1]) * H as f32 / 2.0;
+        // locations 1 and 2 are slots 2 and 3
+        scene.colors[i].copy_from_slice(&out[8..12]);
+        scene.uv[i].copy_from_slice(&out[12..14]);
+    }
+    scene
 }
 
 /// The colour the shader in p gives a pixel centre.
-fn evaluate(p: &Program, x: f32, y: f32) -> [f32; 4] {
-    let (color, uv) = (interpolated(&COLORS, x, y), interpolated(&UV, x, y));
+fn evaluate(p: &Program, s: &Scene, x: f32, y: f32) -> [f32; 4] {
+    let color = interpolated(&s.corners, &s.colors, x, y);
+    let uv = interpolated(&s.corners, &s.uv, x, y);
     let mut inputs = [0u32; 12];
     for (to, from) in inputs[4..8].iter_mut().zip(color) {
         *to = from.to_bits();
@@ -112,23 +162,23 @@ fn evaluate(p: &Program, x: f32, y: f32) -> [f32; 4] {
     let mut memory = ir::Memory::new();
     memory.inputs = &inputs;
     ir::eval_at(p, &[0; 9], &mut memory);
-    memory.outputs.map(f32::from_bits)
+    std::array::from_fn(|c| f32::from_bits(memory.outputs[c]))
 }
 
 /// Nothing where the shader jumps within a hundredth of a pixel, so that either
 /// side is right.
-fn expected_at(p: &Program, x: f32, y: f32) -> Option<[f32; 4]> {
-    let centre = evaluate(p, x, y);
+fn expected_at(p: &Program, s: &Scene, x: f32, y: f32) -> Option<[f32; 4]> {
+    let centre = evaluate(p, s, x, y);
     let near = [(-0.01, 0.0), (0.01, 0.0), (0.0, -0.01), (0.0, 0.01)];
     near.iter()
         .all(|&(dx, dy)| {
-            let other = evaluate(p, x + dx, y + dy);
+            let other = evaluate(p, s, x + dx, y + dy);
             centre.iter().zip(other).all(|(a, b)| (a - b).abs() < 0.01)
         })
         .then_some(centre)
 }
 
-fn load_shader(name: &str) -> Result<Program, String> {
+fn load_shader(name: &str, stage: Stage) -> Result<Program, String> {
     let path = format!("build\\shaders\\{name}.spv");
     let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     let words: Vec<u32> = bytes
@@ -138,8 +188,8 @@ fn load_shader(name: &str) -> Result<Program, String> {
         .map(|&b| u32::from_le_bytes(b))
         .collect();
     let p = hsw::spirv::translate(&words)?;
-    if p.stage != Stage::Fragment {
-        return Err("not a fragment shader".into());
+    if p.stage != stage {
+        return Err(format!("{name}: not a {stage:?} shader"));
     }
     Ok(p)
 }
@@ -154,7 +204,16 @@ fn vertex_test(renderer: &mut Renderer, pixels: &Pixels, name: &str) -> Result<i
             uv: UV[i],
         })
         .collect();
+    let scene = match pixels {
+        Pixels::Programs(p) => transformed(&p.0),
+        _ => PLAIN,
+    };
     match *pixels {
+        Pixels::Programs(ref p) => {
+            let none: Buffers = [Buffer::default(); ir::BUFFERS];
+            let build = |p| codegen::compile(p, &none).map_err(|e| format!("{e:?}"));
+            renderer.draw_programs(&vertices, &build(&p.0)?, &build(&p.1)?, 3)?;
+        }
         Pixels::Compiled(ref p) => {
             let none: Buffers = [Buffer::default(); ir::BUFFERS];
             let kernel = codegen::compile(p, &none).map_err(|e| format!("{e:?}"))?;
@@ -180,7 +239,7 @@ fn vertex_test(renderer: &mut Renderer, pixels: &Pixels, name: &str) -> Result<i
     let tolerance = match pixels {
         Pixels::Textured(Filter::Linear) => 1.0 / 128.0,
         // its math is approximate
-        Pixels::Compiled(_) => 1.0 / 256.0,
+        Pixels::Compiled(_) | Pixels::Programs(_) => 1.0 / 256.0,
         _ => 1.0 / 512.0,
     };
     let px = renderer.pixels();
@@ -189,7 +248,7 @@ fn vertex_test(renderer: &mut Renderer, pixels: &Pixels, name: &str) -> Result<i
     for y in 0..H {
         for x in 0..W {
             let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let want = inside(&TRI, cx, cy);
+            let want = inside(&scene.corners, cx, cy);
             let at = ((y * W + x) * 4) as usize;
             let got: [f32; 4] = std::array::from_fn(|c| f32::from_bits(px[at + c]));
             let empty = px[at..at + 4].iter().all(|&v| v == 0);
@@ -197,12 +256,15 @@ fn vertex_test(renderer: &mut Renderer, pixels: &Pixels, name: &str) -> Result<i
             covered += i32::from(!empty);
             wrong += i32::from(if want {
                 let color = match *pixels {
-                    Pixels::Compiled(ref p) => expected_at(p, cx, cy),
+                    Pixels::Compiled(ref p) => expected_at(p, &scene, cx, cy),
+                    Pixels::Programs(ref p) => expected_at(&p.1, &scene, cx, cy),
                     Pixels::Flat(color) => Some(color),
-                    Pixels::Interpolated => Some(interpolated(&COLORS, cx, cy)),
+                    Pixels::Interpolated => {
+                        Some(interpolated(&scene.corners, &scene.colors, cx, cy))
+                    }
                     Pixels::Textured(filter) => {
-                        sampled(interpolated(&UV, cx, cy), filter).map(|t| {
-                            let c = interpolated(&COLORS, cx, cy);
+                        sampled(interpolated(&scene.corners, &scene.uv, cx, cy), filter).map(|t| {
+                            let c = interpolated(&scene.corners, &scene.colors, cx, cy);
                             std::array::from_fn(|i| t[i] * c[i])
                         })
                     }
@@ -257,10 +319,12 @@ fn bmp(px: &[u32]) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let modes = [
-        "fill", "triangle", "vertex", "color", "nearest", "linear", "shader",
+        "fill", "triangle", "vertex", "color", "nearest", "linear", "shader", "shaders",
     ];
     if args.len() < 2 || !modes.contains(&args[1].as_str()) {
-        println!("usage: draw.exe fill|triangle|vertex|color|nearest|linear|shader [--submit]");
+        println!(
+            "usage: draw.exe fill|triangle|vertex|color|nearest|linear|shader|shaders [--submit]"
+        );
         std::process::exit(1);
     }
     let triangle = args[1] == "triangle";
@@ -291,7 +355,17 @@ fn main() {
         "color" => Some(Pixels::Interpolated),
         "nearest" => Some(Pixels::Textured(Filter::Nearest)),
         "linear" => Some(Pixels::Textured(Filter::Linear)),
-        "shader" => match load_shader("pixel") {
+        "shaders" => match (
+            load_shader("vertex", Stage::Vertex),
+            load_shader("pixel", Stage::Fragment),
+        ) {
+            (Ok(v), Ok(f)) => Some(Pixels::Programs(Box::new((v, f)))),
+            (v, f) => {
+                eprintln!("{:?} {:?}", v.err(), f.err());
+                std::process::exit(1);
+            }
+        },
+        "shader" => match load_shader("pixel", Stage::Fragment) {
             Ok(p) => Some(Pixels::Compiled(Box::new(p))),
             Err(e) => {
                 eprintln!("{e}");

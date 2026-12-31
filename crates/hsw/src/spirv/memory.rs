@@ -32,6 +32,7 @@ pub(super) struct Member {
     pub offset: u32,
     pub matrix_stride: u32,
     pub row_major: bool,
+    pub builtin: Option<u32>,
 }
 
 fn gcd(a: u32, b: u32) -> u32 {

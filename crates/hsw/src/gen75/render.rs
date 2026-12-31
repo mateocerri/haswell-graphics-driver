@@ -78,6 +78,21 @@ pub enum Topology {
     Rectangle = 0x0F,
 }
 
+#[derive(Clone, Copy)]
+struct Varyings {
+    count: u32,
+    first_is_flat: bool,
+}
+
+/// What the built-in vertex shader passes on: the position again, which nothing
+/// interpolates, the colour and, for textures, the coordinate.
+const fn built_in(count: u32) -> Varyings {
+    Varyings {
+        count,
+        first_is_flat: true,
+    }
+}
+
 /// A linear image, with the state for drawing into it.
 pub struct Renderer<'a> {
     dev: &'a mut Device,
@@ -228,7 +243,9 @@ fn textured_shader() -> Vec<u32> {
 
 /// The batch that draws `count` vertices and makes the image visible to the
 /// CPU. Ends with MI_BATCH_BUFFER_END.
-fn build_batch(topology: Topology, count: u32, vertex_stage: bool, textured: bool) -> Vec<u32> {
+/// `varyings` is what the pixel shader takes: how many locations, and whether
+/// the first is taken from one vertex instead of interpolated.
+fn build_batch(topology: Topology, count: u32, vertex_stage: bool, varyings: Varyings) -> Vec<u32> {
     let mut p = Vec::new();
     common::preamble(
         &mut p,
@@ -281,7 +298,7 @@ fn build_batch(topology: Topology, count: u32, vertex_stage: bool, textured: boo
     emit(&[
         0x781F_000C,
         // attributes passed to the pixel shader, and how much of the entry to read
-        if textured { 0x00C0_1010 } else { 0x0080_0810 },
+        (varyings.count << 22) | (varyings.count.div_ceil(2) << 11) | 0x10,
         0x0001_0000,
         0x0003_0002,
         0x0005_0004,
@@ -291,7 +308,7 @@ fn build_batch(topology: Topology, count: u32, vertex_stage: bool, textured: boo
         0x000D_000C,
         0x000F_000E,
         0,
-        u32::from(vertex_stage), // the first attribute is not interpolated
+        u32::from(varyings.first_is_flat),
         0,
         0,
     ]); // SBE
@@ -416,7 +433,11 @@ impl<'a> Renderer<'a> {
             self.bo.write(offset, &one);
         }
 
-        let batch = build_batch(topology, count, false, false);
+        let none = Varyings {
+            count: 2,
+            first_is_flat: false,
+        };
+        let batch = build_batch(topology, count, false, none);
         self.dev.submit(&batch)
     }
 
@@ -432,7 +453,7 @@ impl<'a> Renderer<'a> {
             Some(color) => shader(color.map(f32::to_bits)),
             None => interpolating_shader(),
         };
-        self.draw_shaded(vertices, &pixel, false)
+        self.draw_shaded(vertices, &vertex_shader(), &pixel, built_in(2))
     }
 
     /// As `draw_colored`, with the colour multiplied by the texture.
@@ -461,26 +482,51 @@ impl<'a> Renderer<'a> {
             Filter::Linear => [0x0032_4001, 0x000E_0003, 0, 0x0007_E800],
         };
         self.bo.write((DYNAMIC_AREA + SAMPLER) as usize, &sampler);
-        self.draw_shaded(vertices, &textured_shader(), true)
+        self.draw_shaded(vertices, &vertex_shader(), &textured_shader(), built_in(3))
     }
 
     /// Draws with a compiled fragment shader. Its location 0 is the position,
     /// 1 the colour and 2 the texture coordinate.
     pub fn draw_with(&mut self, vertices: &[Vertex], kernel: &[u32]) -> Result {
-        if kernel.len() > PIXEL_KERNEL_DWORDS {
-            return Err("pixel shader too long".into());
-        }
-        self.draw_shaded(vertices, kernel, true)
+        self.draw_shaded(vertices, &vertex_shader(), kernel, built_in(3))
     }
 
-    fn draw_shaded(&mut self, vertices: &[Vertex], pixel: &[u32], textured: bool) -> Result {
+    /// Draws with compiled vertex and fragment shaders. The vertex inputs are at
+    /// locations 0 (position as x, y, 0, 1), 1 (colour) and 2 (coordinate), and
+    /// the pixel shader takes ``locations`` of what the vertex shader writes.
+    pub fn draw_programs(
+        &mut self,
+        vertices: &[Vertex],
+        vertex: &[u32],
+        pixel: &[u32],
+        locations: u32,
+    ) -> Result {
+        let varyings = Varyings {
+            count: locations.max(1),
+            first_is_flat: false,
+        };
+        self.draw_shaded(vertices, vertex, pixel, varyings)
+    }
+
+    /// With a vertex shader, the positions are clip space; `draw_colored` and
+    /// the like take pixels and convert.
+    fn draw_shaded(
+        &mut self,
+        vertices: &[Vertex],
+        vertex: &[u32],
+        pixel: &[u32],
+        varyings: Varyings,
+    ) -> Result {
+        if pixel.len() > PIXEL_KERNEL_DWORDS || vertex.len() > PIXEL_KERNEL_DWORDS {
+            return Err("shader too long".into());
+        }
         let count = vertices.len() as u32;
         if !(3..=MAX_VERTICES).contains(&count) || !count.is_multiple_of(3) {
             return Err(format!("vertex count {count} out of range"));
         }
         self.bo.write(SHADER_AREA as usize, pixel);
         self.bo
-            .write((SHADER_AREA + VERTEX_KERNEL) as usize, &vertex_shader());
+            .write((SHADER_AREA + VERTEX_KERNEL) as usize, vertex);
         self.set_surface(FLOAT_SURFACE);
 
         // the viewport takes clip space, y up, to pixels, y down
@@ -498,7 +544,7 @@ impl<'a> Renderer<'a> {
             self.bo.write(offset, &data.map(f32::to_bits));
         }
 
-        let batch = build_batch(Topology::Triangles, count, true, textured);
+        let batch = build_batch(Topology::Triangles, count, true, varyings);
         self.dev.submit(&batch)
     }
 }

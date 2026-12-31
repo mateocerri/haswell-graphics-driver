@@ -9,8 +9,10 @@
 
 /// The most instructions a program may have.
 pub const MAX: usize = 4096;
-/// Locations a fragment shader's inputs can use.
-pub const MAX_LOCATIONS: u32 = 16;
+/// Locations that graphics stages' inputs and outputs can use.
+pub const MAX_LOCATIONS: u32 = 6;
+/// Output slots: the position and the locations.
+pub const MAX_SLOTS: usize = 1 + MAX_LOCATIONS as usize;
 /// The most invocations in a workgroup.
 pub const MAX_LOCAL: u32 = 1024;
 /// Buffers are addressed by dword. An index outside one is wrapped if its length
@@ -39,8 +41,8 @@ macro_rules! ops {
 }
 
 ops! {
-    /// Fragment shaders: component imm % 4 of the input at location imm / 4,
-    /// interpolated. It comes before `Id` so that the values stay one range.
+    /// Graphics stages: component imm % 4 of the input at location imm / 4,
+    /// interpolated for a fragment shader. It comes before `Id` so that the values stay one range.
     Input,
     /// Component imm % 3 of the global (imm < 3), local (< 6) or workgroup (< 9) id.
     Id,
@@ -90,7 +92,9 @@ ops! {
     Barrier,
     /// Make this thread's buffer writes visible to others.
     Fence,
-    /// Fragment shaders: component imm of the colour is a.
+    /// Graphics stages: component imm % 4 of output slot imm / 4 is a. A vertex
+    /// shader's slot 0 is the position and slot 1 + n is location n; a fragment
+    /// shader's slot 0 is the colour.
     Output,
 }
 
@@ -131,6 +135,7 @@ pub enum Stage {
     #[default]
     Compute,
     Fragment,
+    Vertex,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -230,10 +235,10 @@ fn atomic(op: u32, old: u32, value: u32) -> u32 {
 #[derive(Default)]
 pub struct Memory<'a> {
     pub buffers: Vec<Option<&'a mut [u32]>>,
-    /// Of a fragment shader: the interpolated inputs, by location and component,
-    /// and the colour it wrote.
+    /// Of a graphics shader: the inputs by location and component, and what it
+    /// wrote to each output slot.
     pub inputs: &'a [u32],
-    pub outputs: [u32; 4],
+    pub outputs: [u32; 4 * MAX_SLOTS],
 }
 
 impl<'a> Memory<'a> {
@@ -313,7 +318,7 @@ impl Invocation {
             let value = match i.op {
                 Op::Input => Some(memory.inputs.get(i.imm as usize).copied().unwrap_or(0)),
                 Op::Output => {
-                    memory.outputs[i.imm as usize % 4] = a;
+                    memory.outputs[i.imm as usize % (4 * MAX_SLOTS)] = a;
                     None
                 }
                 Op::Id => Some(ids[i.imm as usize]),

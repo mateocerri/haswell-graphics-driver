@@ -68,6 +68,9 @@ pub enum Src {
     Grf(u32),
     /// One dword of a register, read by every channel.
     Scalar(u32, u32),
+    /// Read `<4;4,0>` from component c: channels 0-3 get dword c of the
+    /// register and channels 4-7 dword 4 + c.
+    Halves(u32, u32),
     Imm(u32),
 }
 
@@ -75,7 +78,7 @@ impl Src {
     fn file(self) -> u32 {
         match self {
             Src::None => 0,
-            Src::Grf(_) | Src::Scalar(..) => 1,
+            Src::Grf(_) | Src::Scalar(..) | Src::Halves(..) => 1,
             Src::Imm(_) => 3,
         }
     }
@@ -84,6 +87,7 @@ impl Src {
         match self {
             Src::Grf(reg) => (reg << 5) | (4 << 21) | (3 << 18) | (1 << 16),
             Src::Scalar(reg, dword) => (dword * 4) | (reg << 5),
+            Src::Halves(reg, c) => (c * 4) | (reg << 5) | (3 << 21) | (2 << 18),
             _ => 0,
         }
     }

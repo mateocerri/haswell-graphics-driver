@@ -1,4 +1,4 @@
-//! IR to a Gen7.5 kernel: compute in SIMD8 or SIMD16, fragment in SIMD8.
+//! IR to a Gen7.5 kernel: compute in SIMD8 or SIMD16, graphics stages in SIMD8.
 //!
 //! Register layout. A per-channel value takes w registers, w being 1 (SIMD8) or
 //! 2 (SIMD16).
@@ -16,7 +16,13 @@
 //!
 //! A fragment thread's payload is r0-r1, the barycentrics in r2-r3, then two
 //! registers of plane coefficients for each input location. Its colour is g124 to
-//! g127. It has no scratch space.
+//! g127.
+//!
+//! A vertex thread takes two vertices. Its payload is r0, then a register for
+//! each input location holding one vertex in each half. All four channels of a
+//! half compute the same scalar for their vertex, so that the code is the same as
+//! for other stages. It ends with a URB write of a header, the vertex header, the
+//! position and the locations. Graphics stages have no scratch space.
 
 use super::eu::{self, Src, math_function};
 use crate::ir::{self, Op, Program, Stage, aop};
@@ -362,15 +368,27 @@ fn attempt(
 ) -> Result<Vec<u32>, Failure> {
     let simd = simd(p);
     let fragment = p.stage == Stage::Fragment;
-    let payload = if fragment {
-        let inputs = p.inst.iter().filter(|i| i.op == Op::Input);
-        PLANES + 2 * inputs.map(|i| i.imm / 4 + 1).max().unwrap_or(0)
-    } else {
-        LOCAL + 3 * (simd / 8)
+    let vertex = p.stage == Stage::Vertex;
+    let graphics = fragment || vertex;
+    let locations = |op: Op, first_slot: u32| {
+        let used = p.inst.iter().filter(|i| i.op == op);
+        used.map(|i| (i.imm / 4 + 1).saturating_sub(first_slot))
+            .max()
+            .unwrap_or(0)
+    };
+    // the URB message: header, vertex header, position, locations
+    let urb_length = 3 + locations(Op::Output, 1);
+    let urb = END + 1 - urb_length;
+    let payload = match p.stage {
+        Stage::Fragment => PLANES + 2 * locations(Op::Input, 0),
+        Stage::Vertex => 1 + locations(Op::Input, 0),
+        Stage::Compute => LOCAL + 3 * (simd / 8),
     };
     let mut r = Layout::new(simd, payload);
     if fragment {
         r.last = COLOUR - 1;
+    } else if vertex {
+        r.last = urb - 1;
     }
     let (w, exec) = (r.w, r.exec);
     if let Some(registers) = registers {
@@ -414,13 +432,27 @@ fn attempt(
         for c in 0..4 {
             e.mov_all(eu::SIMD8, COLOUR + c, 0, Src::Imm(0));
         }
+    } else if vertex {
+        // the header carries the entries' handles; enable every channel
+        e.mov_all(eu::SIMD8, urb, 0, Src::Grf(0));
+        e.code.push(eu::alu(
+            eu::OR,
+            eu::SIMD1,
+            eu::ALL_CHANNELS,
+            (urb, 5),
+            Src::Scalar(urb, 5),
+            Src::Imm(0xFF00),
+        ));
+        for register in urb + 1..=END {
+            e.mov_all(eu::SIMD8, register, 0, Src::Imm(0));
+        }
     } else {
         e.mov_all(eu::SIMD8, r.header, 0, Src::Imm(0));
         e.mov_all(eu::SIMD1, r.header, 5, Src::Imm(out.offset & !1023));
         e.mov_all(eu::SIMD1, r.header, 7, Src::Imm(0xFFFF));
     }
     // global id = group * size + local
-    for axis in 0..if fragment { 0 } else { 3 } {
+    for axis in 0..if graphics { 0 } else { 3 } {
         let id = r.id + axis * w;
         e.op(
             eu::MOV,
@@ -490,11 +522,25 @@ fn attempt(
         };
 
         match i.op {
+            Op::Input if vertex => {
+                let from = Src::Halves(1 + i.imm / 4, i.imm % 4);
+                e.op(eu::MOV, 0, dst, from, Src::None);
+            }
             Op::Input => {
                 let (location, component) = (i.imm / 4, i.imm % 4);
                 let plane = PLANES + 2 * location + component / 2;
                 e.code
                     .push(eu::pln(dst, plane, (component % 2) * 4, BARYCENTRICS));
+            }
+            Op::Output if vertex => {
+                let Src::Grf(value) = a else {
+                    unreachable!("operands are registers")
+                };
+                let register = urb + 2 + i.imm / 4;
+                for half in [0, 4] {
+                    let from = Src::Scalar(value, half);
+                    e.mov_all(eu::SIMD1, register, half + i.imm % 4, from);
+                }
             }
             Op::Output => e.op(eu::MOV, 0, COLOUR + i.imm, a, Src::None),
             Op::Id => {
@@ -647,7 +693,7 @@ fn attempt(
     }
 
     if let Some(victim) = new_victim {
-        if fragment {
+        if graphics {
             return Err(Failure::Error(Error::TooLarge));
         }
         if (spills.count + 1) * w * 32 > SCRATCH_BYTES {
@@ -698,8 +744,12 @@ fn attempt(
         e.code[at] = o;
     }
 
-    if fragment {
-        e.code.push(eu::rt_write8_eot());
+    if graphics {
+        e.code.push(if fragment {
+            eu::rt_write8_eot()
+        } else {
+            eu::urb_write_eot(urb, urb_length)
+        });
         return Ok(e.code.into_iter().flatten().collect());
     }
     if !p.has_writes() {
@@ -729,9 +779,17 @@ pub fn compile_limited(
     let last_use = analyse(p).ok_or(Error::Invalid)?;
     let foreign = p.inst.iter().any(|i| match p.stage {
         Stage::Compute => matches!(i.op, Op::Input | Op::Output),
-        Stage::Fragment => matches!(i.op, Op::Id | Op::Barrier | Op::Fence),
+        Stage::Fragment | Stage::Vertex => matches!(i.op, Op::Id | Op::Barrier | Op::Fence),
     });
-    if foreign || p.inst.iter().any(|i| i.op == Op::Output && i.imm >= 4) {
+    let outputs = match p.stage {
+        Stage::Vertex => 4 * ir::MAX_SLOTS as u32,
+        _ => 4,
+    };
+    let beyond = p.inst.iter().any(|i| {
+        (i.op == Op::Output && i.imm >= outputs)
+            || (i.op == Op::Input && i.imm >= 4 * ir::MAX_LOCATIONS)
+    });
+    if foreign || beyond {
         return Err(Error::Invalid);
     }
     if !p.has_writes() && buffers[1].dwords == 0 {

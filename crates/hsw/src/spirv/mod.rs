@@ -1,4 +1,4 @@
-//! SPIR-V compute and fragment shaders to IR.
+//! SPIR-V compute, vertex and fragment shaders to IR.
 //!
 //! Function calls are inlined. Specialization constants take the values given.
 //! Supported: workgroups of up to 1024 invocations;
@@ -110,8 +110,8 @@ struct Translator<'w> {
     innermost: flow::Breakable,
     members: HashMap<(u32, u32), memory::Member>,
     phis: Vec<Phi>,
-    /// The fragment colour's variables.
-    colour: Vec<u32>,
+    /// Each output slot's variables, copied out when the shader ends.
+    outputs: Vec<(u32, Vec<u32>)>,
 }
 
 impl<'w> Translator<'w> {
@@ -262,17 +262,22 @@ impl<'w> Translator<'w> {
         self.too_long()
     }
 
-    /// An input or the colour of a fragment shader: a float scalar or vector,
-    /// held in variables like a local one.
+    /// An input or output of a graphics stage: a float scalar or vector, or a
+    /// vertex shader's built-in block, held in variables like a local one.
     fn interface(&mut self, at: usize, input: bool) -> Result {
         let w = self.instruction_at(at)?;
         let ty = self.id(w[1])?.pointee;
         let n = self.flat(ty);
+        let block = !input && self.p.stage == Stage::Vertex && self.id(w[2])?.location.is_none();
         let component = match self.type_op(ty) {
             op::TYPE_VECTOR => self.instruction_at(self.id(ty)?.def.unwrap_or(0))?[2],
             _ => ty,
         };
-        if !(1..=4).contains(&n) || self.type_op(component) != op::TYPE_FLOAT {
+        if block {
+            if n < 4 {
+                return unsupported("unsupported built-in outputs", w[2]);
+            }
+        } else if !(1..=4).contains(&n) || self.type_op(component) != op::TYPE_FLOAT {
             return unsupported("only float vectors between stages", w[2]);
         }
         let location = self.id(w[2])?.location.unwrap_or(0);
@@ -289,7 +294,12 @@ impl<'w> Translator<'w> {
             vars.push(self.op1(Op::Var, initial));
         }
         if !input {
-            self.colour.clone_from(&vars);
+            let slot = match self.p.stage {
+                Stage::Vertex if !block => 1 + location,
+                _ => 0,
+            };
+            // of the block, only the position goes anywhere
+            self.outputs.push((slot, vars[..n.min(4)].to_vec()));
         }
         let id = self.id_mut(w[2])?;
         id.kind = Kind::Variable(vars);
@@ -317,6 +327,7 @@ impl<'w> Translator<'w> {
                     self.p.stage = match w[1] {
                         EXECUTION_MODEL_COMPUTE => Stage::Compute,
                         EXECUTION_MODEL_FRAGMENT => Stage::Fragment,
+                        EXECUTION_MODEL_VERTEX => Stage::Vertex,
                         model => return unsupported("unsupported shader stage", model),
                     };
                     self.entry_point = w[2];
@@ -345,6 +356,7 @@ impl<'w> Translator<'w> {
                     let member = self.members.entry((w[1], w[2])).or_default();
                     match w[3] {
                         DECORATION_ROW_MAJOR => member.row_major = true,
+                        DECORATION_BUILT_IN => member.builtin = Some(w[4]),
                         DECORATION_OFFSET => member.offset = w[4],
                         DECORATION_MATRIX_STRIDE => member.matrix_stride = w[4] / 4,
                         _ => {}
@@ -415,12 +427,21 @@ impl<'w> Translator<'w> {
                     let binding = self.id(w[2])?.binding;
                     let location = self.id(w[2])?.location;
                     let fragment = self.p.stage == Stage::Fragment;
+                    let vertex = self.p.stage == Stage::Vertex;
+                    // gl_PerVertex: the block of built-in outputs, position first
+                    let per_vertex = self.members.get(&(pointee, 0)).and_then(|m| m.builtin)
+                        == Some(BUILT_IN_POSITION);
                     let kind = match (storage, builtin) {
-                        (STORAGE_CLASS_INPUT, None) if fragment && location.is_some() => {
+                        (STORAGE_CLASS_INPUT, None)
+                            if (fragment || vertex) && location.is_some() =>
+                        {
                             inputs.push(at);
                             None
                         }
-                        (STORAGE_CLASS_OUTPUT, None) if fragment && location == Some(0) => {
+                        (STORAGE_CLASS_OUTPUT, None)
+                            if (fragment && location == Some(0))
+                                || (vertex && (location.is_some() || per_vertex)) =>
+                        {
                             outputs.push(at);
                             None
                         }
@@ -663,13 +684,14 @@ fn run(words: &[u32], specialization: &[(u32, u32)]) -> Result<Program> {
         innermost: flow::Breakable::default(),
         members: HashMap::new(),
         phis: Vec::new(),
-        colour: Vec::new(),
+        outputs: Vec::new(),
     };
     let entry = t.declarations()?;
     t.function_body(entry)?;
-    for c in 0..t.colour.len() {
-        let value = t.colour[c];
-        t.emit(Op::Output, value, 0, 0, c as u32);
+    for (slot, vars) in std::mem::take(&mut t.outputs) {
+        for (c, value) in vars.into_iter().enumerate() {
+            t.emit(Op::Output, value, 0, 0, slot * 4 + c as u32);
+        }
     }
     t.too_long()?;
     Ok(t.p)
