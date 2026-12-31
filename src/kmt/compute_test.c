@@ -19,7 +19,13 @@ int main(int argc, char **argv)
     static gen75_compute c;
     if (hsw_open(&dev) || gen75_compute_init(&c, &dev)) return 1;
     if (!submit) { printf("dry run: nothing submitted\n"); return 0; }
-    if (gen75_dispatch(&c, groups, 7)) return 1;
+    static ir_program p;                                  /* id * 3 + 7 */
+    int id = ir_emit(&p, IR_ID, 0, 0, 0);
+    int two = ir_emit(&p, IR_ADD, id, id, 0);
+    int three = ir_emit(&p, IR_ADD, two, id, 0);
+    int seven = ir_emit(&p, IR_CONST, 0, 0, 7);
+    ir_emit(&p, IR_ADD, three, seven, 0);
+    if (gen75_dispatch(&c, groups, &p)) return 1;
 
     UINT n = groups * GEN75_LOCAL_SIZE, total = GEN75_MAX_GROUPS * GEN75_LOCAL_SIZE, wrong = 0;
     for (UINT i = 0; i < total; i++) wrong += c.out[i] != (i < n ? i * 3 + 7 : 0);

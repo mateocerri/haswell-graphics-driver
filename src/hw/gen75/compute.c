@@ -2,7 +2,6 @@
  * Direct3D 12 compute dispatch on this GPU. */
 #include "compute.h"
 #include "common.h"
-#include "eu.h"
 
 #define BASE         0x00800000u
 #define SHADER_AREA  0x00000u
@@ -15,33 +14,6 @@
 #define CURBE_BYTES  0x60u          /* 2 shared registers + local IDs */
 
 #define OUTPUT_BYTES (GEN75_MAX_GROUPS * GEN75_LOCAL_SIZE * 4)
-
-/* Payload: r0 header (r0.1 = group x), r1-r2 constants, r3 local x per channel. */
-static void write_kernel(UINT32 *k, UINT32 add)
-{
-    enum { HEADER = 4, ADDRESS = 5, DATA = 6, ID = 10, END = 127 };
-    const eu_src none = eu_none();
-
-    /* Message header: zero, then buffer offset from the general state base and
-     * a full channel mask. */
-    eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, HEADER, 0, eu_imm(0), none);          k += 4;
-    eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, HEADER, 5, eu_imm(OUTPUT_AREA), none); k += 4;
-    eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, HEADER, 7, eu_imm(0xFFFF), none);      k += 4;
-
-    /* id = group * 8 + local */
-    eu_alu(k, EU_SHL, EU_SIMD8, 0, ID, 0, eu_scalar(0, 1), eu_imm(3));   k += 4;
-    eu_alu(k, EU_ADD, EU_SIMD8, 0, ID, 0, eu_grf(ID), eu_grf(3));        k += 4;
-    /* byte offset = id * 4 */
-    eu_alu(k, EU_SHL, EU_SIMD8, 0, ADDRESS, 0, eu_grf(ID), eu_imm(2));   k += 4;
-    /* value = id * 3 + add */
-    eu_alu(k, EU_ADD, EU_SIMD8, 0, DATA, 0, eu_grf(ID), eu_grf(ID));     k += 4;
-    eu_alu(k, EU_ADD, EU_SIMD8, 0, DATA, 0, eu_grf(DATA), eu_grf(ID));   k += 4;
-    eu_alu(k, EU_ADD, EU_SIMD8, 0, DATA, 0, eu_grf(DATA), eu_imm(add));  k += 4;
-
-    eu_stateless_write8(k, HEADER);                                      k += 4;
-    eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, END, 0, eu_grf(0), none); k += 4;
-    eu_thread_end(k, END);
-}
 
 int gen75_compute_init(gen75_compute *c, hsw_device *dev)
 {
@@ -96,9 +68,9 @@ static UINT build_batch(gen75_compute *c, UINT groups)
     return (UINT)(p - c->batch) * 4;
 }
 
-int gen75_dispatch(gen75_compute *c, UINT groups, UINT32 add)
+int gen75_dispatch(gen75_compute *c, UINT groups, const ir_program *program)
 {
     if (!groups || groups > GEN75_MAX_GROUPS) return 1;
-    write_kernel((UINT32 *)((char *)c->bo.cpu + SHADER_AREA), add);
+    if (gen75_compile(program, OUTPUT_AREA, (UINT32 *)((char *)c->bo.cpu + SHADER_AREA))) return 1;
     return hsw_submit(c->dev, c->batch, build_batch(c, groups));
 }

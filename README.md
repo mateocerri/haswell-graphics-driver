@@ -11,6 +11,9 @@ today:
 - submitting its own GPU commands through Intel's kernel driver
 - drawing flat-coloured 2D triangles into an image, with its own pipeline state,
   vertices and pixel shader
+- running compute shaders
+- compiling a small integer intermediate representation to Haswell machine code,
+  checked on the GPU against a CPU interpreter
 
 ## Goal
 
@@ -59,6 +62,8 @@ sent to the GPU.
 pwsh -File tools\run-safe.ps1 build\probe.exe --submit
 pwsh -File tools\run-safe.ps1 build\draw.exe triangle --submit    # build\triangle.bmp
 pwsh -File tools\run-safe.ps1 build\draw.exe fill --submit
+pwsh -File tools\run-safe.ps1 build\compute.exe 128 --submit
+pwsh -File tools\run-safe.ps1 build\compiler_test.exe 300 12345 --submit
 ```
 
 Research tools, which replay what Intel's driver does:
@@ -78,6 +83,9 @@ your user name and environment variables.
 ## Layout
 
 - `src/kmt/` kernel interface layer and test programs
-- `src/hw/gen75/` Haswell commands, shader encoding and renderer
+- `src/compiler/` intermediate representation
+- `src/hw/gen75/` Haswell commands, instruction encoding, code generation,
+  renderer and compute
+- `tests/` `eu_test` and `compiler_test`; `build.cmd` runs their offline parts
 - `tools/capture.cpp` logs what Intel's driver sends to the kernel
 - `tools/run-safe.ps1` guarded test runner

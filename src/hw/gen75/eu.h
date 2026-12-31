@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-enum { EU_MOV = 0x01, EU_AND = 0x05, EU_SHL = 0x09, EU_ADD = 0x40 };
+enum { EU_MOV = 0x01, EU_AND = 0x05, EU_OR = 0x06, EU_XOR = 0x07, EU_SHR = 0x08, EU_SHL = 0x09, EU_ADD = 0x40 };
 enum { EU_SIMD1 = 0, EU_SIMD8 = 3, EU_SIMD16 = 4 };     /* log2 of the width */
 #define EU_ALL_CHANNELS 0x200u                          /* ignore the dispatch mask */
 
