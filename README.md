@@ -40,8 +40,17 @@ cd third_party\vulkan_minimal_compute
 ..\..\tools\run-app.ps1 .\mandelbrot.exe
 ```
 
-Only compute works: programs that draw to a window will not run. A program on
-this driver is not protected by the test guard.
+Sascha Willems' headless examples run too, one computing and one drawing into an
+image file:
+
+```
+cmd /c tools\build-examples.cmd
+.\tools\run-app.ps1 build\examples\computeheadless.exe
+.\tools\run-app.ps1 build\examples\renderheadless.exe     # writes headless.ppm
+```
+
+Compute and offscreen drawing work; programs that draw to a window will not run
+yet. A program on this driver is not protected by the test guard.
 
 ## Goal
 

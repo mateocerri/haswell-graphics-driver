@@ -27,6 +27,8 @@ Not released yet.
 - Vulkan graphics, offscreen: images, render passes, framebuffers, graphics
   pipelines, vertex buffers, draws and copies
 - `gl_VertexIndex` and `gl_InstanceIndex`
+- Sascha Willems' `computeheadless` and `renderheadless` examples run
+  correctly on the driver (`tools\build-examples.cmd`)
 - Textures in Vulkan fragment shaders: `texture()` on up to 16 combined image
   samplers, nearest and linear filters, repeat, mirror and clamp
 - Uniform buffers and push constants in vertex and fragment shaders
