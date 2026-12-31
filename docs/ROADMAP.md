@@ -26,14 +26,14 @@ size, so this shows movement, not how much work is left.
 | Phase 2: driver foundations | 0 / 9 | `..........` |
 | Phase 3: 3D pipeline | 0 / 21 | `..........` |
 | Phase 4: on screen | 0 / 4 | `..........` |
-| Phase 5: Vulkan 1.0 | 0 / 7 | `..........` |
+| Phase 5: Vulkan 1.0 | 0 / 9 | `..........` |
 | Phase 6: Vulkan 1.1 and 1.2 | 0 / 3 | `..........` |
 | Phase 7: OpenGL | 0 / 8 | `..........` |
 | Phase 8: DirectX 12, levels 11_0 and 11_1 | 0 / 6 | `..........` |
 | Phase 9: feature levels 12_0 to 12_2 | 0 / 2 | `..........` |
 | Phase 10: performance, compiler | 0 / 11 | `..........` |
 | Phase 11: performance, driver and 3D | 1 / 6 | `#.........` |
-| **All** | 19 / 106 | `#.........` |
+| **All** | 19 / 108 | `#.........` |
 <!-- progress:end -->
 
 ## Overview
@@ -159,6 +159,8 @@ The largest shared piece. Each step starts by capturing what Intel's driver send
 - [ ] XL: fix what the suite finds, group by group
 - [ ] M: run public sample programs, then a simple game
 - [ ] M: an installer and uninstaller, opt-in, with a restore point
+- [ ] M: OpenGL contexts without a window: EGL with `EGL_KHR_surfaceless_context` in our own library, since WGL needs one
+- [ ] S: register and unregister the Vulkan driver for the whole system, with a switch to disable it
 
 ## Phase 6: Vulkan 1.1 and 1.2
 
