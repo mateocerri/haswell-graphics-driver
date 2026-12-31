@@ -1,0 +1,45 @@
+cmake_minimum_required(VERSION 3.20)
+project(hsw-umd LANGUAGES C CXX)
+
+if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "hsw-umd builds with MSVC for 64-bit Windows only.")
+endif()
+
+add_compile_options(/W3)
+add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+# Programs go straight into the build directory with every generator.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}>")
+
+# Kernel interface and Gen7.5 hardware code.
+add_library(hsw STATIC
+    src/kmt/hsw_kmt.c
+    src/hw/gen75/codegen.c
+    src/hw/gen75/compute.c
+    src/hw/gen75/render.c)
+target_link_libraries(hsw PUBLIC gdi32)
+
+add_executable(probe src/kmt/probe.c)
+target_link_libraries(probe PRIVATE gdi32)
+
+add_executable(draw src/kmt/draw.c)
+target_link_libraries(draw PRIVATE hsw)
+
+add_executable(compute src/kmt/compute_test.c)
+target_link_libraries(compute PRIVATE hsw)
+
+# Research tools that observe and replay Intel's driver.
+add_executable(capture tools/capture.cpp)
+target_link_libraries(capture PRIVATE d3d12 d3dcompiler)
+
+add_executable(replay src/kmt/replay.c src/kmt/snapshot.c)
+target_link_libraries(replay PRIVATE hsw)
+
+add_executable(eu_test tests/eu_test.c)
+add_executable(compiler_test tests/compiler_test.c)
+target_link_libraries(compiler_test PRIVATE hsw)
+
+# ctest runs only what needs no GPU. The GPU tests are run by hand through
+# tools/run-safe.ps1.
+enable_testing()
+add_test(NAME eu_encoding COMMAND eu_test)
+add_test(NAME compiler_offline COMMAND compiler_test 2000)

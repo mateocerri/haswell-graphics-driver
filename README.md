@@ -47,10 +47,19 @@ installs a driver or changes system settings.
 
 ## Build
 
-Needs Visual Studio 2022 (or Build Tools) with C++, and a Windows SDK.
+Needs Visual Studio 2022 (or Build Tools) with C++ and its CMake tools, and a
+Windows SDK. `build.cmd` configures with CMake, builds and runs the offline tests.
 
 ```
 .\build.cmd
+```
+
+With CMake 3.20 or newer on your `PATH` you can also run it directly:
+
+```
+cmake -S . -B build
+cmake --build build --config Release
+ctest --test-dir build -C Release
 ```
 
 ## Run
@@ -86,6 +95,6 @@ your user name and environment variables.
 - `src/compiler/` intermediate representation
 - `src/hw/gen75/` Haswell commands, instruction encoding, code generation,
   renderer and compute
-- `tests/` `eu_test` and `compiler_test`; `build.cmd` runs their offline parts
+- `tests/` `eu_test` and `compiler_test`; `ctest` runs their offline parts
 - `tools/capture.cpp` logs what Intel's driver sends to the kernel
 - `tools/run-safe.ps1` guarded test runner
