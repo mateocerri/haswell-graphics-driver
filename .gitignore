@@ -1,0 +1,19 @@
+# build output
+build/
+*.exe
+*.obj
+*.pdb
+
+# memory dumps: contain data from the machine that made them, plus Intel's shader code
+captures/
+*.bin
+
+# personal notes
+docs/process.md
+
+# local settings and secrets
+.env
+.claude/
+.codegraph/
+.vs/
+.vscode/

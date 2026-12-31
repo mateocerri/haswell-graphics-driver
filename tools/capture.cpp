@@ -1,0 +1,278 @@
+/* Capture what Intel's D3D12 driver sends to its KMD, inside our own process.
+ * Hooks the win32u syscall stubs; runs a plain buffer copy on the official driver.
+ * usage: capture.exe [buffer_bytes] */
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <d3d12.h>
+
+typedef LONG NTSTATUS;
+#include <d3dkmthk.h>
+
+typedef NTSTATUS (NTAPI *KMTFN)(void *);
+enum { H_DEVICE, H_CTXV, H_CTX, H_ALLOC, H_MAPVA, H_RESIDENT, H_LOCK2, H_SUBMIT, H_RENDER, H_ESCAPE, H_COUNT };
+static const char *names[H_COUNT] = {
+    "NtGdiDdDDICreateDevice", "NtGdiDdDDICreateContextVirtual", "NtGdiDdDDICreateContext",
+    "NtGdiDdDDICreateAllocation", "NtGdiDdDDIMapGpuVirtualAddress", "NtGdiDdDDIMakeResident",
+    "NtGdiDdDDILock2", "NtGdiDdDDISubmitCommand", "NtGdiDdDDIRender", "NtGdiDdDDIEscape" };
+static KMTFN orig[H_COUNT];
+static CRITICAL_SECTION cs;
+
+static struct { D3DKMT_HANDLE h; UINT64 va; void *cpu; UINT64 bytes;
+                UINT cflags, aflags, priv_size; BYTE priv[1096]; } allocs[512];
+static int find_alloc(D3DKMT_HANDLE h)
+{
+    static int n;
+    for (int i = 0; i < n; i++) if (allocs[i].h == h) return i;
+    if (n == 512) return 511;
+    allocs[n].h = h; return n++;
+}
+
+static void dump(const char *tag, const void *p, UINT n)
+{
+    printf("  %s (%u bytes)\n", tag, n);
+    if (!p) return;
+    const UINT32 *d = (const UINT32 *)p;
+    for (UINT i = 0; i < n / 4; i++) {
+        if (i % 8 == 0) printf("    +%03X:", i * 4);
+        printf(" %08X", d[i]);
+        if (i % 8 == 7 || i == n / 4 - 1) printf("\n");
+    }
+}
+
+/* Read possibly-unmapped memory safely and print only non-zero rows. */
+static void peek(const char *tag, UINT64 addr, UINT n)
+{
+    MEMORY_BASIC_INFORMATION m = { 0 };
+    static UINT32 buf[4096];
+    SIZE_T got = 0;
+    VirtualQuery((void *)addr, &m, sizeof m);
+    printf("  %s @%llX state=%lX type=%lX protect=%lX regionbase=%p regionsize=%llX\n", tag, addr,
+           m.State, m.Type, m.Protect, m.AllocationBase, (UINT64)m.RegionSize);
+    if (n > sizeof buf) n = sizeof buf;
+    if (!ReadProcessMemory(GetCurrentProcess(), (void *)addr, buf, n, &got)) { printf("    unreadable\n"); return; }
+    for (UINT i = 0; i < n / 4; i += 8) {
+        UINT32 any = 0;
+        for (UINT k = 0; k < 8; k++) any |= buf[i + k];
+        if (!any) continue;
+        printf("    +%04X:", i * 4);
+        for (UINT k = 0; k < 8; k++) printf(" %08X", buf[i + k]);
+        printf("\n");
+    }
+}
+
+static void report(int id, void *arg, NTSTATUS s)
+{
+    printf("== %s -> 0x%08lX\n", names[id] + 9, (unsigned long)s);
+    switch (id) {
+    case H_DEVICE: {
+        D3DKMT_CREATEDEVICE *a = (D3DKMT_CREATEDEVICE *)arg;
+        printf("  flags=%08X\n", *(UINT *)&a->Flags);
+    } break;
+    case H_CTXV: {
+        D3DKMT_CREATECONTEXTVIRTUAL *a = (D3DKMT_CREATECONTEXTVIRTUAL *)arg;
+        printf("  node=%u affinity=%u flags=%08X hint=%d hContext=%08X\n", a->NodeOrdinal,
+               a->EngineAffinity, a->Flags.Value, a->ClientHint, a->hContext);
+        dump("context private", a->pPrivateDriverData, a->PrivateDriverDataSize);
+    } break;
+    case H_CTX: {
+        D3DKMT_CREATECONTEXT *a = (D3DKMT_CREATECONTEXT *)arg;
+        printf("  node=%u flags=%08X hint=%d\n", a->NodeOrdinal, a->Flags.Value, a->ClientHint);
+        dump("context private", a->pPrivateDriverData, a->PrivateDriverDataSize);
+    } break;
+    case H_ALLOC: {
+        D3DKMT_CREATEALLOCATION *a = (D3DKMT_CREATEALLOCATION *)arg;
+        printf("  flags=%08X n=%u hResource=%08X\n", *(UINT *)&a->Flags, a->NumAllocations, a->hResource);
+        dump("global private", a->pPrivateDriverData, a->PrivateDriverDataSize);
+        dump("runtime private", a->pPrivateRuntimeData, a->PrivateRuntimeDataSize);
+        for (UINT i = 0; i < a->NumAllocations; i++) {
+            D3DDDI_ALLOCATIONINFO2 *ai = &a->pAllocationInfo2[i];
+            printf("  alloc[%u] h=%08X sysmem=%p flags=%08X priority=%u\n", i, ai->hAllocation,
+                   ai->pSystemMem, *(UINT *)&ai->Flags, ai->Priority);
+            dump("allocation private", ai->pPrivateDriverData, ai->PrivateDriverDataSize);
+            int k = find_alloc(ai->hAllocation);
+            allocs[k].cflags = *(UINT *)&a->Flags; allocs[k].aflags = *(UINT *)&ai->Flags;
+            if (ai->PrivateDriverDataSize == sizeof allocs[k].priv) {
+                memcpy(allocs[k].priv, ai->pPrivateDriverData, sizeof allocs[k].priv);
+                allocs[k].priv_size = sizeof allocs[k].priv;
+            }
+        }
+    } break;
+    case H_MAPVA: {
+        D3DDDI_MAPGPUVIRTUALADDRESS *a = (D3DDDI_MAPGPUVIRTUALADDRESS *)arg;
+        printf("  h=%08X pages=%llu offpages=%llu base=%llX min=%llX max=%llX prot=%llX driverprot=%llX -> va=%llX\n",
+               a->hAllocation, a->SizeInPages, a->OffsetInPages, a->BaseAddress, a->MinimumAddress,
+               a->MaximumAddress, a->Protection.Value, a->DriverProtection, a->VirtualAddress);
+        if (a->hAllocation) {
+            int i = find_alloc(a->hAllocation);
+            allocs[i].va = a->VirtualAddress; allocs[i].bytes = a->SizeInPages * 4096;
+        }
+    } break;
+    case H_RESIDENT: {
+        D3DDDI_MAKERESIDENT *a = (D3DDDI_MAKERESIDENT *)arg;
+        printf("  n=%u flags=%08X fence=%llu:", a->NumAllocations, *(UINT *)&a->Flags, a->PagingFenceValue);
+        for (UINT i = 0; i < a->NumAllocations; i++) printf(" %08X", a->AllocationList[i]);
+        printf("\n");
+    } break;
+    case H_LOCK2: {
+        D3DKMT_LOCK2 *a = (D3DKMT_LOCK2 *)arg;
+        printf("  h=%08X flags=%08X -> cpu=%p\n", a->hAllocation, a->Flags.Value, a->pData);
+        allocs[find_alloc(a->hAllocation)].cpu = a->pData;
+    } break;
+    case H_SUBMIT: {
+        D3DKMT_SUBMITCOMMAND *a = (D3DKMT_SUBMITCOMMAND *)arg;
+        printf("  commands=%llX length=%u flags=%08X contexts=%u primaries=%u history=%u\n", a->Commands,
+               a->CommandLength, *(UINT *)&a->Flags, a->BroadcastContextCount, a->NumPrimaries, a->NumHistoryBuffers);
+        dump("submit private", a->pPrivateDriverData, a->PrivateDriverDataSize);
+        peek("commands", a->Commands, a->CommandLength);
+        if (a->PrivateDriverDataSize >= 0x38)
+            peek("submit private +30 ptr", *(UINT64 *)((char *)a->pPrivateDriverData + 0x30), 256);
+        for (int i = 0; i < 512; i++)
+            if (allocs[i].cpu && allocs[i].va && a->Commands >= allocs[i].va &&
+                a->Commands + a->CommandLength <= allocs[i].va + allocs[i].bytes) {
+                printf("  batch lives in allocation %08X\n", allocs[i].h);
+                dump("batch", (char *)allocs[i].cpu + (a->Commands - allocs[i].va), a->CommandLength);
+                break;
+            }
+    } break;
+    case H_ESCAPE: {
+        D3DKMT_ESCAPE *a = (D3DKMT_ESCAPE *)arg;
+        printf("  type=%d flags=%08X hContext=%08X\n", a->Type, a->Flags.Value, a->hContext);
+        dump("escape private", a->pPrivateDriverData, a->PrivateDriverDataSize);
+    } break;
+    case H_RENDER: {
+        D3DKMT_RENDER *a = (D3DKMT_RENDER *)arg;
+        printf("  length=%u allocs=%u patches=%u\n", a->CommandLength, a->AllocationCount, a->PatchLocationCount);
+        dump("render private", a->pPrivateDriverData, a->PrivateDriverDataSize);
+    } break;
+    }
+    fflush(stdout);
+}
+
+static void save(const char *kind, UINT64 va, const void *p, SIZE_T n)
+{
+    char path[128];
+    static BYTE copy[0x100000];
+    SIZE_T got = 0;
+    if (n > sizeof copy) n = sizeof copy;
+    if (!ReadProcessMemory(GetCurrentProcess(), p, copy, n, &got)) return;
+    CreateDirectoryA("captures\\bin", NULL);
+    snprintf(path, sizeof path, "captures\\bin\\%s_%06llX.bin", kind, va);
+    FILE *f = fopen(path, "wb");
+    if (f) { fwrite(copy, 1, got, f); fclose(f); }
+}
+
+/* State of the pointed-to data as the KMD receives it. */
+static void before(int id, void *arg)
+{
+    if (id == H_CTXV) {
+        D3DKMT_CREATECONTEXTVIRTUAL *a = (D3DKMT_CREATECONTEXTVIRTUAL *)arg;
+        if (a->PrivateDriverDataSize >= 8) {
+            printf("-- before CreateContextVirtual pid=%lX tid=%lX\n", GetCurrentProcessId(), GetCurrentThreadId());
+            dump("context private", a->pPrivateDriverData, a->PrivateDriverDataSize);
+            peek("context private +0 ptr", *(UINT64 *)a->pPrivateDriverData, 128);
+        }
+    } else if (id == H_SUBMIT) {
+        D3DKMT_SUBMITCOMMAND *a = (D3DKMT_SUBMITCOMMAND *)arg;
+        printf("-- before SubmitCommand commands=%llX\n", a->Commands);
+        save("batch", 0, (void *)a->Commands, a->CommandLength);
+        for (int i = 0; i < 512; i++)
+            if (allocs[i].cpu && allocs[i].va) save("alloc", allocs[i].va, allocs[i].cpu, allocs[i].bytes);
+        {   /* everything replay.c needs to rebuild these buffers */
+            FILE *m = fopen("captures\\bin\\manifest.txt", "w");
+            for (int i = 0; m && i < 512; i++)
+                if (allocs[i].va && allocs[i].priv_size) {
+                    fprintf(m, "%llX %llX %X %X\n", allocs[i].va, allocs[i].bytes / 4096, allocs[i].cflags, allocs[i].aflags);
+                    save("desc", allocs[i].va, allocs[i].priv, allocs[i].priv_size);
+                }
+            if (m) fclose(m);
+        }
+        dump("submit private", a->pPrivateDriverData, a->PrivateDriverDataSize);
+        if (a->PrivateDriverDataSize >= 0x38)
+            peek("submit private +30 ptr", *(UINT64 *)((char *)a->pPrivateDriverData + 0x30), 64);
+    }
+}
+
+template <int N> static NTSTATUS NTAPI hook(void *arg)
+{
+    EnterCriticalSection(&cs);
+    before(N, arg);
+    LeaveCriticalSection(&cs);
+    NTSTATUS s = orig[N](arg);
+    EnterCriticalSection(&cs);
+    report(N, arg, s);
+    LeaveCriticalSection(&cs);
+    return s;
+}
+
+/* Syscall stubs are position independent, so a byte copy serves as the trampoline. */
+static bool install(int id, KMTFN fn)
+{
+    unsigned char *t = (unsigned char *)GetProcAddress(LoadLibraryW(L"win32u.dll"), names[id]);
+    if (!t || memcmp(t, "\x4C\x8B\xD1\xB8", 4)) return false;
+    void *copy = VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    memcpy(copy, t, 32);
+    orig[id] = (KMTFN)copy;
+    unsigned char jmp[12] = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0 };
+    memcpy(jmp + 2, &fn, 8);
+    DWORD old;
+    if (!VirtualProtect(t, sizeof jmp, PAGE_EXECUTE_READWRITE, &old)) return false;
+    memcpy(t, jmp, sizeof jmp);
+    VirtualProtect(t, sizeof jmp, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), t, sizeof jmp);
+    return true;
+}
+
+#define CHECK(x) do { HRESULT hr_ = (x); if (FAILED(hr_)) { printf("FAILED %s 0x%08lX\n", #x, hr_); return 1; } } while (0)
+
+static ID3D12Resource *buffer(ID3D12Device *d, D3D12_HEAP_TYPE type, UINT64 n, D3D12_RESOURCE_STATES st)
+{
+    D3D12_HEAP_PROPERTIES hp = { type };
+    D3D12_RESOURCE_DESC rd = { D3D12_RESOURCE_DIMENSION_BUFFER, 0, n, 1, 1, 1, DXGI_FORMAT_UNKNOWN,
+                               { 1, 0 }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE };
+    ID3D12Resource *r = NULL;
+    printf("#### CreateCommittedResource type=%d bytes=%llu\n", type, n);
+    d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, NULL, IID_PPV_ARGS(&r));
+    return r;
+}
+
+int main(int argc, char **argv)
+{
+    UINT64 bytes = argc > 1 ? strtoull(argv[1], NULL, 0) : 4096;
+    InitializeCriticalSection(&cs);
+    KMTFN hooks[H_COUNT] = { hook<0>, hook<1>, hook<2>, hook<3>, hook<4>, hook<5>, hook<6>, hook<7>, hook<8>, hook<9> };
+    for (int i = 0; i < H_COUNT; i++)
+        if (!install(i, hooks[i])) { printf("cannot hook %s\n", names[i]); return 1; }
+
+    ID3D12Device *d; ID3D12CommandQueue *q; ID3D12CommandAllocator *ca;
+    ID3D12GraphicsCommandList *cl; ID3D12Fence *f;
+    printf("#### D3D12CreateDevice\n");
+    CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)));
+    D3D12_COMMAND_QUEUE_DESC qd = { D3D12_COMMAND_LIST_TYPE_DIRECT };
+    printf("#### queue, allocator, list\n");
+    CHECK(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&q)));
+    CHECK(d->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&ca)));
+    CHECK(d->CreateCommandList(0, qd.Type, ca, NULL, IID_PPV_ARGS(&cl)));
+    CHECK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)));
+
+    ID3D12Resource *up = buffer(d, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12Resource *down = buffer(d, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!up || !down) return 1;
+    UINT32 *p;
+    CHECK(up->Map(0, NULL, (void **)&p));
+    for (UINT64 i = 0; i < bytes / 4; i++) p[i] = 0x11223344;
+    up->Unmap(0, NULL);
+
+    cl->CopyBufferRegion(down, 0, up, 0, bytes);
+    CHECK(cl->Close());
+    printf("#### ExecuteCommandLists\n");
+    ID3D12CommandList *lists[] = { cl };
+    q->ExecuteCommandLists(1, lists);
+    CHECK(q->Signal(f, 1));
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(f->SetEventOnCompletion(1, ev));
+    if (WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) { printf("copy timed out\n"); return 1; }
+    CHECK(down->Map(0, NULL, (void **)&p));
+    printf("#### copy result: %08X\n", p[0]);
+    return 0;
+}
