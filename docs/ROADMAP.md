@@ -277,6 +277,31 @@ that uses WebGPU works: `navigator.gpu.requestAdapter()` returns our adapter.
 - [ ] L: implement what is required (at least the graphics pipeline)
 - [ ] M: run WebGPU sample pages and compare with another GPU's result
 ---
+## Goal: a safe, experimental replacement
+
+Using this driver day to day, by choice, with a way back. One program at a time
+comes first; the whole system only where it can be undone, which today means
+Vulkan.
+
+- [ ] M: a versioned install folder, so that what is registered does not change
+      with every build
+- [ ] M: survive a hung or faulty shader: report a lost device, never take the
+      process or the desktop with it
+- [ ] M: a list of programs known to work, run again before each release
+- [ ] S: a way to turn the driver off that works when programs on it do not start
+- [ ] **spike** M: what OpenGL and Direct3D allow per program without touching
+      Intel's registration
+
+## Our own OpenGL extensions
+
+After 4.6, and as extensions under our own prefix: the version number is
+Khronos's, and a program must be able to ask for each feature.
+
+- [ ] M: design command lists recorded on any thread and run on one
+- [ ] M: immutable pipeline state objects
+- [ ] M: measure what each saves in CPU time against plain OpenGL
+
+---
 ## Debugging and profiling
 
 Standard interfaces first, so that existing tools work, then what only the driver
