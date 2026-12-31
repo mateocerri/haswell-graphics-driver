@@ -9,12 +9,11 @@
 #define GEN75_MAX_THREADS   64      /* per workgroup */
 
 /* A buffer as the kernel sees it: offset bytes from the general state base, a
- * multiple of 4, and its length. An index outside it is wrapped if the length
- * is a power of two and otherwise clamped to the last element. */
+ * multiple of 4, and its length (0: not bound). See ir.h about indices. */
 typedef struct { uint32_t offset, dwords; } gen75_buffer;
 
 /* Returns 0, or 1 if the program is empty or malformed. */
-int gen75_compile(const ir_program *p, gen75_buffer in, gen75_buffer out,
+int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
                   uint32_t code[GEN75_KERNEL_DWORDS]);
 
 #endif

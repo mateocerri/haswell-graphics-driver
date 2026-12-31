@@ -1,5 +1,5 @@
 /* The beginning of a Vulkan driver (ICD) for Haswell: enough to run compute
- * shaders with a storage buffer in and one out. It is not conformant, so it
+ * shaders with storage buffers and push constants. It is not conformant, so it
  * reports only Vulkan 1.0 and only what it can do.
  *
  * Submissions run one dispatch at a time and wait for the GPU, which makes
@@ -19,6 +19,8 @@
 #define PAGE_BYTES      4096u
 #define HEAP_PAGES      (HEAP_BYTES / PAGE_BYTES)
 #define BUFFER_ALIGN    1024u
+#define BINDINGS        IR_PUSH_BUFFER
+#define PUSH_BYTES      128u
 
 #define API static VKAPI_ATTR
 #define HANDLE_OF(type, p) ((type)(uintptr_t)(p))
@@ -33,15 +35,16 @@ struct VkDevice_T         { VK_LOADER_DATA loader; struct VkQueue_T queue; };
 typedef struct { uint32_t page, pages; } memory;
 typedef struct { VkDeviceSize size, offset; memory *mem; } buffer;
 typedef struct { uint32_t *words; size_t count; } shader;
-typedef struct { ir_program program; int reads; } pipeline;
-typedef struct { struct { buffer *buf; VkDeviceSize offset, range; } binding[2]; } set;
+typedef struct { ir_program program; uint32_t uses; } pipeline;    /* uses: a bit per IR buffer */
+typedef struct { struct { buffer *buf; VkDeviceSize offset, range; } binding[BINDINGS]; } set;
 typedef struct set_node { set s; struct set_node *next; } set_node;
 typedef struct { set_node *sets; } pool;
-typedef struct { pipeline *pipe; set *set; UINT groups[3]; } dispatch;
+typedef struct { pipeline *pipe; set *set; UINT groups[3]; uint32_t push[PUSH_BYTES / 4]; } dispatch;
 struct VkCommandBuffer_T {
     VK_LOADER_DATA loader;
     pipeline *pipe;
     set *set;
+    uint32_t push[PUSH_BYTES / 4];
     dispatch *list;
     uint32_t count, capacity;
     VkResult status;
@@ -66,6 +69,7 @@ static int gpu_ready(void)
         InitializeCriticalSection(&gpu.lock);
         gpu.state = hsw_open(&gpu.dev) || gen75_compute_init(&gpu.compute, &gpu.dev) ||
                     hsw_bo_alloc(&gpu.dev, &gpu.heap, HEAP_VA, HEAP_BYTES) ? -1 : 1;
+        gpu.used[0] = 1;            /* the first page holds the push constants */
     }
     return gpu.state > 0;
 }
@@ -131,8 +135,9 @@ API void VKAPI_CALL hsw_GetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysic
     l->maxStorageBufferRange = HEAP_BYTES;
     l->maxMemoryAllocationCount = 4096;
     l->maxBoundDescriptorSets = 1;
-    l->maxPerStageDescriptorStorageBuffers = l->maxDescriptorSetStorageBuffers = 2;
-    l->maxPerStageResources = 2;
+    l->maxPerStageDescriptorStorageBuffers = l->maxDescriptorSetStorageBuffers = BINDINGS;
+    l->maxPerStageResources = BINDINGS;
+    l->maxPushConstantsSize = PUSH_BYTES;
     for (int axis = 0; axis < 3; axis++) {
         l->maxComputeWorkGroupCount[axis] = 0xFFFF;
         l->maxComputeWorkGroupSize[axis] = IR_MAX_LOCAL;
@@ -291,13 +296,13 @@ API void VKAPI_CALL hsw_DestroyShaderModule(VkDevice d, VkShaderModule h, const 
     free(s);
 }
 
-/* The layout objects carry nothing: the only layout supported is fixed. */
+/* The layout objects carry nothing: the shader says what it uses. */
 API VkResult VKAPI_CALL hsw_CreateDescriptorSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo *info,
     const VkAllocationCallbacks *a, VkDescriptorSetLayout *out)
 {
     for (uint32_t i = 0; i < info->bindingCount; i++) {
         const VkDescriptorSetLayoutBinding *b = &info->pBindings[i];
-        if (b->binding > 1 || b->descriptorCount != 1 || b->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        if (b->binding >= BINDINGS || b->descriptorCount != 1 || b->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     *out = HANDLE_OF(VkDescriptorSetLayout, 1);
@@ -309,7 +314,10 @@ API void VKAPI_CALL hsw_DestroyDescriptorSetLayout(VkDevice d, VkDescriptorSetLa
 API VkResult VKAPI_CALL hsw_CreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo *info,
     const VkAllocationCallbacks *a, VkPipelineLayout *out)
 {
-    if (info->setLayoutCount > 1 || info->pushConstantRangeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (info->setLayoutCount > 1) return VK_ERROR_FEATURE_NOT_PRESENT;
+    for (uint32_t i = 0; i < info->pushConstantRangeCount; i++)
+        if (info->pPushConstantRanges[i].offset + info->pPushConstantRanges[i].size > PUSH_BYTES)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
     *out = HANDLE_OF(VkPipelineLayout, 1);
     return VK_SUCCESS;
 }
@@ -322,12 +330,16 @@ static pipeline *build_pipeline(const VkComputePipelineCreateInfo *info)
     pipeline *p = calloc(1, sizeof *p);
     char error[128] = "";
     uint32_t *code = malloc(GEN75_KERNEL_DWORDS * 4);
-    const gen75_buffer any = { 0, 1 };
+    gen75_buffer any[IR_BUFFERS];
+    for (int i = 0; i < IR_BUFFERS; i++) any[i] = (gen75_buffer){ 0, 1 };
     if (!p || !code || !s || info->stage.pSpecializationInfo) goto fail;
     if (spirv_to_ir(s->words, s->count, &p->program, error, sizeof error)) goto fail;
     if (!ir_has_writes(&p->program)) { strcpy(error, "shader writes nothing"); goto fail; }
-    if (gen75_compile(&p->program, any, any, code)) { strcpy(error, "shader does not fit the registers"); goto fail; }
-    for (int n = 0; n < p->program.count; n++) p->reads |= p->program.inst[n].op == IR_LOAD;
+    if (gen75_compile(&p->program, any, code)) { strcpy(error, "shader does not fit the registers"); goto fail; }
+    for (int n = 0; n < p->program.count; n++) {
+        const ir_inst *i = &p->program.inst[n];
+        if (i->op == IR_LOAD || i->op == IR_WRITE) p->uses |= 1u << i->imm;
+    }
     free(code);
     return p;
 fail:
@@ -388,7 +400,7 @@ API void VKAPI_CALL hsw_UpdateDescriptorSets(VkDevice d, uint32_t writes, const 
 {
     for (uint32_t i = 0; i < writes; i++) {
         set *s = OBJECT(set, w[i].dstSet);
-        for (uint32_t k = 0; k < w[i].descriptorCount && w[i].dstBinding + k < 2; k++) {
+        for (uint32_t k = 0; k < w[i].descriptorCount && w[i].dstBinding + k < BINDINGS; k++) {
             uint32_t at = w[i].dstBinding + k;
             s->binding[at].buf = OBJECT(buffer, w[i].pBufferInfo[k].buffer);
             s->binding[at].offset = w[i].pBufferInfo[k].offset;
@@ -433,6 +445,7 @@ API VkResult VKAPI_CALL hsw_BeginCommandBuffer(VkCommandBuffer c, const VkComman
 {
     c->pipe = NULL;
     c->set = NULL;
+    memset(c->push, 0, sizeof c->push);
     c->count = 0;
     c->status = VK_SUCCESS;
     return VK_SUCCESS;
@@ -451,6 +464,13 @@ API void VKAPI_CALL hsw_CmdBindDescriptorSets(VkCommandBuffer c, VkPipelineBindP
     if (first == 0 && count) c->set = OBJECT(set, sets[0]);
 }
 
+API void VKAPI_CALL hsw_CmdPushConstants(VkCommandBuffer c, VkPipelineLayout layout, VkShaderStageFlags stages,
+    uint32_t offset, uint32_t size, const void *values)
+{
+    if (offset > PUSH_BYTES || size > PUSH_BYTES - offset) c->status = VK_ERROR_FEATURE_NOT_PRESENT;
+    else memcpy((char *)c->push + offset, values, size);
+}
+
 API void VKAPI_CALL hsw_CmdDispatch(VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z)
 {
     if (!x || !y || !z) return;
@@ -462,8 +482,11 @@ API void VKAPI_CALL hsw_CmdDispatch(VkCommandBuffer c, uint32_t x, uint32_t y, u
         c->list = list;
         c->capacity = capacity;
     }
-    const dispatch d = { c->pipe, c->set, { x, y, z } };
-    c->list[c->count++] = d;
+    dispatch *d = &c->list[c->count++];
+    d->pipe = c->pipe;
+    d->set = c->set;
+    d->groups[0] = x, d->groups[1] = y, d->groups[2] = z;
+    memcpy(d->push, c->push, sizeof d->push);
 }
 
 /* Every dispatch completes before the next starts. */
@@ -491,9 +514,12 @@ static int resolve(const set *s, int binding, gen75_buffer *out)
 
 static VkResult run(const dispatch *d)
 {
-    gen75_buffer in = { (uint32_t)(HEAP_VA - gpu.compute.bo.va), 1 }, out;
-    if (resolve(d->set, 1, &out) || (d->pipe->reads && resolve(d->set, 0, &in))) return VK_ERROR_UNKNOWN;
-    return gen75_run(&gpu.compute, d->groups, &d->pipe->program, in, out) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+    gen75_buffer buffers[IR_BUFFERS] = { { 0, 0 } };
+    for (int i = 0; i < BINDINGS; i++)
+        if ((d->pipe->uses & (1u << i)) && resolve(d->set, i, &buffers[i])) return VK_ERROR_UNKNOWN;
+    memcpy(gpu.heap.cpu, d->push, sizeof d->push);
+    buffers[IR_PUSH_BUFFER] = (gen75_buffer){ (uint32_t)(HEAP_VA - gpu.compute.bo.va), PUSH_BYTES / 4 };
+    return gen75_run(&gpu.compute, d->groups, &d->pipe->program, buffers) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
 }
 
 API VkResult VKAPI_CALL hsw_QueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence h)
@@ -557,7 +583,7 @@ static PFN_vkVoidFunction find(const char *name)
         F(CreatePipelineLayout), F(DestroyPipelineLayout), F(CreateComputePipelines), F(DestroyPipeline),
         F(CreateDescriptorPool), F(DestroyDescriptorPool), F(AllocateDescriptorSets), F(UpdateDescriptorSets),
         F(CreateCommandPool), F(DestroyCommandPool), F(AllocateCommandBuffers), F(BeginCommandBuffer),
-        F(EndCommandBuffer), F(CmdBindPipeline), F(CmdBindDescriptorSets), F(CmdDispatch), F(CmdPipelineBarrier),
+        F(EndCommandBuffer), F(CmdBindPipeline), F(CmdBindDescriptorSets), F(CmdPushConstants), F(CmdDispatch), F(CmdPipelineBarrier),
         F(CreateFence), F(DestroyFence), F(GetFenceStatus), F(ResetFences), F(WaitForFences),
     };
     for (size_t i = 0; i < sizeof table / sizeof table[0]; i++)

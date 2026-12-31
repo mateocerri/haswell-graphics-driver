@@ -67,7 +67,7 @@ static void operation(gen *g)
     } else if (op == IR_FLT || op == IR_FEQ) {
         a = pick(g, 1); b = rnd() % 8 ? pick(g, 1) : a;
     } else if (op == IR_LOAD) {
-        a = pick(g, 0);
+        a = pick(g, 0);                 /* from buffer 0, as imm stays 0 */
     } else if (op == IR_VAR) {
         result = rnd() % 2; a = pick(g, result);
     } else if (op == IR_SELECT) {
@@ -190,7 +190,10 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--submit")) submit = 1;
         else if (numbers++ == 0) programs = atoi(argv[i]);
-        else state = (uint32_t)strtoul(argv[i], NULL, 0) | 1;
+        else {                          /* spread, so neighbouring seeds differ */
+            state = (uint32_t)strtoul(argv[i], NULL, 0) * 0x9E3779B9u;
+            if (!state) state = 1;
+        }
     }
 
     static hsw_device dev;
@@ -214,7 +217,7 @@ int main(int argc, char **argv)
             reads += op == IR_LOAD; ifs += op == IR_IF; elses += op == IR_ELSE; loops += op == IR_LOOP; breaks += op == IR_BREAK_IF;
         }
         if (!submit) {
-            if (gen75_compile(&p, (gen75_buffer){ 0, IR_INPUT_DWORDS }, (gen75_buffer){ 0, IR_OUTPUT_DWORDS }, code)) { printf("seed %u: did not compile\n", seed); return 1; }
+            if (gen75_compile(&p, (const gen75_buffer[IR_BUFFERS]){ { 0, IR_INPUT_DWORDS }, { 0, IR_OUTPUT_DWORDS } }, code)) { printf("seed %u: did not compile\n", seed); return 1; }
             continue;
         }
         memset(c.out, 0, GROUPS * GEN75_LOCAL_SIZE * 4);

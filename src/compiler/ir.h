@@ -14,8 +14,15 @@
 
 #define IR_MAX 256
 #define IR_LOOP_LIMIT 100000    /* interpreter only */
-#define IR_INPUT_DWORDS 256     /* size of the input buffer; a power of two */
-#define IR_OUTPUT_DWORDS 65536  /* size of the output buffer; a power of two */
+/* Buffers are addressed by dword. An index outside one is wrapped if its length
+ * is a power of two and otherwise clamped to the last element. */
+#define IR_BUFFERS       9
+#define IR_PUSH_BUFFER   8      /* push constants; 0..7 are descriptor bindings */
+/* the sizes of buffers 0 and 1 in the one-input, one-output tests */
+#define IR_INPUT_DWORDS  256
+#define IR_OUTPUT_DWORDS 65536
+
+typedef struct { uint32_t *data[IR_BUFFERS]; uint32_t dwords[IR_BUFFERS]; } ir_memory;
 
 typedef enum {
     IR_ID,          /* component imm % 3 of the global (imm < 3), local (< 6) or
@@ -31,7 +38,7 @@ typedef enum {
     IR_I2F,         /* signed integer a to float */
     IR_F2U, IR_F2I, /* float a to integer: towards zero, saturating, NaN gives 0 */
     IR_FLT, IR_FEQ, /* float a < b, a == b: all ones or zero; false with a NaN */
-    IR_LOAD,        /* input[a mod IR_INPUT_DWORDS] */
+    IR_LOAD,        /* buffer imm, element a */
     IR_VAR,         /* a variable, initialised with a */
     IR_STORE,       /* variable a = b; no value */
     IR_IF,          /* a != 0; no value, like all that follow */
@@ -39,13 +46,13 @@ typedef enum {
     IR_LOOP,
     IR_BREAK_IF,    /* leave the innermost loop if a != 0 */
     IR_ENDLOOP,
-    IR_WRITE        /* output[a mod IR_OUTPUT_DWORDS] = b; no value */
+    IR_WRITE        /* buffer imm, element a = b; no value */
 } ir_op;
 
 typedef struct { ir_op op; int a, b, c; uint32_t imm; } ir_inst;
 
 /* A program without WRITE stores its last instruction, which must then be a
- * value, at output[invocation id]. */
+ * value, at element invocation id of buffer 1. */
 /* local is the workgroup size; all zero means 8x1x1. */
 typedef struct { ir_inst inst[IR_MAX]; int count; uint32_t local[3]; } ir_program;
 
@@ -131,9 +138,19 @@ static inline int ir_block_end(const ir_program *p, int from)
 
 /* Reference interpreter, used to check what the hardware computes. The program
  * must be valid (gen75_compile accepts it). */
-static inline uint32_t ir_eval_at(const ir_program *p, const uint32_t ids[9], const uint32_t *input,
-                                  uint32_t *output)
+/* The element of a buffer that index refers to, or NULL if it is not bound. */
+static inline uint32_t *ir_element(const ir_memory *m, uint32_t buffer, uint32_t index)
 {
+    uint32_t n = buffer < IR_BUFFERS && m->data[buffer] ? m->dwords[buffer] : 0;
+    if (!n) return 0;
+    if (!(n & (n - 1))) index &= n - 1;
+    else if (index >= n) index = n - 1;
+    return m->data[buffer] + index;
+}
+
+static inline uint32_t ir_eval_at(const ir_program *p, const uint32_t ids[9], const ir_memory *memory)
+{
+    uint32_t *element;
     uint32_t v[IR_MAX] = { 0 };
     int loop[IR_MAX], depth = 0, iterations = 0;
 
@@ -162,8 +179,14 @@ static inline uint32_t ir_eval_at(const ir_program *p, const uint32_t ids[9], co
         case IR_F2I:    v[n] = ir_float_to_int(ir_to_float(a)); break;
         case IR_FLT:    v[n] = ir_to_float(a) < ir_to_float(b) ? ~0u : 0; break;
         case IR_FEQ:    v[n] = ir_to_float(a) == ir_to_float(b) ? ~0u : 0; break;
-        case IR_LOAD:   v[n] = input[a & (IR_INPUT_DWORDS - 1)]; break;
-        case IR_WRITE:  if (output) output[a & (IR_OUTPUT_DWORDS - 1)] = b; break;
+        case IR_LOAD:
+            element = ir_element(memory, i->imm, a);
+            v[n] = element ? *element : 0;
+            break;
+        case IR_WRITE:
+            element = ir_element(memory, i->imm, a);
+            if (element) *element = b;
+            break;
         case IR_VAR:    v[n] = a; break;
         case IR_STORE:  v[i->a] = b; break;
         case IR_IF:
@@ -193,7 +216,8 @@ static inline uint32_t ir_eval(const ir_program *p, uint32_t id, const uint32_t 
                                uint32_t *output)
 {
     const uint32_t ids[9] = { id, 0, 0, id % ir_local(p, 0), 0, 0, id / ir_local(p, 0) };
-    return ir_eval_at(p, ids, input, output);
+    const ir_memory memory = { { (uint32_t *)input, output }, { IR_INPUT_DWORDS, IR_OUTPUT_DWORDS } };
+    return ir_eval_at(p, ids, &memory);
 }
 
 #endif

@@ -85,7 +85,7 @@ static int analyse(const ir_program *p, int last_use[IR_MAX])
     return 0;
 }
 
-int gen75_compile(const ir_program *p, gen75_buffer in, gen75_buffer out,
+int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
                   uint32_t code[GEN75_KERNEL_DWORDS])
 {
     int last_use[IR_MAX], reg[IR_MAX];
@@ -95,7 +95,12 @@ int gen75_compile(const ir_program *p, gen75_buffer in, gen75_buffer out,
 
     /* jumps are patched once the position of every instruction is known */
     uint32_t *start[IR_MAX + 1];
-    if (analyse(p, last_use) || !in.dwords || !out.dwords) return 1;
+    const gen75_buffer out = buffers[1];        /* where the last value goes */
+    if (analyse(p, last_use) || (!ir_has_writes(p) && !out.dwords)) return 1;
+    for (int n = 0; n < p->count; n++)
+        if ((p->inst[n].op == IR_LOAD || p->inst[n].op == IR_WRITE) &&
+            (p->inst[n].imm >= IR_BUFFERS || !buffers[p->inst[n].imm].dwords))
+            return 1;
     for (int r = 0; r <= LAST; r++) owner[r] = -1;
     memset(code, 0, GEN75_KERNEL_DWORDS * 4);
 
@@ -180,12 +185,14 @@ int gen75_compile(const ir_program *p, gen75_buffer in, gen75_buffer out,
         case IR_LOAD:
             /* message in TMP0 (header) and TMP1 (byte offsets) */
             k = op2(k, EU_MOV, EU_ALL_CHANNELS, TMP0, eu_grf(HEADER), none);
-            eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, TMP0, 5, eu_imm(in.offset & ~1023u), none); NEXT;
-            k = address(k, TMP1, a, in);
+            eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, TMP0, 5, eu_imm(buffers[i->imm].offset & ~1023u), none); NEXT;
+            k = address(k, TMP1, a, buffers[i->imm]);
             eu_stateless_read8(k, dst, TMP0); NEXT;
             break;
         case IR_WRITE:
-            k = address(k, ADDRESS, a, out);
+            eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, HEADER, 5,
+                   eu_imm(buffers[i->imm].offset & ~1023u), none);                  NEXT;
+            k = address(k, ADDRESS, a, buffers[i->imm]);
             k = op2(k, EU_MOV, 0, DATA, b, none);
             eu_stateless_write8(k, HEADER); NEXT;
             break;

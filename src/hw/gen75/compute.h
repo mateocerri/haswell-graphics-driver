@@ -20,8 +20,8 @@ int gen75_compute_init(gen75_compute *c, hsw_device *dev);
 
 /* Runs a grid of workgroups (at most 65535 each way) and waits for the GPU,
  * with the given buffers. */
-int gen75_run(gen75_compute *c, const UINT groups[3], const ir_program *program, gen75_buffer in,
-              gen75_buffer out);
+int gen75_run(gen75_compute *c, const UINT groups[3], const ir_program *program,
+              const gen75_buffer buffers[IR_BUFFERS]);
 
 /* One row of groups, with the buffers at c->in and c->out. */
 int gen75_dispatch(gen75_compute *c, UINT groups, const ir_program *program);

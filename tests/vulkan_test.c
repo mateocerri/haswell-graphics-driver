@@ -20,7 +20,7 @@
     X(CreateComputePipelines) X(DestroyPipeline) X(CreateDescriptorPool) X(DestroyDescriptorPool) \
     X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateCommandPool) X(DestroyCommandPool) \
     X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdBindPipeline) \
-    X(CmdBindDescriptorSets) X(CmdDispatch) X(CreateFence) X(DestroyFence) X(QueueSubmit) X(WaitForFences)
+    X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) X(CreateFence) X(DestroyFence) X(QueueSubmit) X(WaitForFences)
 
 #define DECLARE(name) static PFN_vk##name vk##name;
 FUNCTIONS(DECLARE)
@@ -116,6 +116,102 @@ static int make_buffer(VkDeviceSize size, VkBuffer *buffer, VkDeviceMemory *memo
     CHECK(vkBindBufferMemory(device, *buffer, *memory, 0));
     CHECK(vkMapMemory(device, *memory, 0, VK_WHOLE_SIZE, 0, (void **)mapped));
     return 0;
+}
+
+static int load_shader(const char *name, VkShaderModule *module)
+{
+    static uint32_t words[16384];
+    char path[260];
+    snprintf(path, sizeof path, "%s\\%s.spv", SHADER_DIR, name);
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("cannot open %s\n", path); return 1; }
+    size_t n = fread(words, 4, sizeof words / 4, f);
+    fclose(f);
+    VkShaderModuleCreateInfo info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, n * 4, words };
+    CHECK(vkCreateShaderModule(device, &info, NULL, module));
+    return 0;
+}
+
+/* buffers.comp: four bindings and push constants, dispatched twice in one
+ * command buffer with different constants. */
+static int test_buffers(VkQueue queue, VkCommandBuffer commands)
+{
+    static const uint32_t binding[4] = { 0, 2, 3, 7 };
+    VkBuffer buffer[4];
+    VkDeviceMemory memory[4];
+    uint32_t *data[4];
+    for (int i = 0; i < 4; i++)
+        if (make_buffer(OUT_BYTES + 8, &buffer[i], &memory[i], &data[i])) return 1;
+    uint32_t *a = data[0], *b = data[1], *total = data[2], *out = data[3];
+    for (uint32_t i = 0; i < 256; i++) a[i] = i * 0x9E3779B9u + 12345;
+    b[0] = 3;
+    b[1] = 1000;
+    for (uint32_t i = 0; i < 64; i++) b[2 + i] = i * i + 7;
+    for (uint32_t i = 0; i < INVOCATIONS; i++) total[i] = i * 5;
+
+    VkDescriptorSetLayoutBinding bindings[4];
+    VkDescriptorBufferInfo info[4];
+    for (int i = 0; i < 4; i++) {
+        bindings[i] = (VkDescriptorSetLayoutBinding){ binding[i], VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                                      VK_SHADER_STAGE_COMPUTE_BIT };
+        info[i] = (VkDescriptorBufferInfo){ buffer[i], 0, VK_WHOLE_SIZE };
+    }
+    VkDescriptorSetLayoutCreateInfo slci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 4, bindings };
+    VkDescriptorSetLayout set_layout;
+    CHECK(vkCreateDescriptorSetLayout(device, &slci, NULL, &set_layout));
+    VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 12 };
+    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &set_layout, 1, &range };
+    VkPipelineLayout layout;
+    CHECK(vkCreatePipelineLayout(device, &plci, NULL, &layout));
+    VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 };
+    VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 1, &size };
+    VkDescriptorPool pool;
+    CHECK(vkCreateDescriptorPool(device, &dpci, NULL, &pool));
+    VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, pool, 1, &set_layout };
+    VkDescriptorSet set;
+    CHECK(vkAllocateDescriptorSets(device, &dsai, &set));
+    for (int i = 0; i < 4; i++) {
+        VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, binding[i], 0, 1,
+                                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &info[i] };
+        vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+    }
+
+    VkShaderModule module;
+    if (load_shader("buffers", &module)) return 1;
+    VkComputePipelineCreateInfo pci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main" },
+        layout };
+    VkPipeline pipeline;
+    CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pci, NULL, &pipeline));
+
+    const struct { uint32_t scale, bias; float factor; } push[2] = { { 3, 100, 0.5f }, { 7, 9, 2.0f } };
+    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    CHECK(vkBeginCommandBuffer(commands, &begin));
+    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+    for (int i = 0; i < 2; i++) {
+        vkCmdPushConstants(commands, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, &push[i]);
+        vkCmdDispatch(commands, INVOCATIONS / 64, 1, 1);
+    }
+    CHECK(vkEndCommandBuffer(commands));
+    VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &commands };
+    CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+
+    int wrong = 0;
+    for (uint32_t id = 0; id < INVOCATIONS; id++) {
+        uint32_t sum = id * 5;
+        for (int i = 0; i < 2; i++) sum += a[id & 255] * push[i].scale + (id & 63) * (id & 63) + 7 + push[i].bias;
+        wrong += total[id] != sum || out[id] != sum + 3000 + (uint32_t)(id * push[1].factor);
+    }
+    printf("%-12s %4u results, %d wrong\n", "buffers", INVOCATIONS, wrong);
+    vkDestroyPipeline(device, pipeline, NULL);
+    vkDestroyShaderModule(device, module, NULL);
+    vkDestroyDescriptorPool(device, pool, NULL);
+    for (int i = 0; i < 4; i++) {
+        vkDestroyBuffer(device, buffer[i], NULL);
+        vkFreeMemory(device, memory[i], NULL);
+    }
+    return wrong != 0;
 }
 
 int main(int argc, char **argv)
@@ -231,6 +327,8 @@ int main(int argc, char **argv)
         vkDestroyPipeline(device, pipeline, NULL);
         vkDestroyShaderModule(device, module, NULL);
     }
+
+    failed |= test_buffers(queue, commands);
 
     vkDestroyCommandPool(device, command_pool, NULL);
     vkDestroyDescriptorPool(device, pool, NULL);

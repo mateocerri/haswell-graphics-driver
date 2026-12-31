@@ -86,7 +86,8 @@ static void interpret(const ir_program *p, const UINT groups[3], uint32_t *outpu
     for (ids[4] = 0; ids[4] < ir_local(p, 1); ids[4]++)
     for (ids[3] = 0; ids[3] < ir_local(p, 0); ids[3]++) {
         for (int axis = 0; axis < 3; axis++) ids[axis] = ids[6 + axis] * ir_local(p, axis) + ids[3 + axis];
-        ir_eval_at(p, ids, input, output);
+        const ir_memory memory = { { input, output }, { IR_INPUT_DWORDS, IR_OUTPUT_DWORDS } };
+        ir_eval_at(p, ids, &memory);
     }
 }
 
@@ -120,7 +121,7 @@ int main(int argc, char **argv)
             failed++;
             continue;
         }
-        if (gen75_compile(&p, (gen75_buffer){ 0, IR_INPUT_DWORDS }, (gen75_buffer){ 0, IR_OUTPUT_DWORDS }, code)) {
+        if (gen75_compile(&p, (const gen75_buffer[IR_BUFFERS]){ { 0, IR_INPUT_DWORDS }, { 0, IR_OUTPUT_DWORDS } }, code)) {
             printf("%-12s did not compile\n", tests[t].name);
             failed++;
             continue;
@@ -131,9 +132,10 @@ int main(int argc, char **argv)
         if (submit) {
             memcpy(c.in, input, sizeof input);
             memset(c.out, 0xFF, sizeof output);
-            const gen75_buffer in = { (uint32_t)((char *)c.in - (char *)c.bo.cpu), IR_INPUT_DWORDS };
-            const gen75_buffer out = { (uint32_t)((char *)c.out - (char *)c.bo.cpu), IR_OUTPUT_DWORDS };
-            if (gen75_run(&c, tests[t].groups, &p, in, out)) return 1;
+            const gen75_buffer buffers[IR_BUFFERS] = {
+                { (uint32_t)((char *)c.in - (char *)c.bo.cpu), IR_INPUT_DWORDS },
+                { (uint32_t)((char *)c.out - (char *)c.bo.cpu), IR_OUTPUT_DWORDS } };
+            if (gen75_run(&c, tests[t].groups, &p, buffers)) return 1;
             memcpy(output, c.out, sizeof output);
         } else {
             interpret(&p, tests[t].groups, output);

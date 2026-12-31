@@ -88,21 +88,21 @@ static UINT build_batch(gen75_compute *c, const UINT groups[3], UINT threads, UI
     return (UINT)(p - c->batch) * 4;
 }
 
-int gen75_run(gen75_compute *c, const UINT groups[3], const ir_program *program, gen75_buffer in,
-              gen75_buffer out)
+int gen75_run(gen75_compute *c, const UINT groups[3], const ir_program *program,
+              const gen75_buffer buffers[IR_BUFFERS])
 {
     UINT curbe_bytes, last_mask;
     for (int axis = 0; axis < 3; axis++)
         if (!groups[axis] || groups[axis] > 0xFFFF) return 1;
-    if (gen75_compile(program, in, out, (UINT32 *)((char *)c->bo.cpu + SHADER_AREA))) return 1;
+    if (gen75_compile(program, buffers, (UINT32 *)((char *)c->bo.cpu + SHADER_AREA))) return 1;
     UINT threads = set_up_group(c, program, &curbe_bytes, &last_mask);
     return hsw_submit(c->dev, c->batch, build_batch(c, groups, threads, curbe_bytes, last_mask));
 }
 
 int gen75_dispatch(gen75_compute *c, UINT groups, const ir_program *program)
 {
-    const gen75_buffer in = { INPUT_AREA, IR_INPUT_DWORDS }, out = { OUTPUT_AREA, IR_OUTPUT_DWORDS };
+    const gen75_buffer buffers[IR_BUFFERS] = { { INPUT_AREA, IR_INPUT_DWORDS }, { OUTPUT_AREA, IR_OUTPUT_DWORDS } };
     const UINT grid[3] = { groups, 1, 1 };
     if (groups > GEN75_MAX_GROUPS) return 1;
-    return gen75_run(c, grid, program, in, out);
+    return gen75_run(c, grid, program, buffers);
 }

@@ -1,8 +1,8 @@
 /* SPIR-V compute shaders to IR.
  *
  * Supported: workgroups of up to 512 invocations; 32-bit int, uint, float and bool scalars; local
- * variables; a read-only storage buffer at binding 0 and a write-only one at
- * binding 1, each a single uint/int/float array; the invocation and workgroup ids;
+ * variables; storage buffers at bindings 0..7 of set 0 and push constants, whose
+ * members are scalars or tightly packed scalar arrays; the invocation and workgroup ids;
  * if/else, loops and break. Anything else is reported as an error. */
 #ifndef HSW_SPIRV_IR_H
 #define HSW_SPIRV_IR_H

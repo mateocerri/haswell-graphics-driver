@@ -7,13 +7,14 @@
 
 #define MAX_IDS 4096
 #define MAX_PHIS 64
+#define MAX_MEMBERS 256
 
 /* what a SPIR-V id stands for */
 typedef enum {
     K_NONE, K_VALUE, K_VARIABLE,            /* val: IR index */
-    K_BUFFER_IN, K_BUFFER_OUT,              /* global variables */
+    K_BUFFER,                               /* global variables; val: IR buffer */
     K_ID_VECTOR, K_LOCAL_INDEX,
-    K_PTR_IN, K_PTR_OUT,                    /* val: IR index of the array index */
+    K_PTR,                                  /* val: IR index of the element */
     K_PTR_ID, K_LOADED_ID,                  /* val: IR_ID component (first one if loaded) */
     K_LABEL                                 /* val of a label: its word offset */
 } kind;
@@ -22,6 +23,9 @@ typedef struct {
     kind k;
     int val;
     int is_const, binding, builtin;
+    int slot;                               /* of K_PTR: the IR buffer */
+    int pointee, scalar;                    /* types: pointed to, is a scalar */
+    int block;                              /* of K_BUFFER: its struct type */
     uint32_t literal;
 } id_info;
 
@@ -34,6 +38,8 @@ typedef struct {
     int zero, depth, failed;
     char *error;
     size_t error_size;
+    struct { uint32_t type, member, offset; } member[MAX_MEMBERS];
+    int members;
     struct { size_t at; int var; } phi[MAX_PHIS];       /* each phi becomes a variable */
     int phis;
 } parser;
@@ -86,6 +92,35 @@ static int local_index(parser *s)
     return emit(s, IR_ADD, invocation_id(s, 3), rows, 0, 0);
 }
 static int invert(parser *s, int v) { return emit(s, IR_XOR, v, constant(s, ~0u), 0, 0); }
+
+/* The element a member of a block starts at. */
+static int member_element(parser *s, uint32_t type, uint32_t member)
+{
+    for (int i = 0; i < s->members; i++)
+        if (s->member[i].type == type && s->member[i].member == member) return (int)(s->member[i].offset / 4);
+    fail(s, "member without an offset", member);
+    return 0;
+}
+
+/* block.member or block.member[index] */
+static void access_chain(parser *s, const uint32_t *w, unsigned len)
+{
+    const id_info *base = ref(s, w[3]);
+    if (base->k == K_ID_VECTOR && len == 5 && ref(s, w[4])->is_const && ref(s, w[4])->literal < 3) {
+        define(s, w[2], K_PTR_ID, base->val + (int)ref(s, w[4])->literal);
+        return;
+    }
+    if (base->k != K_BUFFER || (len != 5 && len != 6) || !ref(s, w[4])->is_const) {
+        fail(s, "unsupported access chain", w[3]);
+        return;
+    }
+    if (!ref(s, ref(s, w[1])->pointee)->scalar) { fail(s, "only scalar elements", w[3]); return; }
+    int element = member_element(s, (uint32_t)base->block, ref(s, w[4])->literal), slot = base->val;
+    int index = len == 6 ? value(s, w[5]) : constant(s, (uint32_t)element);
+    if (len == 6 && element) index = emit(s, IR_ADD, index, constant(s, (uint32_t)element), 0, 0);
+    define(s, w[2], K_PTR, index);
+    ref(s, w[2])->slot = slot;
+}
 
 /* Signed comparison is unsigned comparison with the sign bits flipped. */
 static int less_than(parser *s, int a, int b, int is_signed)
@@ -161,23 +196,17 @@ static void instruction(parser *s, unsigned op, const uint32_t *w, unsigned len)
         NEED(4);
         define(s, w[2], K_VARIABLE, emit(s, IR_VAR, s->zero, 0, 0, 0));
         return;
-    case SpvOpAccessChain: {
+    case SpvOpAccessChain:
+    case SpvOpInBoundsAccessChain:
         NEED(5);
-        const id_info *base = ref(s, w[3]);
-        if (base->k == K_ID_VECTOR && len == 5 && ref(s, w[4])->is_const && ref(s, w[4])->literal < 3)
-            define(s, w[2], K_PTR_ID, base->val + (int)ref(s, w[4])->literal);
-        else if ((base->k == K_BUFFER_IN || base->k == K_BUFFER_OUT) && len == 6 &&
-                 ref(s, w[4])->is_const && !ref(s, w[4])->literal)      /* first member */
-            define(s, w[2], base->k == K_BUFFER_IN ? K_PTR_IN : K_PTR_OUT, value(s, w[5]));
-        else fail(s, "unsupported access chain", w[3]);
+        access_chain(s, w, len);
         return;
-    }
     case SpvOpLoad: {
         NEED(4);
         const id_info *from = ref(s, w[3]);
         if (from->k == K_VARIABLE)      /* a copy, as later stores must not change it */
             define(s, w[2], K_VALUE, emit(s, IR_OR, from->val, from->val, 0, 0));
-        else if (from->k == K_PTR_IN)  define(s, w[2], K_VALUE, emit(s, IR_LOAD, from->val, 0, 0, 0));
+        else if (from->k == K_PTR) define(s, w[2], K_VALUE, emit(s, IR_LOAD, from->val, 0, 0, (uint32_t)from->slot));
         else if (from->k == K_PTR_ID) define(s, w[2], K_VALUE, invocation_id(s, from->val));
         else if (from->k == K_ID_VECTOR) define(s, w[2], K_LOADED_ID, from->val);
         else if (from->k == K_LOCAL_INDEX) define(s, w[2], K_VALUE, local_index(s));
@@ -193,7 +222,7 @@ static void instruction(parser *s, unsigned op, const uint32_t *w, unsigned len)
         NEED(3);
         const id_info *to = ref(s, w[1]);
         if (to->k == K_VARIABLE) emit(s, IR_STORE, to->val, value(s, w[2]), 0, 0);
-        else if (to->k == K_PTR_OUT) emit(s, IR_WRITE, to->val, value(s, w[2]), 0, 0);
+        else if (to->k == K_PTR) emit(s, IR_WRITE, to->val, value(s, w[2]), 0, (uint32_t)to->slot);
         else fail(s, "unsupported store", w[1]);
         return;
     }
@@ -386,6 +415,18 @@ static uint32_t declarations(parser *s)
             ref(s, w[1])->builtin = (int)w[3] + 1;
         else if ((op == SpvOpTypeInt || op == SpvOpTypeFloat) && len >= 3 && w[2] != 32)
             fail(s, "only 32-bit types", w[2]);
+        else if ((op == SpvOpTypeInt || op == SpvOpTypeFloat || op == SpvOpTypeBool) && len >= 2)
+            ref(s, w[1])->scalar = 1;
+        else if (op == SpvOpTypePointer && len >= 4)
+            ref(s, w[1])->pointee = (int)w[3];
+        else if (op == SpvOpMemberDecorate && len >= 5 && w[3] == SpvDecorationOffset) {
+            if (s->members == MAX_MEMBERS) fail(s, "too many block members", MAX_MEMBERS);
+            else {
+                s->member[s->members].type = w[1];
+                s->member[s->members].member = w[2];
+                s->member[s->members++].offset = w[4];
+            }
+        }
         else if ((op == SpvOpConstant && len == 4) || ((op == SpvOpConstantTrue || op == SpvOpConstantFalse) && len == 3)) {
             id_info *i = ref(s, w[2]);
             i->is_const = 1;
@@ -403,10 +444,11 @@ static uint32_t declarations(parser *s)
                 i->k = K_ID_VECTOR, i->val = 6;
             else if (storage == SpvStorageClassInput && i->builtin == SpvBuiltInLocalInvocationIndex + 1)
                 i->k = K_LOCAL_INDEX;
-            else if ((storage == SpvStorageClassUniform || storage == SpvStorageClassStorageBuffer) && i->binding == 1)
-                i->k = K_BUFFER_IN;
-            else if ((storage == SpvStorageClassUniform || storage == SpvStorageClassStorageBuffer) && i->binding == 2)
-                i->k = K_BUFFER_OUT;
+            else if ((storage == SpvStorageClassUniform || storage == SpvStorageClassStorageBuffer) &&
+                     i->binding >= 1 && i->binding <= IR_PUSH_BUFFER)
+                i->k = K_BUFFER, i->val = i->binding - 1, i->block = ref(s, w[1])->pointee;
+            else if (storage == SpvStorageClassPushConstant)
+                i->k = K_BUFFER, i->val = IR_PUSH_BUFFER, i->block = ref(s, w[1])->pointee;
             else
                 fail(s, "unsupported global variable", w[2]);
         } else if (op == SpvOpFunction) {
