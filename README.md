@@ -30,10 +30,10 @@ functions were measured within Vulkan's precision limits on this GPU
 
 Shared memory, barriers and atomics work too.
 
-Vectors, structs and arrays in buffers and shared memory work, and values that
+Functions (inlined), continue and early return, vectors, structs and arrays in buffers and shared memory work, and values that
 do not fit the registers are spilled to scratch memory.
 
-Not supported in shaders yet: matrices, images and function calls.
+Not supported in shaders yet: matrices, images and switch.
 
 ## Goal
 

@@ -45,6 +45,17 @@ typedef struct {
     uint32_t bound;
     ir_program *p;
     int zero, depth, failed;
+    uint32_t entry_point;
+    /* The function being translated: where its result goes; if it returns
+     * from more places than its end, it is wrapped in a loop that runs once
+     * and returning is breaking out of it. returned: set when that also means
+     * leaving the loops in between. */
+    struct { int result[4], width, wrapped, returned, loops; } frame;
+    /* The innermost loop. Its body normally ends by falling into the continue
+     * block. A continue statement needs more: the body is made another loop
+     * that runs once, continuing is breaking out of that one, and broke says
+     * that the real loop is to be left too. retry asks for that. */
+    struct { int broke, wrapped, retry; uint32_t header, continue_target; } loop;
     char *error;
     size_t error_size;
     struct { uint32_t type, member, offset; } member[MAX_MEMBERS];
@@ -759,13 +770,71 @@ static int only_branches_to(parser *s, uint32_t label, uint32_t target)
     return target && at + 1 < s->n && (s->w[at] & 0xFFFF) == SpvOpBranch && s->w[at + 1] == target;
 }
 
+static void region(parser *s, uint32_t label, uint32_t stop, uint32_t break_target, uint32_t loop_header);
+static void call(parser *s, const uint32_t *w, unsigned len);
+
+/* Leaves the innermost loop where condition is true. */
+static void break_if(parser *s, int condition)
+{
+    if (s->loop.broke >= 0) emit(s, IR_STORE, s->loop.broke, condition, 0, 0);
+    emit(s, IR_BREAK_IF, condition, 0, 0, 0);
+}
+
+static void leave_function(parser *s)
+{
+    if (!s->frame.wrapped) return;          /* this is its end */
+    if (s->frame.loops) emit(s, IR_STORE, s->frame.returned, constant(s, ~0u), 0, 0);
+    break_if(s, constant(s, ~0u));
+}
+
+/* The loop whose header block is header. */
+static void loop_region(parser *s, uint32_t header, uint32_t merge, uint32_t continue_target)
+{
+    const int outer_broke = s->loop.broke, outer_wrapped = s->loop.wrapped, outer_retry = s->loop.retry;
+    const uint32_t outer_header = s->loop.header, outer_continue = s->loop.continue_target;
+    const int start = s->p->count;
+    int wrapped = 0;
+
+    s->frame.loops++;
+    for (;;) {
+        s->p->count = start;
+        s->loop.header = header;
+        s->loop.continue_target = continue_target != header ? continue_target : 0;
+        s->loop.wrapped = wrapped;
+        s->loop.retry = 0;
+        s->loop.broke = wrapped ? emit(s, IR_VAR, s->zero, 0, 0, 0) : -1;
+        emit(s, IR_LOOP, 0, 0, 0, 0);
+        if (!wrapped) {
+            region(s, header, header, merge, header);               /* header .. back edge */
+            if (s->loop.retry && !s->failed) { wrapped = 1; continue; }
+        } else {
+            const int broke = s->loop.broke;
+            emit(s, IR_STORE, broke, s->zero, 0, 0);
+            emit(s, IR_LOOP, 0, 0, 0, 0);
+            region(s, header, continue_target, merge, header);      /* the body */
+            emit(s, IR_BREAK_IF, constant(s, ~0u), 0, 0, 0);
+            emit(s, IR_ENDLOOP, 0, 0, 0, 0);
+            emit(s, IR_BREAK_IF, broke, 0, 0, 0);
+            s->loop.broke = -1;
+            s->loop.continue_target = 0;
+            region(s, continue_target, header, merge, header);      /* up to the back edge */
+        }
+        break;
+    }
+    emit(s, IR_ENDLOOP, 0, 0, 0, 0);
+    s->frame.loops--;
+    s->loop.broke = outer_broke, s->loop.wrapped = outer_wrapped, s->loop.retry = outer_retry;
+    s->loop.header = outer_header, s->loop.continue_target = outer_continue;
+    if (s->frame.returned >= 0) break_if(s, s->frame.returned);     /* returned from inside */
+}
+
 /* Translates blocks from label until control reaches stop (0: until return). */
 static void region(parser *s, uint32_t label, uint32_t stop, uint32_t break_target, uint32_t loop_header)
 {
     if (++s->depth > 64) { fail(s, "control flow too deep", s->depth); return; }
     while (!s->failed) {
         size_t at = label_offset(s, label) + 2;
-        uint32_t merge = 0, continue_target = 0;
+        uint32_t merge = 0;
         int next_block = 0;
 
         while (!s->failed && !next_block) {
@@ -779,11 +848,7 @@ static void region(parser *s, uint32_t label, uint32_t stop, uint32_t break_targ
             if (op == SpvOpLoopMerge && len >= 3 && label != loop_header) {
                 /* the header block: translate the whole loop from here */
                 merge = w[1];
-                continue_target = w[2];
-                emit(s, IR_LOOP, 0, 0, 0, 0);
-                region(s, label, label, merge, label);      /* header .. back edge */
-                (void)continue_target;
-                emit(s, IR_ENDLOOP, 0, 0, 0, 0);
+                loop_region(s, label, merge, w[2]);
                 label = merge;
                 next_block = 1;
             } else if (op == SpvOpLoopMerge) {
@@ -792,8 +857,14 @@ static void region(parser *s, uint32_t label, uint32_t stop, uint32_t break_targ
                 merge = w[1];
             } else if (op == SpvOpBranch && len >= 2) {
                 if (w[1] == stop) { s->depth--; return; }
-                if (w[1] == break_target) {             /* break inside an if */
-                    emit(s, IR_BREAK_IF, constant(s, ~0u), 0, 0, 0);
+                if (w[1] == break_target) {                 /* inside an if */
+                    break_if(s, constant(s, ~0u));
+                    s->depth--;
+                    return;
+                }
+                if (w[1] == s->loop.continue_target && stop != s->loop.header) {
+                    if (s->loop.wrapped) emit(s, IR_BREAK_IF, constant(s, ~0u), 0, 0, 0);
+                    else s->loop.retry = 1;                 /* a continue statement */
                     s->depth--;
                     return;
                 }
@@ -803,10 +874,10 @@ static void region(parser *s, uint32_t label, uint32_t stop, uint32_t break_targ
                 int c = value(s, w[1]);
                 uint32_t yes = w[2], no = w[3];
                 if (!merge && no == break_target) {         /* loop condition */
-                    emit(s, IR_BREAK_IF, invert(s, c), 0, 0, 0);
+                    break_if(s, invert(s, c));
                     label = yes;
                 } else if (merge && no == merge && only_branches_to(s, yes, break_target)) {
-                    emit(s, IR_BREAK_IF, c, 0, 0, 0);       /* if (c) break; */
+                    break_if(s, c);                         /* if (c) break; */
                     label = merge;
                 } else if (merge) {
                     emit(s, IR_IF, c, 0, 0, 0);
@@ -823,10 +894,18 @@ static void region(parser *s, uint32_t label, uint32_t stop, uint32_t break_targ
                 }
                 if (label == stop) { s->depth--; return; }
                 next_block = 1;
-            } else if (op == SpvOpReturn) {
-                if (stop) fail(s, "return inside control flow", label);
+            } else if (op == SpvOpReturn || op == SpvOpReturnValue) {
+                if (op == SpvOpReturnValue && len >= 2)
+                    for (int c = 0; c < s->frame.width; c++)
+                        emit(s, IR_STORE, s->frame.result[c], comp(s, w[1], c), 0, 0);
+                leave_function(s);
                 s->depth--;
                 return;
+            } else if (op == SpvOpUnreachable) {
+                s->depth--;
+                return;
+            } else if (op == SpvOpFunctionCall && len >= 4) {
+                call(s, w, len);
             } else {
                 instruction(s, op, w, len);
             }
@@ -835,19 +914,97 @@ static void region(parser *s, uint32_t label, uint32_t stop, uint32_t break_targ
     s->depth--;
 }
 
-/* Declarations: constants, decorations, global variables, labels. Returns the
- * label of the entry block. */
-static uint32_t declarations(parser *s)
+/* Translates the body of the function whose OpFunction is at def, its
+ * parameters already bound. */
+static void function_body(parser *s, size_t def)
 {
-    uint32_t entry = 0, shared = 0;
+    uint32_t first = 0;
+    int returns = 0, at_end = 0;
+    for (size_t at = def; at < s->n;) {
+        unsigned op = s->w[at] & 0xFFFF, len = s->w[at] >> 16;
+        if (!len || at + len > s->n || op == SpvOpFunctionEnd) break;
+        if (op == SpvOpLabel && !first) first = s->w[at + 1];
+        if (op != SpvOpLine && op != SpvOpNoLine) at_end = op == SpvOpReturn || op == SpvOpReturnValue;
+        returns += op == SpvOpReturn || op == SpvOpReturnValue;
+        at += len;
+    }
+    if (!first) { fail(s, "no function", 0); return; }
+
+    s->frame.wrapped = returns != 1 || !at_end;
+    s->frame.returned = -1;
+    s->frame.loops = 0;
+    s->loop.broke = -1;
+    s->loop.continue_target = 0;
+    if (s->frame.wrapped) {
+        s->frame.returned = emit(s, IR_VAR, s->zero, 0, 0, 0);
+        emit(s, IR_STORE, s->frame.returned, s->zero, 0, 0);
+        emit(s, IR_LOOP, 0, 0, 0, 0);
+    }
+    region(s, first, 0, 0, 0);
+    if (s->frame.wrapped) {
+        emit(s, IR_BREAK_IF, constant(s, ~0u), 0, 0, 0);
+        emit(s, IR_ENDLOOP, 0, 0, 0, 0);
+    }
+}
+
+/* Calls are inlined. */
+static void call(parser *s, const uint32_t *w, unsigned len)
+{
+    size_t def = ref(s, w[3])->def;
+    if (!def || (s->w[def] & 0xFFFF) != SpvOpFunction) { fail(s, "not a function", w[3]); return; }
+
+    unsigned argument = 4;
+    for (size_t at = def + (s->w[def] >> 16); at + 3 <= s->n && (s->w[at] & 0xFFFF) == SpvOpFunctionParameter;
+         at += s->w[at] >> 16) {
+        if (argument >= len) { fail(s, "too few arguments", w[3]); return; }
+        const id_info passed = *ref(s, w[argument++]);     /* by name: variables are shared */
+        *ref(s, s->w[at + 2]) = passed;
+    }
+
+    const int width = width_of(s, w[1]);                   /* 0 for void */
+    int result[4];
+    for (int c = 0; c < width; c++) result[c] = emit(s, IR_VAR, s->zero, 0, 0, 0);
+
+    const int outer_broke = s->loop.broke;
+    const uint32_t outer_continue = s->loop.continue_target, outer_header = s->loop.header;
+    int outer_result[4];
+    const int outer_width = s->frame.width, outer_wrapped = s->frame.wrapped,
+              outer_returned = s->frame.returned, outer_loops = s->frame.loops;
+    memcpy(outer_result, s->frame.result, sizeof outer_result);
+    memcpy(s->frame.result, result, (size_t)width * sizeof *result);
+    s->frame.width = width;
+
+    function_body(s, def);
+
+    memcpy(s->frame.result, outer_result, sizeof outer_result);
+    s->frame.width = outer_width, s->frame.wrapped = outer_wrapped;
+    s->frame.returned = outer_returned, s->frame.loops = outer_loops;
+    s->loop.broke = outer_broke;
+    s->loop.continue_target = outer_continue;
+    s->loop.header = outer_header;
+    if (width) {
+        int copy[4];
+        for (int c = 0; c < width; c++) copy[c] = emit(s, IR_OR, result[c], result[c], 0, 0);
+        define_vector(s, w[2], width, copy);
+    }
+}
+
+/* Declarations: constants, decorations, global variables, functions, labels.
+ * Returns the entry point's OpFunction. */
+static size_t declarations(parser *s)
+{
+    size_t entry = 0;
+    uint32_t shared = 0;
     static size_t constants[MAX_CONSTANTS];        /* where they are declared */
-    int in_function = 0, functions = 0, nconstants = 0;
+    int in_function = 0, nconstants = 0;
 
     for (size_t at = 5; at < s->n && !s->failed;) {
         unsigned op = s->w[at] & 0xFFFF, len = s->w[at] >> 16;
         const uint32_t *w = s->w + at;
         if (!len || at + len > s->n) { fail(s, "truncated module", op); break; }
-        if (op == SpvOpExecutionMode && len >= 6 && w[2] == SpvExecutionModeLocalSize)
+        if (op == SpvOpEntryPoint && len >= 3)
+            s->entry_point = w[2];
+        else if (op == SpvOpExecutionMode && len >= 6 && w[2] == SpvExecutionModeLocalSize)
             memcpy(s->p->local, w + 3, 3 * sizeof *w);
         else if (op == SpvOpDecorate && len >= 4 && w[2] == SpvDecorationBinding)
             ref(s, w[1])->binding = (int)w[3] + 1;                  /* 0: none */
@@ -909,14 +1066,14 @@ static uint32_t declarations(parser *s)
                 i->k = K_BUFFER, i->val = IR_PUSH_BUFFER, i->type = (int)pointee;
             else
                 fail(s, "unsupported global variable", w[2]);
-        } else if (op == SpvOpFunction) {
+        } else if (op == SpvOpFunction && len >= 3) {
             in_function = 1;
-            if (++functions > 1) fail(s, "only one function", functions);
+            ref(s, w[2])->def = at;
+            if (w[2] == s->entry_point) entry = at;
         } else if (op == SpvOpFunctionEnd) {
             in_function = 0;
         } else if (op == SpvOpLabel && len >= 2) {
             define(s, w[1], K_LABEL, (int)at);
-            if (!entry) entry = w[1];
         } else if (op == SpvOpPhi) {
             if (s->phis < MAX_PHIS) s->phi[s->phis++].at = at;
             else fail(s, "too many phis", MAX_PHIS);
@@ -973,8 +1130,8 @@ int spirv_to_ir(const uint32_t *words, size_t count, ir_program *out, char *erro
     else if (words[3] > MAX_IDS) fail(s, "too many ids", words[3]);
     else {
         s->bound = words[3];
-        uint32_t entry = declarations(s);
-        if (!s->failed) region(s, entry, 0, 0, 0);
+        size_t entry = declarations(s);
+        if (!s->failed) function_body(s, entry);
     }
     int failed = s->failed;
     free(s);

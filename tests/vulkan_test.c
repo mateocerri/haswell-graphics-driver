@@ -169,6 +169,37 @@ static uint32_t vectors_reference(uint32_t at, uint32_t size)
 static uint32_t vectors(uint32_t at) { return vectors_reference(at, 64); }
 static uint32_t vectors_wide(uint32_t at) { return vectors_reference(at, 1024); }
 
+/* calls.comp */
+static uint32_t calls_pairs(uint32_t n)
+{
+    uint32_t count = 0;
+    for (uint32_t a = 0; a < 8; a++) {
+        if (a == (n & 7)) continue;
+        for (uint32_t b = 0; b < 8; b++) {
+            if (b > a) break;
+            if ((a + b) & 1) continue;
+            if (a * b > n) return count + 1000;
+            count = (count * 3 + b) & 0xFFFF;
+        }
+        count += 1;
+    }
+    return count;
+}
+
+static uint32_t calls(uint32_t id)
+{
+    uint32_t v = input_at(id & 255), of = (v & 7) + 2, multiple = 0, found = 0, low = v & 0xFFFF, sum = id, k = 0, odd = 0;
+    if ((id & 15) == 7) return id;
+    for (uint32_t m = id; m < id + 32 && !found; m++)
+        if (m % of == 0) multiple = m, found = 1;
+    sum += low;
+    do {
+        k++;
+        if (k & 1) odd += k;
+    } while (k < (v & 15));
+    return calls_pairs(v & 63) * 3 + multiple + sum * 5 + low + odd * 100000;
+}
+
 static const struct { const char *name; uint32_t (*reference)(uint32_t); uint32_t groups[3], values; } tests[] = {
     { "arithmetic", arithmetic, { 128, 1, 1 }, 1024 }, { "collatz", collatz, { 128, 1, 1 }, 1024 },
     { "primes", primes, { 128, 1, 1 }, 1024 }, { "grid", grid, { 3, 2, 2 }, 540 },
@@ -176,6 +207,7 @@ static const struct { const char *name; uint32_t (*reference)(uint32_t); uint32_
     { "collatz_wide", collatz, { 1, 1, 1 }, 1024 }, { "math_wide", math, { 1, 1, 1 }, 1024 },
     { "divide", divide, { 16, 1, 1 }, 1024 }, { "divide_wide", divide, { 1, 1, 1 }, 1024 },
     { "vectors", vectors, { 16, 1, 1 }, 8192 }, { "vectors_wide", vectors_wide, { 1, 1, 1 }, 8192 },
+    { "calls", calls, { 16, 1, 1 }, 1024 }, { "calls_wide", calls, { 1, 1, 1 }, 1024 },
     { "shared", shared_64, { 4, 1, 1 }, 256 }, { "shared_wide", shared_wide, { 1, 1, 1 }, 1024 } };
 
 static PFN_vkGetInstanceProcAddr get;

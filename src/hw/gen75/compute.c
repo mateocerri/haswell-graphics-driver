@@ -5,9 +5,9 @@
 
 #define BASE         0x00800000u
 #define SHADER_AREA  0x00000u       /* room for the largest kernel */
-#define DYNAMIC_AREA 0x80000u
-#define SURFACE_AREA 0x90000u
-#define OUTPUT_AREA  0xA0000u       /* 1 KB aligned, as stateless access needs */
+#define DYNAMIC_AREA 0x110000u
+#define SURFACE_AREA 0x120000u
+#define OUTPUT_AREA  0x130000u      /* 1 KB aligned, as stateless access needs */
 
 #define DESCRIPTOR   0x000u         /* offsets in the dynamic area */
 #define CURBE        0x400u

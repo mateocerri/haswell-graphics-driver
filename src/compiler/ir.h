@@ -14,7 +14,7 @@
 #include <math.h>
 #include <stdlib.h>
 
-#define IR_MAX 1024
+#define IR_MAX 4096
 #define IR_LOOP_LIMIT 100000    /* interpreter only */
 /* Buffers are addressed by dword. An index outside one is wrapped if its length
  * is a power of two and otherwise clamped to the last element. */

@@ -1,0 +1,63 @@
+#version 450
+#ifndef SIZE
+#define SIZE 64
+#endif
+layout(local_size_x = SIZE) in;
+layout(set = 0, binding = 0) readonly buffer In { uint i[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+
+/* Functions with out parameters and returns from inside loops, continue and
+ * break in nested loops, and returning early from main. */
+
+uint mix3(uint a, uint b) { return a * 3u + b; }
+
+uint first_multiple(uint from, uint of)
+{
+    for (uint k = from; k < from + 32u; k++) {
+        if (k % of != 0u) continue;
+        return k;
+    }
+    return 0u;
+}
+
+void split(uint v, out uint low, inout uint sum)
+{
+    low = v & 0xffffu;
+    if (low == 0u) return;
+    sum += low;
+}
+
+uint pairs(uint n)
+{
+    uint count = 0u;
+    for (uint a = 0u; a < 8u; a++) {
+        if (a == (n & 7u)) continue;
+        for (uint b = 0u; b < 8u; b++) {
+            if (b > a) break;
+            if (((a + b) & 1u) != 0u) continue;
+            if (a * b > n) return count + 1000u;
+            count = mix3(count, b) & 0xffffu;
+        }
+        count += 1u;
+    }
+    return count;
+}
+
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    uint v = i[id & 255u];
+    o[id] = id;
+    if ((id & 15u) == 7u) return;
+
+    uint low, sum = id;
+    split(v, low, sum);
+    uint k = 0u, odd = 0u;
+    do {
+        k++;
+        if ((k & 1u) == 0u) continue;
+        odd += k;
+    } while (k < (v & 15u));
+
+    o[id] = mix3(pairs(v & 63u), first_multiple(id, (v & 7u) + 2u)) + sum * 5u + low + odd * 100000u;
+}
