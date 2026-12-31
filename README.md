@@ -5,9 +5,12 @@ An experimental user-mode graphics driver for Intel Haswell GPUs on Windows.
 This project is for educational purposes. It is not affiliated with or endorsed by
 Intel. Licensed under the [MIT License](LICENSE).
 
-**It is not a usable driver yet.** It cannot run any game or application. Today it
-can submit its own GPU commands through Intel's kernel driver, and replay a
-captured 3D copy.
+**It is not a usable driver yet.** It cannot run any game or application. What works
+today:
+
+- submitting its own GPU commands through Intel's kernel driver
+- drawing flat-coloured 2D triangles into an image, with its own pipeline state,
+  vertices and pixel shader
 
 ## Goal
 
@@ -30,7 +33,7 @@ Only what has been tested:
 - Intel driver `20.19.15.4531`
 - Windows 10 22H2, x64
 
-`probe.exe` and `replay.exe` refuse to run on anything else, because they depend on
+The test programs refuse to run on anything else, because they depend on
 private data layouts that can differ between driver builds.
 
 ## Warning
@@ -49,15 +52,20 @@ Needs Visual Studio 2022 (or Build Tools) with C++, and a Windows SDK.
 
 ## Run
 
-Run these from the repository root, in PowerShell 7.
+Run these from the repository root, in PowerShell 7. Without `--submit` nothing is
+sent to the GPU.
 
 ```
-.\build\probe.exe                    # dry run, submits nothing
 pwsh -File tools\run-safe.ps1 build\probe.exe --submit
+pwsh -File tools\run-safe.ps1 build\draw.exe triangle --submit    # build\triangle.bmp
+pwsh -File tools\run-safe.ps1 build\draw.exe fill --submit
+```
 
+Research tools, which replay what Intel's driver does:
+
+```
 New-Item -ItemType Directory -Force captures
 .\build\capture.exe 4096 > captures\run.txt
-.\build\replay.exe                   # dry run
 pwsh -File tools\run-safe.ps1 build\replay.exe --submit
 ```
 
@@ -69,6 +77,7 @@ your user name and environment variables.
 
 ## Layout
 
-- `src/kmt/` kernel interface experiments
+- `src/kmt/` kernel interface layer and test programs
+- `src/hw/gen75/` Haswell commands, shader encoding and renderer
 - `tools/capture.cpp` logs what Intel's driver sends to the kernel
 - `tools/run-safe.ps1` guarded test runner

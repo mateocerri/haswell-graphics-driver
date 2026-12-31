@@ -125,6 +125,22 @@ int hsw_bo_create(hsw_device *dev, hsw_bo *bo, const void *desc, UINT create_fla
     return 0;
 }
 
+int hsw_bo_alloc(hsw_device *dev, hsw_bo *bo, UINT64 va, UINT64 size)
+{
+    /* Captured descriptor of a CPU-visible linear buffer. Only the three size
+     * fields vary; the meaning of most of the others is unknown. */
+    static const struct { UINT off, val; } fixed[] = {
+        { 0x000, 3 }, { 0x008, 6 }, { 0x00C, 0x155 }, { 0x010, 8 }, { 0x014, 0x00200000 },
+        { 0x01C, 0x0004010A }, { 0x030, 1 }, { 0x034, 1 }, { 0x03C, 1 }, { 0x040, 6 },
+        { 0x050, 1 }, { 0x058, 0x1000 }, { 0x05C, 4 }, { 0x060, 4 }, { 0x174, 0x10 },
+        { 0x3AC, 0x11B30000 } };
+    UINT32 desc[HSW_DESC_BYTES / 4] = { 0 };
+    UINT64 pages = (size + 4095) / 4096;
+    for (int i = 0; i < sizeof fixed / sizeof fixed[0]; i++) desc[fixed[i].off / 4] = fixed[i].val;
+    desc[0x028 / 4] = desc[0x0C0 / 4] = desc[0x0D0 / 4] = (UINT32)(pages * 4096);
+    return hsw_bo_create(dev, bo, desc, 0x4000, 0, va, pages);
+}
+
 int hsw_submit(hsw_device *dev, const UINT32 *batch, UINT used)
 {
     static UINT64 descriptor[8];

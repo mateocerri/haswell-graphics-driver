@@ -31,6 +31,10 @@ int hsw_open(hsw_device *dev);
 int hsw_bo_create(hsw_device *dev, hsw_bo *bo, const void *desc, UINT create_flags,
                   UINT alloc_flags, UINT64 va, UINT64 pages);
 
+/* Creates a buffer with a generic CPU-cached, linear descriptor. size is rounded
+ * up to whole pages. */
+int hsw_bo_alloc(hsw_device *dev, hsw_bo *bo, UINT64 va, UINT64 size);
+
 /* Runs a batch and waits for it. batch points to HSW_BATCH_BYTES of ordinary
  * memory; used is the byte count up to and including MI_BATCH_BUFFER_END. */
 int hsw_submit(hsw_device *dev, const UINT32 *batch, UINT used);
