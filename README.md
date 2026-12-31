@@ -22,7 +22,8 @@ today:
   through the Khronos loader
 - the first Vulkan graphics: offscreen triangles with vertex and fragment shaders
   into a colour image with a depth buffer, blending, culling, vertex and index
-  buffers and instancing, copied back and compared pixel by pixel. No stencil,
+  buffers, instancing, uniform buffers and push constants, copied back and
+  compared pixel by pixel. No stencil,
   textures or window yet
 
 ## Run a program on it

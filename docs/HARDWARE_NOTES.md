@@ -156,3 +156,9 @@ setting so that each field shows; checked on the GPU by `vulkan_test`.
   We read them from a buffer of pitch 0.
 - In one element, components copied from the buffer must come before generated
   ones: a copy after a vertex number reads as 0.
+
+## The data port header in graphics threads
+
+Buffer reads build their message header from the thread's r0. Dword 7 of that
+header masks channels. Compute threads arrive with it set; vertex and pixel
+threads do not, so some pixels of a triangle read zeros. Set it to 0xFFFF.

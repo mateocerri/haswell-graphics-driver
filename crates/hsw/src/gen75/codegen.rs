@@ -202,6 +202,11 @@ impl Emitter<'_> {
         if !shared {
             if read {
                 self.mov_all(eu::SIMD8, header, 0, Src::Grf(r.header));
+                // dword 7 masks channels: compute threads arrive with it set,
+                // graphics threads with other things there
+                if self.p.stage != Stage::Compute {
+                    self.mov_all(eu::SIMD1, header, 7, Src::Imm(0xFFFF));
+                }
             }
             self.mov_all(eu::SIMD1, header, 5, Src::Imm(buffer.offset & !1023));
         }

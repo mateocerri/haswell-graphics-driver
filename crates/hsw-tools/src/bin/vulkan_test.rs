@@ -282,6 +282,7 @@ functions! {
     cmd_end_render_pass = c"vkCmdEndRenderPass" : PfnCmdEndRenderPass,
     cmd_bind_vertex_buffers = c"vkCmdBindVertexBuffers" : PfnCmdBindVertexBuffers,
     cmd_draw = c"vkCmdDraw" : PfnCmdDraw,
+    destroy_descriptor_set_layout = c"vkDestroyDescriptorSetLayout" : PfnDestroyDescriptorSetLayout,
     cmd_draw_indexed = c"vkCmdDrawIndexed" : PfnCmdDrawIndexed,
     cmd_bind_index_buffer = c"vkCmdBindIndexBuffer" : PfnCmdBindIndexBuffer,
     cmd_set_viewport = c"vkCmdSetViewport" : PfnCmdSetViewport,

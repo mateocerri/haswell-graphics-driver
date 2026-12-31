@@ -99,6 +99,11 @@ pub const VARIANTS: [Variant; 5] = [
     },
 ];
 
+/// What the shaders read from the push constants and from the uniform buffer:
+/// a move in pixels each, and a colour to multiply each.
+const PUSHED: ([f32; 2], [f32; 4]) = ([8.0, 0.0], [0.75, 1.0, 1.0, 1.0]);
+const UNIFORM: ([f32; 2], [f32; 4]) = ([0.0, -4.0], [1.0, 0.875, 1.0, 1.0]);
+
 const SCISSOR: vk::Rect2D = vk::Rect2D {
     x: 40,
     y: 100,
@@ -125,7 +130,10 @@ fn expected(variant: Variant, x: u32, y: u32) -> [f32; 4] {
         for corners in 0..triangles {
             let at = |i: usize| {
                 let c = CORNERS[corners * 3 + i % 3];
-                [c[0] + moved[0], c[1] + moved[1]]
+                [
+                    c[0] + moved[0] + PUSHED.0[0] + UNIFORM.0[0],
+                    c[1] + moved[1] + PUSHED.0[1] + UNIFORM.0[1],
+                ]
             };
             let edge = |i: usize, x: f32, y: f32| {
                 let (a, b) = (at(i + 1), at(i + 2));
@@ -162,7 +170,13 @@ fn expected(variant: Variant, x: u32, y: u32) -> [f32; 4] {
                 }
             };
             let mix = |c: usize| (0..3).map(|i| weights[i] * color(i, c)).sum::<f32>();
-            let source = [mix(0), mix(1), mix(2), tint[3]];
+            let gain = |c: usize| PUSHED.1[c] * UNIFORM.1[c];
+            let source = [
+                mix(0) * gain(0),
+                mix(1) * gain(1),
+                mix(2) * gain(2),
+                tint[3] * gain(3),
+            ];
             let mut result = source;
             if variant.blend {
                 let a = source[3];
@@ -382,14 +396,99 @@ pub fn round(
         &mut framebuffer
     ));
 
+    // the uniform buffer, after a part the descriptor skips
+    let clip = |pixels: f32| pixels / SIZE as f32 * 2.0;
+    let mut words = [0u32; 4 + 8];
+    let [r, g, b, a] = UNIFORM.1;
+    for (word, value) in
+        words[4..]
+            .iter_mut()
+            .zip([clip(UNIFORM.0[0]), clip(UNIFORM.0[1]), 0.0, 0.0, r, g, b, a])
+    {
+        *word = value.to_bits();
+    }
+    let uniform = buffer_with(gpu, &words)?;
+    let binding = vk::DescriptorSetLayoutBinding {
+        binding: 0,
+        descriptor_type: vk::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        descriptor_count: 1,
+        stage_flags: vk::SHADER_STAGE_VERTEX_BIT | vk::SHADER_STAGE_FRAGMENT_BIT,
+        immutable_samplers: null(),
+    };
+    let set_layout_info = vk::DescriptorSetLayoutCreateInfo {
+        s_type: vk::structure_type::DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        next: null(),
+        flags: 0,
+        binding_count: 1,
+        bindings: &binding,
+    };
+    let mut set_layout = 0u64;
+    check!((f.create_descriptor_set_layout)(
+        device,
+        &set_layout_info,
+        null(),
+        &mut set_layout
+    ));
+    let size = vk::DescriptorPoolSize {
+        descriptor_type: vk::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        descriptor_count: 1,
+    };
+    let pool_info = vk::DescriptorPoolCreateInfo {
+        s_type: vk::structure_type::DESCRIPTOR_POOL_CREATE_INFO,
+        next: null(),
+        flags: 0,
+        max_sets: 1,
+        pool_size_count: 1,
+        pool_sizes: &size,
+    };
+    let mut pool = 0u64;
+    check!((f.create_descriptor_pool)(
+        device,
+        &pool_info,
+        null(),
+        &mut pool
+    ));
+    let set_info = vk::DescriptorSetAllocateInfo {
+        s_type: vk::structure_type::DESCRIPTOR_SET_ALLOCATE_INFO,
+        next: null(),
+        descriptor_pool: pool,
+        descriptor_set_count: 1,
+        set_layouts: &set_layout,
+    };
+    let mut set = 0u64;
+    check!((f.allocate_descriptor_sets)(device, &set_info, &mut set));
+    let info = vk::DescriptorBufferInfo {
+        buffer: uniform.buffer,
+        offset: 16,
+        range: 32,
+    };
+    let write = vk::WriteDescriptorSet {
+        s_type: vk::structure_type::WRITE_DESCRIPTOR_SET,
+        next: null(),
+        dst_set: set,
+        dst_binding: 0,
+        dst_array_element: 0,
+        descriptor_count: 1,
+        descriptor_type: vk::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        image_info: null(),
+        buffer_info: &info,
+        texel_buffer_view: null(),
+    };
+    unsafe { (f.update_descriptor_sets)(device, 1, &write, 0, null()) };
+
+    let range = vk::PushConstantRange {
+        stage_flags: vk::SHADER_STAGE_VERTEX_BIT | vk::SHADER_STAGE_FRAGMENT_BIT,
+        offset: 0,
+        size: 24,
+    };
     let layout_info = vk::PipelineLayoutCreateInfo {
         s_type: vk::structure_type::PIPELINE_LAYOUT_CREATE_INFO,
         next: null(),
         flags: 0,
-        set_layout_count: 0,
-        set_layouts: null(),
-        push_constant_range_count: 0,
-        push_constant_ranges: null(),
+        set_layout_count: 1,
+        set_layouts: &set_layout,
+        push_constant_range_count: 1,
+        push_constant_ranges: &range,
     };
     let mut layout = 0u64;
     check!((f.create_pipeline_layout)(
@@ -619,6 +718,27 @@ pub fn round(
     unsafe {
         (f.cmd_begin_render_pass)(commands, &pass_begin, 0);
         (f.cmd_bind_pipeline)(commands, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        (f.cmd_bind_descriptor_sets)(
+            commands,
+            vk::PIPELINE_BIND_POINT_GRAPHICS,
+            layout,
+            0,
+            1,
+            &set,
+            0,
+            null(),
+        );
+        let [r, g, b, a] = PUSHED.1;
+        let clip = |pixels: f32| pixels / SIZE as f32 * 2.0;
+        let pushed = [r, g, b, a, clip(PUSHED.0[0]), clip(PUSHED.0[1])];
+        (f.cmd_push_constants)(
+            commands,
+            layout,
+            vk::SHADER_STAGE_VERTEX_BIT | vk::SHADER_STAGE_FRAGMENT_BIT,
+            0,
+            24,
+            pushed.as_ptr().cast(),
+        );
         if variant.dynamic {
             (f.cmd_set_viewport)(commands, 0, 1, &viewport);
             (f.cmd_set_scissor)(commands, 0, 1, &SCISSOR);
@@ -666,6 +786,8 @@ pub fn round(
             (f.destroy_shader_module)(device, module, null());
         }
         (f.destroy_pipeline_layout)(device, layout, null());
+        (f.destroy_descriptor_pool)(device, pool, null());
+        (f.destroy_descriptor_set_layout)(device, set_layout, null());
         (f.destroy_framebuffer)(device, framebuffer, null());
         (f.destroy_render_pass)(device, pass, null());
         (f.destroy_image_view)(device, view, null());
@@ -677,7 +799,7 @@ pub fn round(
             (f.free_memory)(device, memory, null());
         }
     }
-    for buffer in [&positions, &colors, &places, &indices, &readback] {
+    for buffer in [&positions, &colors, &places, &indices, &readback, &uniform] {
         destroy_buffer(gpu, buffer);
     }
     Ok(wrong)

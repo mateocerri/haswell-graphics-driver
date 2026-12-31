@@ -95,3 +95,8 @@ Declare no structure without them.
 hardware's numbers in its first two components and copied the bases into the
 last two, which silently gives 0. Copies go first. The test now starts every draw
 at vertex 1 and instance 1.
+
+## Zeros in part of a triangle
+
+Uniform buffers read in a pixel shader came back as zero for some pixels only:
+the channel mask in the message header. See HARDWARE_NOTES.

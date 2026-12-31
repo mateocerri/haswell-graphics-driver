@@ -28,6 +28,7 @@ pub const fn api_version_minor(version: u32) -> u32 {
 }
 pub const PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
 pub const MAX_PHYSICAL_DEVICE_NAME_SIZE: usize = 256;
+pub const DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
 pub const DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 pub const QUEUE_GRAPHICS_BIT: u32 = 1;
 pub const QUEUE_COMPUTE_BIT: u32 = 2;
@@ -374,6 +375,10 @@ pub struct FenceCreateInfo {
 /// Fields of VkPhysicalDeviceProperties, which is mostly limits left at zero.
 pub mod properties {
     pub const SIZE: usize = 824;
+    pub const LIMITS_MAXUNIFORMBUFFERRANGE: usize = 320;
+    pub const LIMITS_MAXPERSTAGEDESCRIPTORUNIFORMBUFFERS: usize = 368;
+    pub const LIMITS_MAXDESCRIPTORSETUNIFORMBUFFERS: usize = 396;
+    pub const LIMITS_MINUNIFORMBUFFEROFFSETALIGNMENT: usize = 616;
     pub const LIMITS_MAXIMAGEDIMENSION1D: usize = 296;
     pub const LIMITS_MAXIMAGEDIMENSION2D: usize = 300;
     pub const LIMITS_MAXFRAMEBUFFERWIDTH: usize = 660;
@@ -1232,3 +1237,4 @@ pub type PfnDestroyPipelineLayout = unsafe extern "system" fn(*mut c_void, u64, 
 pub type PfnCmdDrawIndexed = unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32);
 pub type PfnCmdBindIndexBuffer = unsafe extern "system" fn(*mut c_void, u64, u64, u32);
 pub type PfnCmdSetBlendConstants = unsafe extern "system" fn(*mut c_void, *const [f32; 4]);
+pub type PfnDestroyDescriptorSetLayout = unsafe extern "system" fn(*mut c_void, u64, *const c_void);

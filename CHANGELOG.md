@@ -27,6 +27,7 @@ Not released yet.
 - Vulkan graphics, offscreen: images, render passes, framebuffers, graphics
   pipelines, vertex buffers, draws and copies
 - `gl_VertexIndex` and `gl_InstanceIndex`
+- Uniform buffers and push constants in vertex and fragment shaders
 - Depth testing, blending, write masks, culling, index buffers and instancing,
   with their encodings captured from Intel's driver
 - Textures: nearest and linear sampling with wrapping, in the draw test

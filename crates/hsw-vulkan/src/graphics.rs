@@ -1,8 +1,9 @@
 //! Images, render passes and the graphics pipeline.
 //!
 //! One colour attachment in a linear image with an optional D32 depth buffer,
-//! vertex and fragment shaders, and triangles. Stencil, sampling and buffers in
-//! graphics shaders are not there yet, and asking for them fails.
+//! vertex and fragment shaders that may read buffers, and triangles. Stencil,
+//! sampling and writes from graphics shaders are not there yet, and asking for
+//! them fails.
 
 use hsw::gen75::render::{
     Attribute, AttributeFormat, Blend, BlendFactor, BlendOp, Compare, Cull, Depth, Draw, Format,
@@ -80,9 +81,15 @@ pub(super) struct Attachments {
     depth: *const Image,
 }
 
+/// The vertex and pixel kernels for buffers at the places given.
+type Kernels = (Buffers, Vec<u32>, Vec<u32>);
+
 pub(super) struct GraphicsPipeline {
-    vertex: Vec<u32>,
-    pixel: Vec<u32>,
+    /// The two programs, and which bindings of the set they read.
+    vertex: Program,
+    pixel: Program,
+    uses: u64,
+    kernels: Mutex<Vec<Kernels>>,
     locations: u32,
     /// The vertex shader reads `gl_VertexIndex` or `gl_InstanceIndex`.
     numbered: bool,
@@ -111,6 +118,8 @@ pub(super) struct Bound {
     pub pipeline: *const GraphicsPipeline,
     /// Null outside a render pass.
     pub attachments: Attachments,
+    /// The descriptor set of the graphics bind point.
+    pub set: *const Set,
     /// The index buffer, its offset, and whether it holds 32-bit indices.
     indices: (*const Buffer, u64, bool),
     blend_constants: [f32; 4],
@@ -127,6 +136,7 @@ impl Default for Bound {
                 color: ptr::null(),
                 depth: ptr::null(),
             },
+            set: ptr::null(),
             indices: (ptr::null(), 0, false),
             blend_constants: [0.0; 4],
             buffers: [(ptr::null(), 0); VERTEX_BINDINGS],
@@ -148,13 +158,14 @@ pub(super) enum Work {
         area: Scissor,
     },
     Draw {
-        bound: Bound,
+        bound: Box<Bound>,
         count: u32,
         first: u32,
         instances: u32,
         first_instance: u32,
         /// The vertex added to each index, of an indexed draw.
         indexed: Option<i32>,
+        push: Box<[u32; PUSH_BYTES / 4]>,
     },
     ImageToBuffer {
         image: *const Image,
@@ -466,12 +477,13 @@ fn compare(op: u32) -> Compare {
     TESTS[op as usize % TESTS.len()]
 }
 
-/// The kernel of one stage of a graphics pipeline, and its program.
+/// The program of one stage of a graphics pipeline, checked to compile, and the
+/// bindings it reads.
 unsafe fn stage(
     stages: &[vk::PipelineShaderStageCreateInfo],
     bit: u32,
     wanted: Stage,
-) -> Result<(Program, Vec<u32>), String> {
+) -> Result<(Program, u64), String> {
     let info = stages
         .iter()
         .find(|s| s.stage == bit)
@@ -482,27 +494,39 @@ unsafe fn stage(
     if program.stage != wanted {
         return Err(format!("not a {wanted:?} shader"));
     }
-    let none: Buffers = [codegen::Buffer::default(); ir::BUFFERS];
-    let kernel = codegen::compile(&program, &none).map_err(|e| {
-        format!("shader could not be compiled (buffers are not supported here): {e:?}")
-    })?;
-    Ok((program, kernel))
+    let mut uses = 0;
+    for i in &program.inst {
+        match i.op {
+            Op::Write | Op::Atomic | Op::Cmpxchg => {
+                return Err("graphics shaders cannot write buffers".into());
+            }
+            Op::Load if (i.imm as usize) < BINDINGS => uses |= 1 << i.imm,
+            _ => {}
+        }
+    }
+    // where the buffers are is only known at the draw
+    let anywhere: Buffers = [codegen::Buffer {
+        offset: 0,
+        dwords: 1,
+    }; ir::BUFFERS];
+    codegen::compile(&program, &anywhere)
+        .map_err(|e| format!("shader could not be compiled: {e:?}"))?;
+    Ok((program, uses))
 }
-
 unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsPipeline, String> {
     let stages = slice(i.stages, i.stage_count);
     if stages.len() != 2 {
         return Err("only vertex and fragment shaders".into());
     }
-    let (vertex_program, vertex) = stage(stages, vk::SHADER_STAGE_VERTEX_BIT, Stage::Vertex)?;
-    let (pixel_program, pixel) = stage(stages, vk::SHADER_STAGE_FRAGMENT_BIT, Stage::Fragment)?;
+    let (vertex, vertex_uses) = stage(stages, vk::SHADER_STAGE_VERTEX_BIT, Stage::Vertex)?;
+    let (pixel, pixel_uses) = stage(stages, vk::SHADER_STAGE_FRAGMENT_BIT, Stage::Fragment)?;
     // the program's own locations; the one after them carries no attribute
     let inputs = |p: &Program| {
         let used = p.inst.iter().filter(|i| i.op == Op::Input);
         let own = used.map(|i| i.imm / 4 + 1);
         own.filter(|&n| n <= ir::MAX_LOCATIONS).max().unwrap_or(0)
     };
-    let numbered = vertex_program
+    let numbered = vertex
         .inst
         .iter()
         .any(|i| i.op == Op::Input && i.imm >= 4 * ir::SYSTEM_LOCATION);
@@ -567,7 +591,7 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
     }
     let described = slice(input.attributes, input.attribute_count);
     let mut attributes = Vec::new();
-    for location in 0..inputs(&vertex_program) {
+    for location in 0..inputs(&vertex) {
         let a = described
             .iter()
             .find(|a| a.location == location)
@@ -603,10 +627,13 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
         false => Some(scissor(area.scissors.as_ref().ok_or("no scissor")?)),
     };
 
+    let locations = inputs(&pixel);
     Ok(GraphicsPipeline {
         vertex,
         pixel,
-        locations: inputs(&pixel_program),
+        uses: vertex_uses | pixel_uses,
+        kernels: Mutex::new(Vec::new()),
+        locations,
         numbered,
         attributes,
         strides,
@@ -765,12 +792,13 @@ unsafe fn record_draw(
         c.status = vk::ERROR_FEATURE_NOT_PRESENT;
     } else {
         c.list.push(Command::Graphics(Work::Draw {
-            bound: c.bound,
+            bound: Box::new(c.bound),
             count,
             first,
             instances,
             first_instance,
             indexed,
+            push: Box::new(c.push),
         }));
     }
 }
@@ -906,8 +934,47 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
             instances,
             first_instance,
             indexed,
+            ref push,
         } => {
             let pipeline = bound.pipeline.as_ref()?;
+            let base = Pipeline3d::BUFFER_BASE;
+            let mut buffers: Buffers = [codegen::Buffer::default(); ir::BUFFERS];
+            for (slot, buffer) in buffers.iter_mut().enumerate().take(BINDINGS) {
+                if pipeline.uses >> slot & 1 != 0 {
+                    *buffer = resolve(&bound.set.as_ref()?.bindings[slot], base)?;
+                }
+            }
+            gpu.push.write(0, &push[..]);
+            buffers[ir::PUSH_BUFFER] = codegen::Buffer {
+                offset: (gpu.push.address() - base) as u32,
+                dwords: (PUSH_BYTES / 4) as u32,
+            };
+            // a poisoned cache only holds finished entries
+            let mut kernels = pipeline
+                .kernels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let at = match kernels.iter().position(|(places, ..)| *places == buffers) {
+                Some(at) => at,
+                None => {
+                    let compile = |p: &Program| {
+                        codegen::compile(p, &buffers)
+                            .map_err(|e| eprintln!("hsw-umd: shader did not compile: {e:?}"))
+                            .ok()
+                    };
+                    let both = (
+                        buffers,
+                        compile(&pipeline.vertex)?,
+                        compile(&pipeline.pixel)?,
+                    );
+                    if kernels.len() == KERNELS {
+                        kernels.remove(0);
+                    }
+                    kernels.push(both);
+                    kernels.len() - 1
+                }
+            };
+            let (_, vertex, pixel) = &kernels[at];
             let image = bound.attachments.color.as_ref()?;
             // the bindings the pipeline reads, numbered from 0
             let mut bindings = Vec::new();
@@ -935,8 +1002,8 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 target: image.target()?,
                 bindings: &bindings,
                 attributes: &attributes,
-                vertex: &pipeline.vertex,
-                pixel: &pipeline.pixel,
+                vertex,
+                pixel,
                 locations: pipeline.locations,
                 viewport: pipeline.viewport.or(bound.viewport)?,
                 scissor: pipeline.scissor.or(bound.scissor)?,

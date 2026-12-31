@@ -918,6 +918,9 @@ pub struct Pipeline3d {
 }
 
 impl Pipeline3d {
+    /// What the offsets of the shaders' buffers count from.
+    pub const BUFFER_BASE: u64 = BASE as u64;
+
     /// Takes the same addresses as `Renderer`: a device has one of them.
     pub fn new(dev: &mut Device) -> Result<Pipeline3d> {
         let mut bo = dev.alloc(BASE.into(), IMAGE_AREA as usize)?;

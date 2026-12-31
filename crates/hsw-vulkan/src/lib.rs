@@ -406,6 +406,13 @@ unsafe extern "system" fn get_properties(_: PhysicalHandle, out: *mut u8) {
     word(at::LIMITS_FRAMEBUFFERCOLORSAMPLECOUNTS, 1);
     word(at::LIMITS_MAXCOLORATTACHMENTS, 1);
     word(at::LIMITS_MAXDRAWINDEXEDINDEXVALUE, !0);
+    word(at::LIMITS_MAXUNIFORMBUFFERRANGE, 1 << 16);
+    word(
+        at::LIMITS_MAXPERSTAGEDESCRIPTORUNIFORMBUFFERS,
+        BINDINGS as u32,
+    );
+    word(at::LIMITS_MAXDESCRIPTORSETUNIFORMBUFFERS, BINDINGS as u32);
+    long(at::LIMITS_MINUNIFORMBUFFEROFFSETALIGNMENT, 16);
     word(at::LIMITS_MAXVIEWPORTS, 1);
     for axis in 0..2 {
         word(at::LIMITS_MAXVIEWPORTDIMENSIONS + axis * 4, MAX_IMAGE);
@@ -690,7 +697,10 @@ unsafe extern "system" fn create_descriptor_set_layout(
     for b in slice((*info).bindings, (*info).binding_count) {
         if b.binding as usize >= BINDINGS
             || b.descriptor_count != 1
-            || b.descriptor_type != vk::DESCRIPTOR_TYPE_STORAGE_BUFFER
+            || !matches!(
+                b.descriptor_type,
+                vk::DESCRIPTOR_TYPE_STORAGE_BUFFER | vk::DESCRIPTOR_TYPE_UNIFORM_BUFFER
+            )
         {
             return vk::ERROR_FEATURE_NOT_PRESENT;
         }
@@ -967,7 +977,7 @@ unsafe extern "system" fn cmd_bind_pipeline(commands: CommandsHandle, _: u32, pi
 
 unsafe extern "system" fn cmd_bind_descriptor_sets(
     commands: CommandsHandle,
-    _: u32,
+    bind_point: u32,
     _: u64,
     first: u32,
     count: u32,
@@ -976,10 +986,14 @@ unsafe extern "system" fn cmd_bind_descriptor_sets(
     _: *const u32,
 ) {
     if first == 0 && count != 0 {
-        (*commands).object.set = *sets as *const Set;
+        let c = &mut (*commands).object;
+        let set = *sets as *const Set;
+        match bind_point {
+            vk::PIPELINE_BIND_POINT_GRAPHICS => c.bound.set = set,
+            _ => c.set = set,
+        }
     }
 }
-
 unsafe extern "system" fn cmd_push_constants(
     commands: CommandsHandle,
     _: u64,
@@ -1033,7 +1047,8 @@ unsafe extern "system" fn cmd_pipeline_barrier(
 /* ---- submission ---- */
 
 /// Where a bound buffer is, as the shader addresses it.
-unsafe fn resolve(binding: &Binding, gpu: &Gpu) -> Option<codegen::Buffer> {
+/// Where a binding's bytes are, counted from the GPU address `from`.
+unsafe fn resolve(binding: &Binding, from: u64) -> Option<codegen::Buffer> {
     let buffer = binding.buffer.as_ref()?;
     let memory = buffer.memory.as_ref()?;
     let room = buffer.size.checked_sub(binding.offset).filter(|&n| n > 0)?;
@@ -1046,7 +1061,7 @@ unsafe fn resolve(binding: &Binding, gpu: &Gpu) -> Option<codegen::Buffer> {
     if range < 4 || range > room || at % 4 != 0 || at.checked_add(range)? > memory.size {
         return None;
     }
-    let base = memory.bytes.address() - gpu.compute.base();
+    let base = memory.bytes.address() - from;
     Some(codegen::Buffer {
         offset: (base + at) as u32,
         dwords: (range / 4) as u32,
@@ -1058,7 +1073,7 @@ unsafe fn run(gpu: &mut Gpu, d: &Dispatch) -> vk::Result {
     let mut buffers: Buffers = [codegen::Buffer::default(); ir::BUFFERS];
     for (i, binding) in set.bindings.iter().enumerate() {
         if pipeline.uses >> i & 1 != 0 {
-            match resolve(binding, gpu) {
+            match resolve(binding, gpu.compute.base()) {
                 Some(buffer) => buffers[i] = buffer,
                 None => return vk::ERROR_UNKNOWN,
             }
