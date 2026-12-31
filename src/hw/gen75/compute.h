@@ -19,7 +19,10 @@ typedef struct {
 
 int gen75_compute_init(gen75_compute *c, hsw_device *dev);
 
-/* Runs groups thread groups and waits for the GPU. */
+/* Runs groups thread groups and waits for the GPU, with the given buffers. */
+int gen75_run(gen75_compute *c, UINT groups, const ir_program *program, gen75_buffer in, gen75_buffer out);
+
+/* The same with the buffers at c->in and c->out. */
 int gen75_dispatch(gen75_compute *c, UINT groups, const ir_program *program);
 
 #endif

@@ -15,7 +15,10 @@ today:
 - compiling a small integer and float intermediate representation, with branches and loops, to Haswell machine code,
   checked on the GPU against a CPU interpreter
 - translating a subset of SPIR-V compute shaders, written in GLSL, and running them
-  on the GPU (there is no Vulkan API yet)
+  on the GPU
+- the start of a Vulkan driver: an ordinary compute program runs on it, with one
+  storage buffer in and one out. It is not conformant, reports Vulkan 1.0, and has
+  only been loaded directly by the test, not yet through the Khronos loader
 
 ## Goal
 
@@ -77,6 +80,7 @@ pwsh -File tools\run-safe.ps1 build\draw.exe fill --submit
 pwsh -File tools\run-safe.ps1 build\compute.exe 128 --submit
 pwsh -File tools\run-safe.ps1 build\compiler_test.exe 300 12345 --submit
 pwsh -File tools\run-safe.ps1 build\spirv_test.exe --submit
+pwsh -File tools\run-safe.ps1 build\vulkan_test.exe --submit
 ```
 
 Research tools, which replay what Intel's driver does:
@@ -97,6 +101,7 @@ your user name and environment variables.
 
 - `src/kmt/` kernel interface layer and test programs
 - `src/compiler/` intermediate representation and SPIR-V front end
+- `src/vulkan/` Vulkan driver
 - `src/hw/gen75/` Haswell commands, instruction encoding, code generation,
   renderer and compute
 - `tests/` `eu_test` and `compiler_test`; `ctest` runs their offline parts

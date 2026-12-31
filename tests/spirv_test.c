@@ -71,7 +71,7 @@ int main(int argc, char **argv)
             failed++;
             continue;
         }
-        if (gen75_compile(&p, 0, 0, code)) {
+        if (gen75_compile(&p, (gen75_buffer){ 0, IR_INPUT_DWORDS }, (gen75_buffer){ 0, IR_OUTPUT_DWORDS }, code)) {
             printf("%-12s did not compile\n", tests[t].name);
             failed++;
             continue;

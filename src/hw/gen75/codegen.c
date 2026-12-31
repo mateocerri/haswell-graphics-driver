@@ -14,6 +14,21 @@ static uint32_t *op2(uint32_t *k, unsigned op, unsigned flags, unsigned dst, eu_
     return k + 4;
 }
 
+/* The message header holds the 1 KB aligned part of a buffer's position and the
+ * per-channel offsets the rest. Writes to dst the byte offset of element index. */
+static uint32_t *address(uint32_t *k, unsigned dst, eu_src index, gen75_buffer b)
+{
+    if (!(b.dwords & (b.dwords - 1))) {
+        k = op2(k, EU_AND, 0, dst, index, eu_imm(b.dwords - 1));
+    } else {
+        k = op2(k, EU_CMP, EU_COND(EU_LESS), dst, index, eu_imm(b.dwords));
+        k = op2(k, EU_SEL, EU_PREDICATED, dst, index, eu_imm(b.dwords - 1));
+    }
+    k = op2(k, EU_SHL, 0, dst, eu_grf(dst), eu_imm(2));
+    if (b.offset & 1023) k = op2(k, EU_ADD, 0, dst, eu_grf(dst), eu_imm(b.offset & 1023));
+    return k;
+}
+
 /* Checks block nesting and visibility, and finds for each value the last
  * instruction that needs its register. Returns 0 if the program is valid. */
 static int analyse(const ir_program *p, int last_use[IR_MAX])
@@ -64,7 +79,7 @@ static int analyse(const ir_program *p, int last_use[IR_MAX])
     return 0;
 }
 
-int gen75_compile(const ir_program *p, uint32_t in_offset, uint32_t out_offset,
+int gen75_compile(const ir_program *p, gen75_buffer in, gen75_buffer out,
                   uint32_t code[GEN75_KERNEL_DWORDS])
 {
     int last_use[IR_MAX], reg[IR_MAX];
@@ -74,13 +89,13 @@ int gen75_compile(const ir_program *p, uint32_t in_offset, uint32_t out_offset,
 
     /* jumps are patched once the position of every instruction is known */
     uint32_t *start[IR_MAX + 1];
-    if (analyse(p, last_use)) return 1;
+    if (analyse(p, last_use) || !in.dwords || !out.dwords) return 1;
     for (int r = 0; r <= LAST; r++) owner[r] = -1;
     memset(code, 0, GEN75_KERNEL_DWORDS * 4);
 
 #define NEXT (k += 4)
     eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, HEADER, 0, eu_imm(0), none);          NEXT;
-    eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, HEADER, 5, eu_imm(out_offset), none); NEXT;
+    eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, HEADER, 5, eu_imm(out.offset & ~1023u), none); NEXT;
     eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, HEADER, 7, eu_imm(0xFFFF), none);     NEXT;
     /* id = group * 8 + local */
     k = op2(k, EU_SHL, 0, ID, eu_scalar(0, 1), eu_imm(3));
@@ -141,14 +156,12 @@ int gen75_compile(const ir_program *p, uint32_t in_offset, uint32_t out_offset,
         case IR_LOAD:
             /* message in TMP0 (header) and TMP1 (byte offsets) */
             k = op2(k, EU_MOV, EU_ALL_CHANNELS, TMP0, eu_grf(HEADER), none);
-            eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, TMP0, 5, eu_imm(in_offset), none); NEXT;
-            k = op2(k, EU_AND, 0, TMP1, a, eu_imm(IR_INPUT_DWORDS - 1));
-            k = op2(k, EU_SHL, 0, TMP1, eu_grf(TMP1), eu_imm(2));
+            eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, TMP0, 5, eu_imm(in.offset & ~1023u), none); NEXT;
+            k = address(k, TMP1, a, in);
             eu_stateless_read8(k, dst, TMP0); NEXT;
             break;
         case IR_WRITE:
-            k = op2(k, EU_AND, 0, ADDRESS, a, eu_imm(IR_OUTPUT_DWORDS - 1));
-            k = op2(k, EU_SHL, 0, ADDRESS, eu_grf(ADDRESS), eu_imm(2));
+            k = address(k, ADDRESS, a, out);
             k = op2(k, EU_MOV, 0, DATA, b, none);
             eu_stateless_write8(k, HEADER); NEXT;
             break;
@@ -213,7 +226,7 @@ int gen75_compile(const ir_program *p, uint32_t in_offset, uint32_t out_offset,
 #undef TO
 
     if (!ir_has_writes(p)) {                    /* store the last value */
-        k = op2(k, EU_SHL, 0, ADDRESS, eu_grf(ID), eu_imm(2));
+        k = address(k, ADDRESS, eu_grf(ID), out);
         k = op2(k, EU_MOV, 0, DATA, eu_grf(reg[p->count - 1]), none);
         eu_stateless_write8(k, HEADER);                                              NEXT;
     }

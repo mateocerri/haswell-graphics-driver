@@ -1,0 +1,210 @@
+/* A plain Vulkan compute program run on our driver. It loads the driver DLL
+ * directly, the way the Vulkan loader would, so no loader is needed.
+ * usage: vulkan_test.exe --submit */
+#define VK_NO_PROTOTYPES
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <vulkan/vulkan_core.h>
+
+#define INVOCATIONS 1024
+#define IN_BYTES    (256 * 4)
+#define OUT_BYTES   (INVOCATIONS * 4)
+#define SHORT       1000            /* an output deliberately too small */
+
+#define FUNCTIONS(X) \
+    X(CreateInstance) X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) \
+    X(CreateDevice) X(DestroyDevice) X(GetDeviceQueue) X(AllocateMemory) X(FreeMemory) X(MapMemory) \
+    X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) \
+    X(CreateShaderModule) X(DestroyShaderModule) X(CreateDescriptorSetLayout) X(CreatePipelineLayout) \
+    X(CreateComputePipelines) X(DestroyPipeline) X(CreateDescriptorPool) X(DestroyDescriptorPool) \
+    X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateCommandPool) X(DestroyCommandPool) \
+    X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdBindPipeline) \
+    X(CmdBindDescriptorSets) X(CmdDispatch) X(CreateFence) X(DestroyFence) X(QueueSubmit) X(WaitForFences)
+
+#define DECLARE(name) static PFN_vk##name vk##name;
+FUNCTIONS(DECLARE)
+
+#define CHECK(call) do { VkResult r_ = (call); if (r_) { printf("FAILED %s: %d\n", #call, r_); return 1; } } while (0)
+
+static uint32_t arithmetic(uint32_t id)
+{
+    uint32_t v = (id & 255) * 0x9E3779B9u + 12345;
+    uint32_t r = v * 2654435761u + (v >> 7) - id;
+    r ^= (int32_t)(v - 1000u) < 0 ? 0x80000000u : 1u;
+    r += (id > 100 && (v & 1)) ? 5 : 0;
+    return r;
+}
+
+static uint32_t collatz(uint32_t id)
+{
+    uint32_t n = id + 1, steps = 0;
+    while (n != 1) {
+        n = n & 1 ? n * 3 + 1 : n >> 1;
+        if (++steps >= 1000) break;
+    }
+    return steps;
+}
+
+static uint32_t primes(uint32_t id)
+{
+    for (uint32_t d = 2; d * d <= id; d++)
+        if (id % d == 0) return 0;
+    return id > 1;
+}
+
+static const struct { const char *name; uint32_t (*reference)(uint32_t); } tests[] = {
+    { "arithmetic", arithmetic }, { "collatz", collatz }, { "primes", primes } };
+
+static int load_driver(void)
+{
+    HMODULE dll = LoadLibraryA("hsw_vulkan.dll");           /* next to this exe */
+    if (!dll) { printf("cannot load hsw_vulkan.dll\n"); return 1; }
+    PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)GetProcAddress(dll, "vk_icdGetInstanceProcAddr");
+    if (!get) return 1;
+#define LOAD(name) if (!(vk##name = (PFN_vk##name)get(NULL, "vk" #name))) { printf("missing vk" #name "\n"); return 1; }
+    FUNCTIONS(LOAD)
+    return 0;
+}
+
+static VkDevice device;
+
+static int make_buffer(VkDeviceSize size, VkBuffer *buffer, VkDeviceMemory *memory, uint32_t **mapped)
+{
+    VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
+    CHECK(vkCreateBuffer(device, &bi, NULL, buffer));
+    VkMemoryRequirements need;
+    vkGetBufferMemoryRequirements(device, *buffer, &need);
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, need.size, 0 };
+    CHECK(vkAllocateMemory(device, &ai, NULL, memory));
+    CHECK(vkBindBufferMemory(device, *buffer, *memory, 0));
+    CHECK(vkMapMemory(device, *memory, 0, VK_WHOLE_SIZE, 0, (void **)mapped));
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2 || strcmp(argv[1], "--submit")) { printf("usage: vulkan_test.exe --submit\n"); return 0; }
+    if (load_driver()) return 1;
+
+    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    VkInstance instance;
+    CHECK(vkCreateInstance(&ici, NULL, &instance));
+    uint32_t count = 1;
+    VkPhysicalDevice physical;
+    CHECK(vkEnumeratePhysicalDevices(instance, &count, &physical));
+    if (!count) { printf("no supported GPU\n"); return 1; }
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(physical, &props);
+    printf("device: %s, Vulkan %u.%u\n", props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
+           VK_API_VERSION_MINOR(props.apiVersion));
+
+    float priority = 1;
+    VkDeviceQueueCreateInfo qi = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &priority };
+    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qi };
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device));
+    VkQueue queue;
+    vkGetDeviceQueue(device, 0, 0, &queue);
+
+    /* The output sits 4 bytes into its buffer, to exercise unaligned offsets,
+     * and a neighbour buffer catches writes outside their bounds. */
+    VkBuffer in, out, neighbour;
+    VkDeviceMemory in_memory, out_memory, neighbour_memory;
+    uint32_t *in_data, *out_data, *neighbour_data;
+    if (make_buffer(IN_BYTES, &in, &in_memory, &in_data) ||
+        make_buffer(4 + OUT_BYTES, &out, &out_memory, &out_data) ||
+        make_buffer(OUT_BYTES, &neighbour, &neighbour_memory, &neighbour_data)) return 1;
+    for (int i = 0; i < 256; i++) in_data[i] = i * 0x9E3779B9u + 12345;
+    memset(neighbour_data, 0x5A, OUT_BYTES);
+
+    VkDescriptorSetLayoutBinding bindings[2] = {
+        { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+        { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT } };
+    VkDescriptorSetLayoutCreateInfo slci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 2, bindings };
+    VkDescriptorSetLayout set_layout;
+    CHECK(vkCreateDescriptorSetLayout(device, &slci, NULL, &set_layout));
+    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &set_layout };
+    VkPipelineLayout layout;
+    CHECK(vkCreatePipelineLayout(device, &plci, NULL, &layout));
+    VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 };
+    VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 1, &size };
+    VkDescriptorPool pool;
+    CHECK(vkCreateDescriptorPool(device, &dpci, NULL, &pool));
+    VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, pool, 1, &set_layout };
+    VkDescriptorSet set;
+    CHECK(vkAllocateDescriptorSets(device, &dsai, &set));
+
+    VkCommandPoolCreateInfo cpci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    VkCommandPool command_pool;
+    CHECK(vkCreateCommandPool(device, &cpci, NULL, &command_pool));
+    VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, command_pool,
+                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
+    VkCommandBuffer commands;
+    CHECK(vkAllocateCommandBuffers(device, &cbai, &commands));
+
+    int failed = 0;
+    for (size_t t = 0; t < sizeof tests / sizeof tests[0]; t++) {
+        static uint32_t words[16384];
+        char path[260];
+        snprintf(path, sizeof path, "%s\\%s.spv", SHADER_DIR, tests[t].name);
+        FILE *f = fopen(path, "rb");
+        if (!f) { printf("cannot open %s\n", path); return 1; }
+        size_t n = fread(words, 4, sizeof words / 4, f);
+        fclose(f);
+
+        VkShaderModuleCreateInfo smci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, n * 4, words };
+        VkShaderModule module;
+        CHECK(vkCreateShaderModule(device, &smci, NULL, &module));
+        VkComputePipelineCreateInfo pci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+            { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main" },
+            layout };
+        VkPipeline pipeline;
+        CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pci, NULL, &pipeline));
+
+        /* once with room for every result, once with too little */
+        for (int pass = 0; pass < 2; pass++) {
+            uint32_t room = pass ? SHORT : INVOCATIONS;
+            VkDescriptorBufferInfo info[2] = { { in, 0, VK_WHOLE_SIZE }, { out, 4, room * 4 } };
+            VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 2,
+                                           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, info };
+            vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+            memset(out_data, 0xFF, 4 + OUT_BYTES);
+
+            VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            CHECK(vkBeginCommandBuffer(commands, &begin));
+            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+            vkCmdDispatch(commands, INVOCATIONS / 8, 1, 1);
+            CHECK(vkEndCommandBuffer(commands));
+            VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+            VkFence fence;
+            CHECK(vkCreateFence(device, &fci, NULL, &fence));
+            VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &commands };
+            CHECK(vkQueueSubmit(queue, 1, &submit, fence));
+            CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, ~0ull));
+            vkDestroyFence(device, fence, NULL);
+
+            /* out of bounds writes are clamped to the last element */
+            int wrong = 0, outside = out_data[0] != ~0u;
+            for (uint32_t id = 0; id < room - (pass ? 1 : 0); id++) wrong += out_data[1 + id] != tests[t].reference(id);
+            for (uint32_t i = 1 + room; i < 1 + INVOCATIONS; i++) outside += out_data[i] != ~0u;
+            for (uint32_t i = 0; i < INVOCATIONS; i++) outside += neighbour_data[i] != 0x5A5A5A5Au;
+            printf("%-12s %4u results, %d wrong, %d written out of bounds\n", tests[t].name, room, wrong, outside);
+            failed += wrong || outside;
+        }
+        vkDestroyPipeline(device, pipeline, NULL);
+        vkDestroyShaderModule(device, module, NULL);
+    }
+
+    vkDestroyCommandPool(device, command_pool, NULL);
+    vkDestroyDescriptorPool(device, pool, NULL);
+    vkDestroyBuffer(device, in, NULL);
+    vkDestroyBuffer(device, out, NULL);
+    vkDestroyBuffer(device, neighbour, NULL);
+    vkFreeMemory(device, in_memory, NULL);
+    vkFreeMemory(device, out_memory, NULL);
+    vkFreeMemory(device, neighbour_memory, NULL);
+    vkDestroyDevice(device, NULL);
+    vkDestroyInstance(instance, NULL);
+    return failed != 0;
+}

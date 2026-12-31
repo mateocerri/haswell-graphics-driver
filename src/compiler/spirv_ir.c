@@ -105,7 +105,8 @@ static void instruction(parser *s, unsigned op, const uint32_t *w, unsigned len)
         const id_info *base = ref(s, w[3]);
         if (base->k == K_ID_VECTOR && len == 5 && ref(s, w[4])->is_const && !ref(s, w[4])->literal)
             define(s, w[2], K_PTR_ID_X, 0);
-        else if ((base->k == K_BUFFER_IN || base->k == K_BUFFER_OUT) && len == 6)
+        else if ((base->k == K_BUFFER_IN || base->k == K_BUFFER_OUT) && len == 6 &&
+                 ref(s, w[4])->is_const && !ref(s, w[4])->literal)      /* first member */
             define(s, w[2], base->k == K_BUFFER_IN ? K_PTR_IN : K_PTR_OUT, value(s, w[5]));
         else fail(s, "unsupported access chain", w[3]);
         return;
@@ -296,6 +297,10 @@ static uint32_t declarations(parser *s)
             local_size_ok = w[3] == 8 && w[4] == 1 && w[5] == 1;
         else if (op == SpvOpDecorate && len >= 4 && w[2] == SpvDecorationBinding)
             ref(s, w[1])->binding = (int)w[3] + 1;                  /* 0: none */
+        else if (op == SpvOpDecorate && len >= 4 && w[2] == SpvDecorationDescriptorSet && w[3])
+            fail(s, "only descriptor set 0", w[3]);
+        else if (op == SpvOpDecorate && len >= 4 && w[2] == SpvDecorationArrayStride && w[3] != 4)
+            fail(s, "only tightly packed arrays (std430)", w[3]);
         else if (op == SpvOpDecorate && len >= 4 && w[2] == SpvDecorationBuiltIn)
             ref(s, w[1])->builtin = (int)w[3] + 1;
         else if ((op == SpvOpTypeInt || op == SpvOpTypeFloat) && len >= 3 && w[2] != 32)

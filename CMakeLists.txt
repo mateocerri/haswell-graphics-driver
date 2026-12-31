@@ -59,6 +59,21 @@ if(EXISTS ${DEPS}/SPIRV-Headers/include AND EXISTS ${DEPS}/glslang/bin/glslang.e
     target_compile_definitions(spirv_test PRIVATE SHADER_DIR="${SHADER_DIR}")
     target_link_libraries(spirv_test PRIVATE hsw)
     add_dependencies(spirv_test shaders)
+
+    # The Vulkan driver, and a test program that loads it directly.
+    if(EXISTS ${DEPS}/Vulkan-Headers/include)
+        add_library(hsw_vulkan SHARED src/vulkan/hsw_vulkan.c src/compiler/spirv_ir.c)
+        target_include_directories(hsw_vulkan PRIVATE ${DEPS}/SPIRV-Headers/include ${DEPS}/Vulkan-Headers/include)
+        target_link_libraries(hsw_vulkan PRIVATE hsw)
+        set_target_properties(hsw_vulkan PROPERTIES RUNTIME_OUTPUT_DIRECTORY $<1:${CMAKE_BINARY_DIR}>)
+        file(WRITE ${CMAKE_BINARY_DIR}/hsw_vulkan.json
+            "{ \"file_format_version\": \"1.0.0\",\n  \"ICD\": { \"library_path\": \".\\\\hsw_vulkan.dll\", \"api_version\": \"1.0.0\" } }\n")
+
+        add_executable(vulkan_test tests/vulkan_test.c)
+        target_include_directories(vulkan_test PRIVATE ${DEPS}/Vulkan-Headers/include)
+        target_compile_definitions(vulkan_test PRIVATE SHADER_DIR="${SHADER_DIR}")
+        add_dependencies(vulkan_test hsw_vulkan shaders)
+    endif()
 else()
     message(STATUS "SPIR-V front end skipped: run tools/fetch-deps.ps1 to enable it")
 endif()

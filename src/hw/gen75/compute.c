@@ -70,9 +70,15 @@ static UINT build_batch(gen75_compute *c, UINT groups)
     return (UINT)(p - c->batch) * 4;
 }
 
-int gen75_dispatch(gen75_compute *c, UINT groups, const ir_program *program)
+int gen75_run(gen75_compute *c, UINT groups, const ir_program *program, gen75_buffer in, gen75_buffer out)
 {
     if (!groups || groups > GEN75_MAX_GROUPS) return 1;
-    if (gen75_compile(program, INPUT_AREA, OUTPUT_AREA, (UINT32 *)((char *)c->bo.cpu + SHADER_AREA))) return 1;
+    if (gen75_compile(program, in, out, (UINT32 *)((char *)c->bo.cpu + SHADER_AREA))) return 1;
     return hsw_submit(c->dev, c->batch, build_batch(c, groups));
+}
+
+int gen75_dispatch(gen75_compute *c, UINT groups, const ir_program *program)
+{
+    const gen75_buffer in = { INPUT_AREA, IR_INPUT_DWORDS }, out = { OUTPUT_AREA, IR_OUTPUT_DWORDS };
+    return gen75_run(c, groups, program, in, out);
 }

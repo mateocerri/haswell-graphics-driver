@@ -210,7 +210,7 @@ int main(int argc, char **argv)
             reads += op == IR_LOAD; ifs += op == IR_IF; elses += op == IR_ELSE; loops += op == IR_LOOP; breaks += op == IR_BREAK_IF;
         }
         if (!submit) {
-            if (gen75_compile(&p, 0, 0, code)) { printf("seed %u: did not compile\n", seed); return 1; }
+            if (gen75_compile(&p, (gen75_buffer){ 0, IR_INPUT_DWORDS }, (gen75_buffer){ 0, IR_OUTPUT_DWORDS }, code)) { printf("seed %u: did not compile\n", seed); return 1; }
             continue;
         }
         memset(c.out, 0, GROUPS * GEN75_LOCAL_SIZE * 4);
