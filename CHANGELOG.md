@@ -35,6 +35,7 @@ Not released yet.
 - Windows: `VK_KHR_surface`, `VK_KHR_win32_surface` and `VK_KHR_swapchain`,
   presenting through GDI
 - Sascha Willems' `triangle` example runs in a window
+- Colour clears are much faster
 - Dynamic uniform and storage buffers
 - `R8`, `RG8`, 16 bit float and sRGB images
 - Flat fragment shader inputs (float vectors)

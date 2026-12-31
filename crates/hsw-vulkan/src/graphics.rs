@@ -1172,11 +1172,12 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
             let format = image.format?;
             let size = format.bytes() as usize;
             let value = pixel(format, color);
+            let right = area.x.saturating_add(area.width).min(image.width);
+            // a row made once: a copy per pixel costs more than the draw
+            let row = value[..size].repeat(right.saturating_sub(area.x) as usize);
             for y in area.y..area.y.saturating_add(area.height).min(image.height) {
-                for x in area.x..area.x.saturating_add(area.width).min(image.width) {
-                    let at = y as usize * image.pitch as usize + x as usize * size;
-                    ptr::copy_nonoverlapping(value.as_ptr(), pixels.add(at), size);
-                }
+                let at = y as usize * image.pitch as usize + area.x as usize * size;
+                ptr::copy_nonoverlapping(row.as_ptr(), pixels.add(at), row.len());
             }
         }
         Work::ClearDepth { image, depth, area } => {

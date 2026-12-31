@@ -143,3 +143,10 @@ region.
 `tools/run-app.ps1` set `VK_DRIVER_FILES` and `PATH`, which in PowerShell stay in
 the calling shell: later programs started by hand still used this driver. The
 script now puts both back.
+
+## Clearing was slower than drawing
+
+The CPU cleared a colour image with a copy call for every pixel: a 1280x720
+window with one triangle ran at 171 fps, 4.9 ms of each frame inside
+`vkQueueSubmit`. Copying a row at a time gives 410 fps and 1.4 ms. About 1 ms is
+still the GDI copy to the window. The GPU should do both.
