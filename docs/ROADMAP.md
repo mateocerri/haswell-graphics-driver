@@ -13,7 +13,7 @@ project of its own.
 
 ## Where we are
 
-**Current focus:** finishing M1.1 (specialization constants, remaining built-ins).
+**Current focus:** vertex and pixel shaders with surfaces and sampling (M3.1, M3.3).
 
 Counted from the checkboxes below by `tools\progress.ps1`. Items differ a lot in
 size, so this shows movement, not how much work is left.
@@ -22,7 +22,7 @@ size, so this shows movement, not how much work is left.
 | Phase | Items done | |
 |---|---|---|
 | Phase 0: bring-up | 6 / 6 | `##########` |
-| Phase 1: shader compiler | 9 / 23 | `###.......` |
+| Phase 1: shader compiler | 12 / 23 | `#####.....` |
 | Phase 2: driver foundations | 0 / 9 | `..........` |
 | Phase 3: 3D pipeline | 0 / 21 | `..........` |
 | Phase 4: on screen | 0 / 4 | `..........` |
@@ -33,7 +33,7 @@ size, so this shows movement, not how much work is left.
 | Phase 9: feature levels 12_0 to 12_2 | 0 / 2 | `..........` |
 | Phase 10: performance, compiler | 0 / 11 | `..........` |
 | Phase 11: performance, driver and 3D | 0 / 6 | `..........` |
-| **All** | 15 / 106 | `#.........` |
+| **All** | 18 / 106 | `#.........` |
 <!-- progress:end -->
 
 ## Overview
@@ -79,9 +79,9 @@ stable, in either order.
 - [x] S: `switch`
 - [x] M: matrices and their products
 - [x] S: local, global and constant arrays with computed indices
-- [ ] S: `determinant` and `inverse`
-- [ ] S: specialization constants
-- [ ] S: remaining GLSL built-ins (bit counting, pack/unpack, `isnan`, `isinf`, asin and friends)
+- [x] S: `determinant` and `inverse`
+- [x] S: specialization constants
+- [x] S: remaining GLSL built-ins (bit counting, pack/unpack, `isnan`, `isinf`, asin and friends)
 - [ ] M: 8, 16 and 64-bit integers (64-bit floats only if a target version needs them)
 - [ ] M: subgroup operations
 

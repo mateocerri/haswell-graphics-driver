@@ -1,0 +1,22 @@
+#version 450
+layout(local_size_x_id = 0) in;
+layout(local_size_x = 8) in;
+layout(constant_id = 1) const uint COUNT = 5u;
+layout(constant_id = 2) const bool EXTRA = false;
+layout(constant_id = 3) const float SCALE = 1.5;
+const uint DERIVED = COUNT * 3u + 2u;
+
+layout(set = 0, binding = 0) readonly buffer In { uint i[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+
+/* Specialization constants: in arithmetic, as an array length, in a condition
+ * and as the workgroup size. */
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    uint table[COUNT];
+    for (uint k = 0u; k < COUNT; k++) table[k] = i[(id + k) & 255u];
+    uint r = table[id % COUNT] + DERIVED * 1000u + gl_WorkGroupSize.x * 1000000u;
+    if (EXTRA) r += 100u;
+    o[id] = r + uint(SCALE * 4.0) * 100000u;
+}

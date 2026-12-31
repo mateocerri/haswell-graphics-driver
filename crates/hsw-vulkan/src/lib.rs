@@ -580,8 +580,8 @@ unsafe extern "system" fn create_pipeline_layout(
 unsafe extern "system" fn destroy_nothing(_: DeviceHandle, _: u64, _: Allocator) {}
 
 /// The program of a pipeline, checked to compile.
-fn build(words: &[u32]) -> Result<Pipeline, String> {
-    let program = hsw::spirv::translate(words)?;
+fn build(words: &[u32], specialization: &[(u32, u32)]) -> Result<Pipeline, String> {
+    let program = hsw::spirv::translate_specialized(words, specialization)?;
     if !program.has_writes() {
         return Err("shader writes nothing".into());
     }
@@ -606,6 +606,25 @@ fn build(words: &[u32]) -> Result<Pipeline, String> {
     Ok(Pipeline { program, uses })
 }
 
+/// The `(constant id, value)` pairs an application gave, if any.
+unsafe fn specialization(info: *const vk::SpecializationInfo) -> Result<Vec<(u32, u32)>, String> {
+    if info.is_null() {
+        return Ok(Vec::new());
+    }
+    let info = &*info;
+    slice(info.map_entries, info.map_entry_count)
+        .iter()
+        .map(|entry| {
+            let end = (entry.offset as usize).checked_add(4);
+            if entry.size != 4 || end.is_none_or(|end| end > info.data_size) {
+                return Err("unsupported specialization constant".to_string());
+            }
+            let at = info.data.cast::<u8>().add(entry.offset as usize);
+            Ok((entry.constant_id, at.cast::<u32>().read_unaligned()))
+        })
+        .collect()
+}
+
 unsafe extern "system" fn create_compute_pipelines(
     _: DeviceHandle,
     _: u64,
@@ -616,14 +635,12 @@ unsafe extern "system" fn create_compute_pipelines(
 ) -> vk::Result {
     let mut result = vk::SUCCESS;
     for (i, info) in slice(infos, count).iter().enumerate() {
-        let built = if !info.stage.specialization_info.is_null() {
-            Err("specialization constants are not supported".to_string())
-        } else {
-            let shader: &Shader = object(info.stage.module);
+        let shader: &Shader = object(info.stage.module);
+        let built = specialization(info.stage.specialization_info).and_then(|constants| {
             // an internal error must not take the application down
-            std::panic::catch_unwind(|| build(&shader.words))
+            std::panic::catch_unwind(|| build(&shader.words, &constants))
                 .unwrap_or_else(|_| Err("internal compiler error".into()))
-        };
+        });
         *out.add(i) = match built {
             Ok(pipeline) => handle(pipeline),
             Err(error) => {

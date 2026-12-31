@@ -215,7 +215,22 @@ pub struct PipelineShaderStageCreateInfo {
     pub stage: u32,
     pub module: u64,
     pub name: *const c_char,
-    pub specialization_info: *const c_void,
+    pub specialization_info: *const SpecializationInfo,
+}
+
+#[repr(C)]
+pub struct SpecializationMapEntry {
+    pub constant_id: u32,
+    pub offset: u32,
+    pub size: usize,
+}
+
+#[repr(C)]
+pub struct SpecializationInfo {
+    pub map_entry_count: u32,
+    pub map_entries: *const SpecializationMapEntry,
+    pub data_size: usize,
+    pub data: *const c_void,
 }
 
 #[repr(C)]
@@ -383,6 +398,10 @@ const _: () = {
     assert!(offset_of!(PipelineShaderStageCreateInfo, module) == 24);
     assert!(offset_of!(PipelineShaderStageCreateInfo, name) == 32);
     assert!(offset_of!(PipelineShaderStageCreateInfo, specialization_info) == 40);
+    assert!(size_of::<SpecializationMapEntry>() == 16);
+    assert!(size_of::<SpecializationInfo>() == 32);
+    assert!(offset_of!(SpecializationInfo, map_entries) == 8);
+    assert!(offset_of!(SpecializationInfo, data) == 24);
     assert!(size_of::<ComputePipelineCreateInfo>() == 96);
     assert!(offset_of!(ComputePipelineCreateInfo, stage) == 24);
     assert!(offset_of!(ComputePipelineCreateInfo, layout) == 72);

@@ -8,7 +8,7 @@ impl Translator<'_> {
     /// One non-branching instruction inside a function.
     pub(super) fn instruction(&mut self, at: usize, w: &[u32]) -> Result {
         let opcode = w[0] & 0xFFFF;
-        if self.atomic(opcode, w)? {
+        if self.atomic(opcode, w)? || self.core_builtin(opcode, w)? {
             return Ok(());
         }
         match opcode {
@@ -45,7 +45,7 @@ impl Translator<'_> {
     }
 
     /// Signed comparison is unsigned comparison with the sign bits flipped.
-    fn less_than(&mut self, a: u32, b: u32, signed: bool) -> u32 {
+    pub(super) fn less_than(&mut self, a: u32, b: u32, signed: bool) -> u32 {
         let (a, b) = if signed {
             (self.flip_sign(a), self.flip_sign(b))
         } else {
@@ -55,7 +55,7 @@ impl Translator<'_> {
     }
 
     /// Copies of the sign bit fill the positions the logical shift leaves empty.
-    fn arithmetic_shift(&mut self, a: u32, b: u32) -> u32 {
+    pub(super) fn arithmetic_shift(&mut self, a: u32, b: u32) -> u32 {
         let zero = self.constant(0);
         let negative = self.less_than(a, zero, true);
         let flipped = self.op2(Op::Xor, a, negative);
@@ -64,7 +64,7 @@ impl Translator<'_> {
     }
 
     /// As Intel does it: a reciprocal and a multiply, within the 2.5 ULP allowed.
-    fn divide(&mut self, a: u32, b: u32) -> u32 {
+    pub(super) fn divide(&mut self, a: u32, b: u32) -> u32 {
         let inverse = self.op1(Op::Inv, b);
         self.op2(Op::Fmul, a, inverse)
     }
@@ -100,7 +100,7 @@ impl Translator<'_> {
     }
 
     /// `a + -b`
-    fn fsub(&mut self, a: u32, b: u32) -> u32 {
+    pub(super) fn fsub(&mut self, a: u32, b: u32) -> u32 {
         let minus_b = self.flip_sign(b);
         self.op2(Op::Fadd, a, minus_b)
     }
@@ -326,7 +326,7 @@ impl Translator<'_> {
         })
     }
 
-    fn dot(&mut self, a: &[u32], b: &[u32]) -> u32 {
+    pub(super) fn dot(&mut self, a: &[u32], b: &[u32]) -> u32 {
         let mut sum = self.op2(Op::Fmul, a[0], b[0]);
         for (&a, &b) in a.iter().zip(b).skip(1) {
             let product = self.op2(Op::Fmul, a, b);
@@ -343,6 +343,11 @@ impl Translator<'_> {
         let n = self.width_of(w[1]);
         let m = self.width(w[5])?;
         let what = w[4];
+        // some return structs or matrices, wider than any vector
+        let flat = self.flat(w[1]);
+        if let Some(r) = self.extended_builtin(what, flat, &w[5..])? {
+            return self.define_value(w[2], r);
+        }
         if n == 0 || m == 0 || m > 4 {
             return unsupported("unsupported extended instruction", what);
         }

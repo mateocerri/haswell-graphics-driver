@@ -551,6 +551,182 @@ fn switches(input: &[u32], id: u32) -> u32 {
 }
 
 /// groups: the dispatch; values: how many results the shader writes
+/// bits.comp, one dword of the output: sixteen per invocation
+fn bits(input: &[u32], at: u32) -> u32 {
+    let id = at / 16;
+    let x = input[(id & 255) as usize];
+    let y = input[((id.wrapping_mul(7) + 1) & 255) as usize];
+    let offset = y & 31;
+    let count = (y >> 8) % (33 - offset);
+    let mask = ((1u64 << count) - 1) as u32;
+    let byte = |i: u32| (x >> (8 * i)) & 255;
+    let snorm = |v: f32, max: f32| (v.clamp(-1.0, 1.0) * max).round_ties_even() as i32 as u32;
+    let msb = |v: u32| 31u32.wrapping_sub(v.leading_zeros());
+    match at % 16 {
+        0 => x.count_ones(),
+        1 => match x & y & (y >> 3) {
+            0 => !0,
+            v => v.trailing_zeros(),
+        },
+        2 => msb(x >> (y & 31)),
+        3 => {
+            let v = (x as i32) >> (y & 31);
+            msb(if v < 0 { !v as u32 } else { v as u32 })
+        }
+        4 => x.reverse_bits(),
+        5 => x.checked_shr(offset).unwrap_or(0) & mask,
+        6 if count == 0 => 0,
+        6 => (((x << (32 - offset - count)) as i32) >> (32 - count)) as u32,
+        7 => {
+            let moved = mask.checked_shl(offset).unwrap_or(0);
+            (x & !moved) | ((y >> 3).checked_shl(offset).unwrap_or(0) & moved)
+        }
+        8 => (0..4).fold(0, |r, i| {
+            let v = (byte(i) as i32 - 128) as f32 * 0.007_812_5 * 1.25;
+            r | ((snorm(v, 127.0) & 255) << (8 * i))
+        }),
+        9 => (0..4).fold(0, |r, i| {
+            let v = byte(i) as f32 * 0.004_882_812_5;
+            r | (((v.clamp(0.0, 1.0) * 255.0).round_ties_even() as u32) << (8 * i))
+        }),
+        10 => [x & 65535, y >> 16]
+            .iter()
+            .enumerate()
+            .fold(0, |r, (i, &h)| {
+                let v = (h as i32 - 32768) as f32 / 32768.0;
+                r | ((snorm(v, 32767.0) & 65535) << (16 * i))
+            }),
+        11 => [x, y].iter().enumerate().fold(0, |r, (i, &v)| {
+            let wide = (v & 0x807F_FFFF) | ((100 + ((v >> 23) & 63)) << 23);
+            r | (half(f32::from_bits(wide)) << (16 * i))
+        }),
+        12 => unhalf(x & 65535),
+        13 => unhalf(x >> 16),
+        // unpacking and packing unorm gives the word back
+        14 => {
+            let s = ((y >> 8) as i8).max(-127);
+            x ^ (i32::from(s) + 127) as u32
+        }
+        _ => match y & 3 {
+            0 | 1 => 2,
+            2 => 1,
+            _ => {
+                let f = f32::from_bits(x);
+                u32::from(f.is_nan()) | (u32::from(f.is_infinite()) << 1)
+            }
+        },
+    }
+}
+
+/// A float as a half, rounded to even.
+fn half(f: f32) -> u32 {
+    let sign = (f.to_bits() >> 16) & 0x8000;
+    let v = f64::from(f.abs());
+    let magnitude = if f.is_nan() {
+        0x7E00
+    } else if v >= 65536.0 {
+        0x7C00
+    } else if v < 1.0 / 16384.0 {
+        (v * 16_777_216.0).round_ties_even() as u32
+    } else {
+        let exponent = ((f.to_bits() >> 23) & 255) as i32 - 127;
+        let mantissa = (v / 2f64.powi(exponent - 10)).round_ties_even() as u32;
+        (((exponent + 15) as u32) << 10) + (mantissa - 1024)
+    };
+    sign | magnitude
+}
+
+/// The bits of the float a half stands for.
+fn unhalf(h: u32) -> u32 {
+    let sign = (h & 0x8000) << 16;
+    let (exponent, mantissa) = ((h >> 10) & 31, h & 1023);
+    sign | match exponent {
+        0 => (mantissa as f32 / 16_777_216.0).to_bits(),
+        31 => 0x7F80_0000 | (mantissa << 13),
+        _ => ((exponent + 112) << 23) | (mantissa << 13),
+    }
+}
+
+/// functions.comp, one dword of the output: sixteen per invocation
+fn functions(input: &[u32], at: u32) -> u32 {
+    let id = at / 16;
+    let x = input[(id & 255) as usize];
+    let y = input[((id.wrapping_mul(7) + 1) & 255) as usize];
+    let pick = |v: u32, shifts: [u32; 4]| shifts.map(|s| i64::from((v >> s) & 7));
+    let columns = [
+        pick(x, [0, 3, 6, 9]),
+        pick(y, [0, 3, 6, 9]),
+        pick(x ^ y, [12, 15, 18, 21]),
+        pick(x.wrapping_add(y), [2, 7, 13, 19]),
+    ];
+    fn determinant(c: &[[i64; 4]], rows: &[usize]) -> i64 {
+        if rows.is_empty() {
+            return 1;
+        }
+        let terms = rows.iter().enumerate().map(|(i, &row)| {
+            let others: Vec<usize> = rows.iter().copied().filter(|&r| r != row).collect();
+            let sign = if i % 2 == 0 { 1 } else { -1 };
+            sign * c[0][row] * determinant(&c[1..], &others)
+        });
+        terms.sum()
+    }
+    let w = ((y & 4095) as f32 - 2047.5) * 0.001_953_125;
+    match at % 16 {
+        0 => determinant(&columns, &[0, 1]) as u32,
+        1 => determinant(&columns, &[0, 1, 2]) as u32,
+        2 => determinant(&columns, &[0, 1, 2, 3]) as u32,
+        11 => {
+            let exponent = ((w.abs().to_bits() >> 23) as i32) - 126;
+            (exponent + 64) as u32 | 256
+        }
+        12 => {
+            let e = (y >> 24) as i32 - 128;
+            let r = w * 2f32.powi(e / 2) * 2f32.powi(e - e / 2);
+            // too small for a normal float: flushed to zero, as the GPU does
+            let r = if r.is_subnormal() {
+                0.0f32.copysign(r)
+            } else {
+                r
+            };
+            r.to_bits()
+        }
+        13 => {
+            let [p, q, s] = [columns[0], columns[1], columns[2]];
+            let dot: i64 = (0..3).map(|k| (s[k] - 3) * q[k]).sum();
+            let n = if dot < 0 { 1 } else { -1 };
+            (n * (p[0] + 8 * p[1] + 64 * p[2])) as u32
+        }
+        15 => 31 - (x | 1).leading_zeros(),
+        _ => 1,
+    }
+}
+
+/// specialized.comp, with the constants it was built with.
+fn specialized_with(input: &[u32], id: u32, count: u32, extra: bool, scale: f32, size: u32) -> u32 {
+    let picked = input[((id + id % count) & 255) as usize];
+    picked
+        .wrapping_add((count * 3 + 2) * 1000)
+        .wrapping_add(size * 1_000_000)
+        .wrapping_add(u32::from(extra) * 100)
+        .wrapping_add((scale * 4.0) as u32 * 100_000)
+}
+
+fn specialized(input: &[u32], id: u32) -> u32 {
+    specialized_with(input, id, 7, true, 2.5, 16)
+}
+
+fn specialized_defaults(input: &[u32], id: u32) -> u32 {
+    specialized_with(input, id, 5, false, 1.5, 8)
+}
+
+/// The specialization constants a test sets.
+fn constants(name: &str) -> &'static [(u32, u32)] {
+    match name {
+        "specialized" => &[(0, 16), (1, 7), (2, 1), (3, 0x4020_0000)],
+        _ => &[],
+    }
+}
+
 struct Test {
     name: &'static str,
     reference: Reference,
@@ -559,6 +735,42 @@ struct Test {
 }
 
 const TESTS: &[Test] = &[
+    Test {
+        name: "bits",
+        reference: bits,
+        groups: [16, 1, 1],
+        values: 16384,
+    },
+    Test {
+        name: "bits_wide",
+        reference: bits,
+        groups: [1, 1, 1],
+        values: 16384,
+    },
+    Test {
+        name: "functions",
+        reference: functions,
+        groups: [16, 1, 1],
+        values: 16384,
+    },
+    Test {
+        name: "functions_wide",
+        reference: functions,
+        groups: [1, 1, 1],
+        values: 16384,
+    },
+    Test {
+        name: "specialized",
+        reference: specialized,
+        groups: [64, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "specialized_defaults",
+        reference: specialized_defaults,
+        groups: [128, 1, 1],
+        values: 1024,
+    },
     Test {
         name: "vectors",
         reference: vectors,
@@ -778,11 +990,11 @@ fn main() {
         if only.as_deref().is_some_and(|o| o != test.name) {
             continue;
         }
-        let words = load_spirv(test.name);
+        let words = load_spirv(test.name.trim_end_matches("_defaults"));
         let program = if words.is_empty() {
             Err(String::new())
         } else {
-            spirv::translate(&words)
+            spirv::translate_specialized(&words, constants(test.name))
         };
         let p = match program {
             Ok(p) => p,

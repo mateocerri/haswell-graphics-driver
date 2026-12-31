@@ -18,11 +18,11 @@ function Invoke-Glslang($name, $output, $defines) {
 }
 
 foreach ($name in 'arithmetic', 'collatz', 'primes', 'grid', 'full', 'math', 'buffers', 'divide',
-                  'shared', 'atomics', 'vectors', 'calls', 'matrices', 'switch') {
+                  'shared', 'atomics', 'vectors', 'calls', 'matrices', 'switch', 'bits', 'functions', 'specialized') {
     Invoke-Glslang $name $name @()
 }
 # the same shaders with workgroups large enough to need SIMD16
-foreach ($name in 'switch', 'matrices', 'calls', 'vectors', 'shared', 'atomics', 'divide', 'math', 'collatz') {
+foreach ($name in 'bits', 'functions', 'switch', 'matrices', 'calls', 'vectors', 'shared', 'atomics', 'divide', 'math', 'collatz') {
     Invoke-Glslang $name "${name}_wide" @('-DSIZE=1024')
 }
 Invoke-Glslang 'shared' 'shared_one' @('-DSIZE=8')

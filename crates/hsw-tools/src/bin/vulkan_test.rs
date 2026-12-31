@@ -386,7 +386,24 @@ fn create_module(gpu: &Gpu, words: &[u32]) -> Result<u64, i32> {
     Ok(module)
 }
 
-fn new_pipeline(gpu: &Gpu, module: u64, layout: u64) -> Result<u64, i32> {
+/// The constants specialized.comp is built with here.
+const SPECIAL: [u32; 4] = [16, 7, 1, 0x4020_0000];
+
+/// specialized.comp with those: size 16, 7 entries, extra, scale 2.5
+fn specialized(id: u32) -> u32 {
+    input_at((id + id % 7) & 255)
+        .wrapping_add((7 * 3 + 2) * 1000)
+        .wrapping_add(16 * 1_000_000)
+        .wrapping_add(100)
+        .wrapping_add(10 * 100_000)
+}
+
+fn new_pipeline(
+    gpu: &Gpu,
+    module: u64,
+    layout: u64,
+    constants: Option<&vk::SpecializationInfo>,
+) -> Result<u64, i32> {
     let stage = vk::PipelineShaderStageCreateInfo {
         s_type: vk::structure_type::PIPELINE_SHADER_STAGE_CREATE_INFO,
         next: null(),
@@ -394,7 +411,7 @@ fn new_pipeline(gpu: &Gpu, module: u64, layout: u64) -> Result<u64, i32> {
         stage: vk::SHADER_STAGE_COMPUTE_BIT,
         module,
         name: c"main".as_ptr(),
-        specialization_info: null(),
+        specialization_info: constants.map_or(null(), std::ptr::from_ref),
     };
     let info = vk::ComputePipelineCreateInfo {
         s_type: vk::structure_type::COMPUTE_PIPELINE_CREATE_INFO,
@@ -890,6 +907,12 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
+        name: "specialized",
+        reference: specialized,
+        groups: [64, 1, 1],
+        values: 1024,
+    },
+    Case {
         name: "arithmetic",
         reference: arithmetic,
         groups: [128, 1, 1],
@@ -1137,7 +1160,7 @@ fn test_buffers(gpu: &Gpu, queue: *mut c_void, commands: *mut c_void) -> Result<
     }
 
     let module = create_module(gpu, &read_shader("buffers")?)?;
-    let pipeline = new_pipeline(gpu, module, layout)?;
+    let pipeline = new_pipeline(gpu, module, layout, None)?;
 
     let push = [
         Push {
@@ -1430,7 +1453,20 @@ fn run(args: &[String]) -> Result<i32, i32> {
     let mut failed = 0i32;
     for case in CASES {
         let module = create_module(&gpu, &read_shader(case.name)?)?;
-        let pipeline = new_pipeline(&gpu, module, layout)?;
+        let entries: [vk::SpecializationMapEntry; 4] =
+            std::array::from_fn(|i| vk::SpecializationMapEntry {
+                constant_id: i as u32,
+                offset: 4 * i as u32,
+                size: 4,
+            });
+        let constants = vk::SpecializationInfo {
+            map_entry_count: 4,
+            map_entries: entries.as_ptr(),
+            data_size: size_of_val(&SPECIAL),
+            data: SPECIAL.as_ptr().cast(),
+        };
+        let chosen = (case.name == "specialized").then_some(&constants);
+        let pipeline = new_pipeline(&gpu, module, layout, chosen)?;
 
         // once with room for every result, once with too little
         for pass in 0..2 {

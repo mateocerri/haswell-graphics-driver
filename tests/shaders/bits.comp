@@ -1,0 +1,43 @@
+#version 450
+#ifndef SIZE
+#define SIZE 64
+#endif
+layout(local_size_x = SIZE) in;
+
+layout(set = 0, binding = 0) readonly buffer In { uint i[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+
+/* Bit operations, packing and float classification: all exact. */
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    uint x = i[id & 255u], y = i[(id * 7u + 1u) & 255u];
+    int offset = int(y & 31u);
+    int count = int((y >> 8) % uint(33 - offset));
+    uvec4 bytes = (uvec4(x) >> uvec4(0u, 8u, 16u, 24u)) & 255u;
+    ivec2 halves = ivec2(int(x & 65535u), int(y >> 16)) - 32768;
+    uint r = 16u * id;
+
+    o[r + 0u] = uint(bitCount(x));
+    o[r + 1u] = uint(findLSB(x & y & (y >> 3)));
+    o[r + 2u] = uint(findMSB(x >> (y & 31u)));
+    o[r + 3u] = uint(findMSB(int(x) >> int(y & 31u)));
+    o[r + 4u] = bitfieldReverse(x);
+    o[r + 5u] = bitfieldExtract(x, offset, count);
+    o[r + 6u] = uint(bitfieldExtract(int(x), offset, count));
+    o[r + 7u] = bitfieldInsert(x, y >> 3, offset, count);
+    o[r + 8u] = packSnorm4x8(vec4(ivec4(bytes) - 128) * 0.0078125 * 1.25);
+    o[r + 9u] = packUnorm4x8(vec4(bytes) * 0.0048828125);
+    o[r + 10u] = packSnorm2x16(vec2(halves) * 0.000030517578125);
+    /* exponents from well below the smallest half to beyond the largest */
+    uvec2 wide = (uvec2(x, y) & 0x807fffffu) | ((100u + ((uvec2(x, y) >> 23) & 63u)) << 23);
+    o[r + 11u] = packHalf2x16(uintBitsToFloat(wide));
+    vec2 h = unpackHalf2x16(x);
+    o[r + 12u] = floatBitsToUint(h.x);
+    o[r + 13u] = floatBitsToUint(h.y);
+    vec4 u = unpackUnorm4x8(x), s = unpackSnorm4x8(y);
+    o[r + 14u] = packUnorm4x8(u) ^ uint(round(s.y * 127.0) + 127.0);
+    uint kinds[4] = uint[4](0x7f800000u, 0xff800000u, x | 0x7f800001u, x);
+    float f = uintBitsToFloat(kinds[y & 3u]);
+    o[r + 15u] = uint(isnan(f)) | (uint(isinf(f)) << 1);
+}

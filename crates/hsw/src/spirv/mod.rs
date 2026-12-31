@@ -1,6 +1,7 @@
 //! SPIR-V compute shaders to IR.
 //!
-//! Function calls are inlined. Supported: workgroups of up to 1024 invocations;
+//! Function calls are inlined. Specialization constants take the values given.
+//! Supported: workgroups of up to 1024 invocations;
 //! 32-bit int, uint, float and bool scalars, vectors, matrices, structs and
 //! arrays; local variables; storage buffers at bindings 0..63 of set 0 and push
 //! constants; the invocation and workgroup ids; if, switch, loops, break,
@@ -10,6 +11,7 @@
 //! A value or a local variable is a flat list of scalars, whatever its type:
 //! columns, elements and members one after another.
 
+mod builtins;
 mod flow;
 mod instructions;
 mod memory;
@@ -75,6 +77,8 @@ struct Id {
     constant: Option<u32>,
     binding: Option<u32>,
     builtin: Option<u32>,
+    /// The number an application overrides a specialization constant by.
+    spec_id: Option<u32>,
     /// What a value is, or a pointer points to.
     ty: u32,
     /// Of pointer types.
@@ -93,6 +97,8 @@ struct Phi {
 
 struct Translator<'w> {
     w: &'w [u32],
+    /// (constant id, value) of the specialization constants given.
+    specialization: &'w [(u32, u32)],
     ids: Vec<Id>,
     p: Program,
     zero: u32,
@@ -261,6 +267,7 @@ impl<'w> Translator<'w> {
         let mut constants = Vec::new();
         let mut privates = Vec::new();
         let mut in_function = false;
+        let mut workgroup_size = None;
 
         let mut at = 5;
         while at < self.w.len() {
@@ -282,6 +289,7 @@ impl<'w> Translator<'w> {
                         self.id_mut(w[1])?.stride = w[3];
                     }
                     DECORATION_BUILT_IN => self.id_mut(w[1])?.builtin = Some(w[3]),
+                    DECORATION_SPEC_ID => self.id_mut(w[1])?.spec_id = Some(w[3]),
                     _ => {}
                 },
                 op::MEMBER_DECORATE => {
@@ -310,14 +318,42 @@ impl<'w> Translator<'w> {
                 | op::CONSTANT_FALSE
                 | op::CONSTANT_COMPOSITE
                 | op::CONSTANT_NULL
+                | op::SPEC_CONSTANT
+                | op::SPEC_CONSTANT_TRUE
+                | op::SPEC_CONSTANT_FALSE
+                | op::SPEC_CONSTANT_COMPOSITE
+                | op::SPEC_CONSTANT_OP
                 | op::UNDEF
                     if !in_function =>
                 {
-                    let literal = match w[0] & 0xFFFF {
-                        op::CONSTANT if w.len() == 4 => Some(w[3]),
-                        op::CONSTANT_TRUE => Some(!0),
-                        op::CONSTANT_FALSE => Some(0),
-                        op::CONSTANT => return unsupported("unsupported constant", w[2]),
+                    let kind = w[0] & 0xFFFF;
+                    let spec_id = self.id(w[2])?.spec_id;
+                    let given = spec_id.and_then(|id| {
+                        let found = self.specialization.iter().find(|&&(n, _)| n == id);
+                        found.map(|&(_, value)| value)
+                    });
+                    let literal = match kind {
+                        op::CONSTANT | op::SPEC_CONSTANT if w.len() == 4 => {
+                            Some(given.unwrap_or(w[3]))
+                        }
+                        op::CONSTANT_TRUE | op::SPEC_CONSTANT_TRUE => {
+                            Some(if given == Some(0) { 0 } else { !0 })
+                        }
+                        op::CONSTANT_FALSE | op::SPEC_CONSTANT_FALSE => {
+                            Some(if given.unwrap_or(0) != 0 { !0 } else { 0 })
+                        }
+                        op::CONSTANT | op::SPEC_CONSTANT => {
+                            return unsupported("unsupported constant", w[2]);
+                        }
+                        op::SPEC_CONSTANT_OP => Some(self.fold(w)?),
+                        op::CONSTANT_COMPOSITE | op::SPEC_CONSTANT_COMPOSITE => {
+                            let entry = self.id_mut(w[2])?;
+                            entry.def = Some(at);
+                            if entry.builtin == Some(BUILT_IN_WORKGROUP_SIZE) {
+                                workgroup_size = Some(at);
+                            }
+                            None
+                        }
                         _ => None,
                     };
                     self.id_mut(w[2])?.constant = literal;
@@ -388,6 +424,17 @@ impl<'w> Translator<'w> {
             at += w.len();
         }
 
+        // a WorkgroupSize constant, how it is specialized, overrides LocalSize
+        if let Some(at) = workgroup_size {
+            let w = self.instruction_at(at)?;
+            for (axis, &part) in w[3..].iter().take(3).enumerate() {
+                let Some(size) = self.id(part)?.constant else {
+                    return unsupported("unsupported workgroup size", part);
+                };
+                self.p.local[axis] = size;
+            }
+        }
+
         let local = self.p.local;
         if local.iter().any(|&n| n == 0 || n > ir::MAX_LOCAL)
             || self.p.invocations() > u64::from(ir::MAX_LOCAL)
@@ -424,9 +471,84 @@ impl<'w> Translator<'w> {
         Ok(entry)
     }
 
+    /// The value of an OpSpecConstantOp: [type, result, opcode, operands].
+    /// Scalar integer and boolean operations only.
+    fn fold(&self, w: &[u32]) -> Result<u32> {
+        let [_, _, _, opcode, operands @ ..] = w else {
+            return unsupported("truncated specialization operation", w.len() as u32);
+        };
+        let value = |id: u32| match self.id(id)?.constant {
+            Some(v) => Ok(v),
+            None => unsupported("unsupported specialization operand", id),
+        };
+        // one component of a constant vector, as in gl_WorkGroupSize.x
+        if *opcode == op::COMPOSITE_EXTRACT
+            && let [composite, index] = operands
+            && let Some(def) = self.id(*composite)?.def
+        {
+            let parts = self.instruction_at(def)?;
+            return match parts.get(3 + *index as usize) {
+                Some(&part) => value(part),
+                None => unsupported("specialization index out of range", *index),
+            };
+        }
+        let mut x = [0; 3];
+        for (slot, &id) in x.iter_mut().zip(operands) {
+            *slot = value(id)?;
+        }
+        let [a, b, c] = x;
+        let boolean = |yes: bool| if yes { !0 } else { 0 };
+        let (sa, sb) = (a as i32, b as i32);
+        Ok(match *opcode {
+            op::S_NEGATE => a.wrapping_neg(),
+            op::NOT | op::LOGICAL_NOT => !a,
+            op::I_ADD => a.wrapping_add(b),
+            op::I_SUB => a.wrapping_sub(b),
+            op::I_MUL => a.wrapping_mul(b),
+            op::U_DIV => a.checked_div(b).unwrap_or(0),
+            op::U_MOD => a.checked_rem(b).unwrap_or(0),
+            op::S_DIV => sa.checked_div(sb).unwrap_or(0) as u32,
+            op::S_REM => sa.checked_rem(sb).unwrap_or(0) as u32,
+            op::S_MOD => {
+                let r = sa.checked_rem(sb).unwrap_or(0);
+                (if r != 0 && (r < 0) != (sb < 0) {
+                    r + sb
+                } else {
+                    r
+                }) as u32
+            }
+            op::SHIFT_LEFT_LOGICAL => a.wrapping_shl(b),
+            op::SHIFT_RIGHT_LOGICAL => a.wrapping_shr(b),
+            op::SHIFT_RIGHT_ARITHMETIC => sa.wrapping_shr(b) as u32,
+            op::BITWISE_AND | op::LOGICAL_AND => a & b,
+            op::BITWISE_OR | op::LOGICAL_OR => a | b,
+            op::BITWISE_XOR | op::LOGICAL_NOT_EQUAL => a ^ b,
+            op::LOGICAL_EQUAL => !(a ^ b),
+            op::I_EQUAL => boolean(a == b),
+            op::I_NOT_EQUAL => boolean(a != b),
+            op::U_LESS_THAN => boolean(a < b),
+            op::S_LESS_THAN => boolean(sa < sb),
+            op::U_GREATER_THAN => boolean(a > b),
+            op::S_GREATER_THAN => boolean(sa > sb),
+            op::U_LESS_THAN_EQUAL => boolean(a <= b),
+            op::S_LESS_THAN_EQUAL => boolean(sa <= sb),
+            op::U_GREATER_THAN_EQUAL => boolean(a >= b),
+            op::S_GREATER_THAN_EQUAL => boolean(sa >= sb),
+            op::SELECT => {
+                if a != 0 {
+                    b
+                } else {
+                    c
+                }
+            }
+            _ => return unsupported("unsupported specialization operation", *opcode),
+        })
+    }
+
     fn declare_constant(&mut self, at: usize) -> Result {
         let w = self.instruction_at(at)?;
         let (kind, ty, id) = (w[0] & 0xFFFF, w[1], w[2]);
+
         if let Some(literal) = self.id(id)?.constant {
             let v = self.constant(literal);
             return self.define_scalar(id, v);
@@ -437,7 +559,7 @@ impl<'w> Translator<'w> {
             return Ok(());
         }
         let mut scalars = Vec::with_capacity(n);
-        if kind == op::CONSTANT_COMPOSITE {
+        if kind == op::CONSTANT_COMPOSITE || kind == op::SPEC_CONSTANT_COMPOSITE {
             for &member in &w[3..] {
                 if let Kind::Value(v) = &self.id(member)?.kind {
                     scalars.extend_from_slice(&v[..v.len().min(n - scalars.len())]);
@@ -455,7 +577,7 @@ impl<'w> Translator<'w> {
     }
 }
 
-fn run(words: &[u32]) -> Result<Program> {
+fn run(words: &[u32], specialization: &[(u32, u32)]) -> Result<Program> {
     if words.len() < 5 || words[0] != MAGIC {
         return unsupported("not a SPIR-V module", 0);
     }
@@ -464,6 +586,7 @@ fn run(words: &[u32]) -> Result<Program> {
     }
     let mut t = Translator {
         w: words,
+        specialization,
         ids: vec![Id::default(); words[3] as usize],
         p: Program::default(),
         zero: 0,
@@ -483,8 +606,18 @@ fn run(words: &[u32]) -> Result<Program> {
 
 /// Translates a module. The error says what was not supported.
 pub fn translate(words: &[u32]) -> std::result::Result<Program, String> {
+    translate_specialized(words, &[])
+}
+
+/// As `translate`, with `(constant id, value)` pairs for the specialization
+/// constants; the others keep their defaults. Ids the module does not have are
+/// ignored.
+pub fn translate_specialized(
+    words: &[u32],
+    specialization: &[(u32, u32)],
+) -> std::result::Result<Program, String> {
     // A malformed module must not take the application down: operands are
     // indexed directly, and a short instruction ends up here.
-    std::panic::catch_unwind(|| run(words))
+    std::panic::catch_unwind(|| run(words, specialization))
         .unwrap_or_else(|_| unsupported("malformed SPIR-V module", 0))
 }
