@@ -16,4 +16,4 @@ commit-msg:
 pre-push:
   jobs:
     - name: build-and-offline-tests
-      run: cmd /c build.cmd
+      run: pwsh -NoProfile -Command ./build.cmd
