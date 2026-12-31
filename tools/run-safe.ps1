@@ -1,6 +1,8 @@
 # Run a GPU test in its own process and stop after the first sign of trouble.
 # usage: tools\run-safe.ps1 build\probe.exe [args...]   (-Reset clears a tripped guard)
-param([string]$Exe, [Parameter(ValueFromRemainingArguments)][string[]]$Rest, [switch]$Reset, [int]$TimeoutSec = 20)
+[CmdletBinding(PositionalBinding = $false)]
+param([Parameter(Position = 0)][string]$Exe, [Parameter(ValueFromRemainingArguments)][string[]]$Rest,
+      [switch]$Reset, [int]$TimeoutSec = 20)
 
 $root = Split-Path $PSScriptRoot
 $marker = Join-Path $root 'captures\run.pending'
