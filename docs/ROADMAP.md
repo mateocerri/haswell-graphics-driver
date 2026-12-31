@@ -264,6 +264,17 @@ compared with the same algorithm on those.
 
 ---
 
+## Goal: WebGPU in a browser
+
+Done when an unmodified browser finds what it needs on this driver and any page
+that uses WebGPU works: `navigator.gpu.requestAdapter()` returns our adapter.
+
+- [ ] M: find what today's browsers require of an adapter, which API each uses on
+      Windows, what they offer on Intel's driver now, and whether their sandbox
+      loads a driver that is not registered
+- [ ] L: implement what is required (at least the graphics pipeline)
+- [ ] M: run WebGPU sample pages and compare with another GPU's result
+---
 ## Debugging and profiling
 
 Standard interfaces first, so that existing tools work, then what only the driver

@@ -21,6 +21,23 @@ today:
   It is not conformant and reports Vulkan 1.0. It works both loaded directly and
   through the Khronos loader
 
+## Run a program on it
+
+Nothing is installed. The driver is chosen for one program at a time, and
+everything else keeps using what it used before. From a shell that is not
+elevated:
+
+```
+.\build.cmd
+cmd /c tools\build-loader.cmd            # the Khronos Vulkan loader, once
+cmd /c tools\build-example.cmd           # a third-party Mandelbrot renderer
+cd third_party\vulkan_minimal_compute
+..\..\tools\run-app.ps1 .\mandelbrot.exe
+```
+
+Only compute works: programs that draw to a window will not run. A program on
+this driver is not protected by the test guard.
+
 ## Goal
 
 OpenGL 4.6, Vulkan 1.2 and DirectX 12 (feature levels 12_0 to 12_2) on Haswell.

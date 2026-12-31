@@ -3,6 +3,18 @@
 What went wrong or surprised us, newest first. Hardware facts are in
 [HARDWARE_NOTES.md](HARDWARE_NOTES.md).
 
+## Running a program we did not write
+
+The first third-party program (a Mandelbrot renderer) needs one 117 MB buffer:
+more than the 64 MB heap the driver held. Each allocation now has its own GPU
+memory, created when asked and released when freed.
+
+Its dispatch is also large enough to risk Windows' 2 second GPU timeout, so
+dispatches are submitted in pieces, using the walker's starting group IDs.
+
+Its picture differs from the author's in 8653 of 7.7 million pixels. Against the
+same maths on the CPU, ours differs in 5737 and the author's in 9237, all where
+the picture itself changes: rounding at the edge of the fractal.
 ## Memory that was never released
 
 Some drivers grow while a program runs and never shrink. An audit found that ours

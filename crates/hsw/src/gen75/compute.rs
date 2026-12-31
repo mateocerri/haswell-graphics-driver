@@ -9,6 +9,9 @@ use crate::kmt::{self, Device};
 /// Invocations of the groups `dispatch` callers use.
 pub const LOCAL_SIZE: u32 = 8;
 pub const MAX_GROUPS: u32 = 8192;
+/// Invocations in one submission. Windows resets a GPU that is busy for two
+/// seconds, so a large dispatch is given to it in pieces.
+const PIECE_INVOCATIONS: u32 = 1 << 18;
 
 const BASE: u32 = 0x0080_0000;
 const SHADER_AREA: u32 = 0x0_0000; // room for the largest kernel
@@ -79,7 +82,26 @@ fn group(p: &Program) -> Group {
     }
 }
 
-fn batch(groups: [u32; 3], simd: u32, g: &Group) -> Vec<u32> {
+/// Boxes of at most `most` groups that cover the grid: (first, end) of each axis.
+fn pieces(groups: [u32; 3], most: u32) -> impl Iterator<Item = [(u32, u32); 3]> {
+    let [x, y, z] = groups;
+    let wide = x.min(most);
+    let tall = y.min(most / wide);
+    let deep = z.min(most / (wide * tall));
+    // only a whole axis may be stacked on the one after it
+    let tall = if wide < x { 1 } else { tall };
+    let deep = if tall < y { 1 } else { deep };
+    let cut = |end: u32, step: u32| {
+        (0..end)
+            .step_by(step as usize)
+            .map(move |a| (a, (a + step).min(end)))
+    };
+    cut(z, deep)
+        .flat_map(move |k| cut(y, tall).flat_map(move |j| cut(x, wide).map(move |i| [i, j, k])))
+}
+
+fn batch(piece: [(u32, u32); 3], simd: u32, g: &Group) -> Vec<u32> {
+    let [x, y, z] = piece;
     let mut p = Vec::new();
     common::preamble(
         &mut p,
@@ -113,12 +135,12 @@ fn batch(groups: [u32; 3], simd: u32, g: &Group) -> Vec<u32> {
         0x71050009, // GPGPU_WALKER
         0,
         (if simd == 16 { 1 << 30 } else { 0 }) | (g.threads - 1) << 8,
-        0,
-        groups[0],
-        0,
-        groups[1],
-        0,
-        groups[2],
+        x.0, // first and end group of each axis
+        x.1,
+        y.0,
+        y.1,
+        z.0,
+        z.1,
         0xFFFFFFFF,
         g.last_mask,
     ]);
@@ -212,6 +234,36 @@ impl Compute {
         self.bo.write((DYNAMIC_AREA + CURBE) as usize, &g.curbe);
         self.bo
             .write((DYNAMIC_AREA + DESCRIPTOR) as usize, &g.descriptor);
-        self.device.submit(&batch(groups, codegen::simd(p), &g))
+        let most = (PIECE_INVOCATIONS / p.invocations() as u32).max(1);
+        for piece in pieces(groups, most) {
+            self.device.submit(&batch(piece, codegen::simd(p), &g))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pieces;
+
+    #[test]
+    fn pieces_cover_every_group_once() {
+        for groups in [[1, 1, 1], [100, 75, 1], [7, 5, 3], [1000, 2, 2], [3, 1, 50]] {
+            for most in [1, 2, 7, 64, 256, 10_000] {
+                let [x, y, z] = groups;
+                let mut seen = vec![0; (x * y * z) as usize];
+                for [i, j, k] in pieces(groups, most) {
+                    assert!((i.1 - i.0) * (j.1 - j.0) * (k.1 - k.0) <= most);
+                    for c in k.0..k.1 {
+                        for b in j.0..j.1 {
+                            for a in i.0..i.1 {
+                                seen[(a + x * (b + y * c)) as usize] += 1;
+                            }
+                        }
+                    }
+                }
+                assert!(seen.iter().all(|&n| n == 1), "{groups:?} by {most}");
+            }
+        }
     }
 }

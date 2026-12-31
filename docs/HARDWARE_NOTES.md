@@ -74,3 +74,11 @@ Seen in Intel's kernels:
 - Most instructions use the compact 8-byte form. We only emit the 16-byte one.
 - Constants are immediate operands.
 - Far fewer scratch messages are needed for the same live values.
+
+## Starting group IDs
+
+`GPGPU_WALKER` takes, for each axis, the first group ID and the end, not a count.
+A dispatch can be cut into boxes and submitted piece by piece; the kernel still
+sees the right IDs in its header. Confirmed by running the whole regression with
+pieces of 96 invocations. `STATE_BASE_ADDRESS` bounds general state at 2 GB, so
+buffers are mapped below that.

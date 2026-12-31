@@ -26,8 +26,12 @@ use hsw::gen75::compute::Compute;
 use hsw::ir::{self, Op, Program};
 use hsw::kmt;
 
-const HEAP_VA: u32 = 0x0200_0000;
-const HEAP_BYTES: u64 = 64 << 20;
+/// Where application memory is mapped: above the dispatch buffer, below the
+/// 2 GB that general state reaches.
+const MEMORY_VA: std::ops::Range<u64> = 0x1000_0000..0x8000_0000;
+/// What we report and allow: the GPU's memory is the system's.
+const HEAP_BYTES: u64 = 1 << 30;
+const MAX_ALLOCATION: u64 = 512 << 20;
 const PAGE_BYTES: u64 = 4096;
 const BUFFER_ALIGN: u64 = 1024;
 const BINDINGS: usize = ir::PUSH_BUFFER;
@@ -37,38 +41,51 @@ const PUSH_BYTES: usize = 128;
 
 struct Gpu {
     compute: Compute,
-    heap: kmt::Buffer,
-    used: Vec<bool>,
+    push: kmt::Buffer,
+    /// Address ranges taken by application memory, sorted.
+    taken: Vec<std::ops::Range<u64>>,
 }
 
 impl Gpu {
     fn open() -> kmt::Result<Gpu> {
         let mut compute = Compute::new()?;
-        let heap = compute.alloc(HEAP_VA.into(), HEAP_BYTES as usize)?;
-        let mut used = vec![false; (HEAP_BYTES / PAGE_BYTES) as usize];
-        used[0] = true; // the first page holds the push constants
+        let push = compute.alloc(MEMORY_VA.start, PAGE_BYTES as usize)?;
+        let first = MEMORY_VA.start..MEMORY_VA.start + PAGE_BYTES;
         Ok(Gpu {
             compute,
-            heap,
-            used,
+            push,
+            taken: vec![first],
         })
     }
 
-    /// First fit. Returns the first page.
-    fn allocate(&mut self, pages: usize) -> Option<usize> {
-        let mut run = 0;
-        for i in 0..self.used.len() {
-            run = if self.used[i] { 0 } else { run + 1 };
-            if run == pages {
-                let first = i + 1 - pages;
-                self.used[first..=i].fill(true);
-                return Some(first);
+    /// Memory of its own for one allocation, at the first gap it fits in.
+    fn allocate(&mut self, size: u64) -> Option<kmt::Buffer> {
+        let size = size.next_multiple_of(PAGE_BYTES);
+        let total: u64 = self.taken.iter().map(|r| r.end - r.start).sum();
+        if total + size > HEAP_BYTES {
+            return None;
+        }
+        let mut va = MEMORY_VA.start;
+        let mut at = 0;
+        while at < self.taken.len() && va + size > self.taken[at].start {
+            va = self.taken[at].end;
+            at += 1;
+        }
+        if va + size > MEMORY_VA.end {
+            return None;
+        }
+        match self.compute.alloc(va, size as usize) {
+            Ok(buffer) => {
+                self.taken.insert(at, va..va + size);
+                Some(buffer)
+            }
+            Err(error) => {
+                eprintln!("hsw-umd: {error}");
+                None
             }
         }
-        None
     }
 }
-
 /// Opened at the first use, closed with the last logical device, so that an
 /// application which is done with Vulkan gets the memory back.
 struct State {
@@ -140,8 +157,8 @@ pub struct Device {
 }
 
 struct Memory {
-    page: usize,
-    pages: usize,
+    bytes: kmt::Buffer,
+    size: u64,
 }
 
 struct Buffer {
@@ -338,7 +355,7 @@ unsafe extern "system" fn get_properties(_: PhysicalHandle, out: *mut u8) {
     let name = c"Intel HD 4600 (hsw-umd, experimental)".to_bytes_with_nul();
     ptr::copy_nonoverlapping(name.as_ptr(), out.add(at::DEVICENAME), name.len());
 
-    word(at::LIMITS_MAXSTORAGEBUFFERRANGE, HEAP_BYTES as u32);
+    word(at::LIMITS_MAXSTORAGEBUFFERRANGE, MAX_ALLOCATION as u32);
     word(at::LIMITS_MAXMEMORYALLOCATIONCOUNT, 4096);
     word(at::LIMITS_MAXBOUNDDESCRIPTORSETS, 1);
     let bindings = BINDINGS as u32;
@@ -485,14 +502,13 @@ unsafe extern "system" fn allocate_memory(
     out: *mut u64,
 ) -> vk::Result {
     let size = (*info).allocation_size;
-    if size == 0 || size > HEAP_BYTES {
+    if size == 0 || size > MAX_ALLOCATION {
         return vk::ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    let pages = size.div_ceil(PAGE_BYTES) as usize;
-    let Some(page) = gpu().and_then(|mut gpu| gpu.allocate(pages)) else {
+    let Some(bytes) = gpu().and_then(|mut gpu| gpu.allocate(size)) else {
         return vk::ERROR_OUT_OF_DEVICE_MEMORY;
     };
-    *out = handle(Memory { page, pages });
+    *out = handle(Memory { bytes, size });
     vk::SUCCESS
 }
 
@@ -500,11 +516,13 @@ unsafe extern "system" fn free_memory(_: DeviceHandle, memory: u64, _: Allocator
     if memory == 0 {
         return;
     }
-    let m: &Memory = object(memory);
-    if let Some(mut gpu) = gpu() {
-        gpu.used[m.page..m.page + m.pages].fill(false);
-    }
+    let va = object::<Memory>(memory).bytes.address();
+    // the lock is held so that the address is not reused before it is unmapped
+    let mut state = state();
     destroy::<Memory>(memory);
+    if let Some(gpu) = state.gpu.as_mut() {
+        gpu.taken.retain(|r| r.start != va);
+    }
 }
 
 unsafe extern "system" fn map_memory(
@@ -516,16 +534,9 @@ unsafe extern "system" fn map_memory(
     out: *mut *mut u8,
 ) -> vk::Result {
     let m: &Memory = object(memory);
-    let Some(gpu) = gpu() else {
-        return vk::ERROR_DEVICE_LOST;
-    };
-    *out = gpu
-        .heap
-        .as_ptr()
-        .add(m.page * PAGE_BYTES as usize + offset as usize);
+    *out = m.bytes.as_ptr().add(offset as usize);
     vk::SUCCESS
 }
-
 unsafe extern "system" fn unmap_memory(_: DeviceHandle, _: u64) {}
 
 /// The memory is coherent: flushing and invalidating have nothing to do.
@@ -949,15 +960,13 @@ unsafe fn resolve(binding: &Binding, gpu: &Gpu) -> Option<codegen::Buffer> {
     } else {
         binding.range
     };
-    let at = (memory.page as u64 * PAGE_BYTES)
-        .checked_add(buffer.offset)?
-        .checked_add(binding.offset)?;
-    if range < 4 || range > room || at % 4 != 0 || at.checked_add(range)? > HEAP_BYTES {
+    let at = buffer.offset.checked_add(binding.offset)?;
+    if range < 4 || range > room || at % 4 != 0 || at.checked_add(range)? > memory.size {
         return None;
     }
-    let heap = (gpu.heap.address() - gpu.compute.base()) as u32;
+    let base = memory.bytes.address() - gpu.compute.base();
     Some(codegen::Buffer {
-        offset: heap + at as u32,
+        offset: (base + at) as u32,
         dwords: (range / 4) as u32,
     })
 }
@@ -973,9 +982,9 @@ unsafe fn run(gpu: &mut Gpu, d: &Dispatch) -> vk::Result {
             }
         }
     }
-    gpu.heap.write(0, &d.push);
+    gpu.push.write(0, &d.push);
     buffers[ir::PUSH_BUFFER] = codegen::Buffer {
-        offset: (gpu.heap.address() - gpu.compute.base()) as u32,
+        offset: (gpu.push.address() - gpu.compute.base()) as u32,
         dwords: (PUSH_BYTES / 4) as u32,
     };
     // a poisoned cache only holds finished entries
