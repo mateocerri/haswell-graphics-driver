@@ -40,17 +40,18 @@ cd third_party\vulkan_minimal_compute
 ..\..\tools\run-app.ps1 .\mandelbrot.exe
 ```
 
-Sascha Willems' headless examples run too, one computing and one drawing into an
-image file:
+Sascha Willems' examples run too: two headless ones, and the triangle in a
+window:
 
 ```
 cmd /c tools\build-examples.cmd
 .\tools\run-app.ps1 build\examples\computeheadless.exe
 .\tools\run-app.ps1 build\examples\renderheadless.exe     # writes headless.ppm
+.\tools\run-app.ps1 build\examples\triangle.exe --resourcepath third_party/sascha-examples
 ```
 
-Compute and offscreen drawing work; programs that draw to a window will not run
-yet. A program on this driver is not protected by the test guard.
+Most programs will still ask for something that is missing (see
+`docs/VULKAN_GAPS.md`). A program on this driver is not protected by the test guard.
 
 ## Goal
 
