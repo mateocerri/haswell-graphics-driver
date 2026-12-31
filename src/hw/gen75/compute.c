@@ -49,11 +49,17 @@ static UINT set_up_group(gen75_compute *c, const ir_program *program, UINT *curb
     }
     *last_mask = ((1u << simd) - 1) >> (threads * simd - total);
 
+    /* shared memory is given in 4 KB units, as a power of two */
+    UINT shared_units = 0, barrier = 0;
+    if (program->shared)
+        for (shared_units = 1; shared_units * 1024 < program->shared; shared_units *= 2) { }
+    for (int n = 0; n < program->count; n++) barrier |= program->inst[n].op == IR_BARRIER;
+
     const UINT32 descriptor[8] = {
         0,              /* kernel, relative to the instruction base */
         0, 0, 0,        /* flags, samplers, binding table */
         (thread_dwords / 8) << 16,  /* per-thread constant registers */
-        threads,        /* threads per group */
+        barrier << 21 | shared_units << 16 | threads,
         2,              /* shared constant registers */
         0
     };

@@ -114,12 +114,27 @@ static uint32_t divide_reference(uint32_t id, uint32_t v)
 }
 static uint32_t divide(uint32_t at) { return divide_reference(at, (at & 255) * 0x9E3779B9u + 12345); }
 
+
+/* shared.comp: four rounds of s[l] += s[l + 1], which leaves binomial weights */
+static uint32_t shared_reference(uint32_t id, uint32_t size)
+{
+    static const uint32_t weight[5] = { 1, 4, 6, 4, 1 };
+    uint32_t first = id / size * size, sum = 0;
+    for (uint32_t j = 0; j < 5; j++) sum += weight[j] * ((first + (id - first + j) % size) * 3 + 1);
+    return sum;
+}
+
+static uint32_t shared_one(uint32_t id) { return shared_reference(id, 8); }
+static uint32_t shared_64(uint32_t id) { return shared_reference(id, 64); }
+static uint32_t shared_wide(uint32_t id) { return shared_reference(id, 1024); }
+
 static const struct { const char *name; uint32_t (*reference)(uint32_t); uint32_t groups[3], values; } tests[] = {
     { "arithmetic", arithmetic, { 128, 1, 1 }, 1024 }, { "collatz", collatz, { 128, 1, 1 }, 1024 },
     { "primes", primes, { 128, 1, 1 }, 1024 }, { "grid", grid, { 3, 2, 2 }, 540 },
     { "full", full, { 2, 1, 1 }, 1024 }, { "math", math, { 16, 1, 1 }, 1024 },
     { "collatz_wide", collatz, { 1, 1, 1 }, 1024 }, { "math_wide", math, { 1, 1, 1 }, 1024 },
-    { "divide", divide, { 16, 1, 1 }, 1024 }, { "divide_wide", divide, { 1, 1, 1 }, 1024 } };
+    { "divide", divide, { 16, 1, 1 }, 1024 }, { "divide_wide", divide, { 1, 1, 1 }, 1024 },
+    { "shared", shared_64, { 4, 1, 1 }, 256 }, { "shared_wide", shared_wide, { 1, 1, 1 }, 1024 } };
 
 static PFN_vkGetInstanceProcAddr get;
 

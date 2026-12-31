@@ -1,0 +1,48 @@
+#version 450
+#ifndef SIZE
+#define SIZE 64
+#endif
+layout(local_size_x = SIZE) in;
+layout(set = 0, binding = 0) readonly buffer In { uint i[]; };
+layout(set = 0, binding = 1) buffer Out { uint o[]; };
+
+shared uint sum, low, high, bits, parity, swapped;
+shared int smallest, largest;
+
+/* Every atomic operation on shared memory, gathered per workgroup, and atomics
+ * on a buffer. */
+void main()
+{
+    uint l = gl_LocalInvocationIndex, id = gl_GlobalInvocationID.x;
+    uint v = i[id & 255u];
+    if (l == 0u) {
+        sum = 0u; high = 0u; bits = 0u; parity = 0u; swapped = 0u;
+        low = 0xffffffffu;
+        smallest = 0x7fffffff;
+        largest = -0x7fffffff;
+    }
+    barrier();
+    atomicAdd(sum, v);
+    atomicMin(low, v);
+    atomicMax(high, v);
+    atomicOr(bits, 1u << (l & 31u));
+    atomicXor(parity, v);
+    atomicMin(smallest, int(v));
+    atomicMax(largest, int(v));
+    uint seen = 0u;                             /* addition by compare and swap */
+    for (;;) {
+        uint before = atomicCompSwap(swapped, seen, seen + l);
+        if (before == seen) break;
+        seen = before;
+    }
+    barrier();
+    if (l < 8u) {
+        uint r = l == 0u ? sum : l == 1u ? low : l == 2u ? high : l == 3u ? bits :
+                 l == 4u ? parity : l == 5u ? uint(smallest) : l == 6u ? uint(largest) : swapped;
+        o[gl_WorkGroupID.x * 8u + l] = r;
+    }
+    /* global: a ticket each, which must all differ, and a total */
+    uint ticket = atomicAdd(o[1024], 1u);
+    atomicAdd(o[2048u + (ticket & 1023u)], 1u);
+    atomicAdd(o[1025], id);
+}

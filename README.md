@@ -28,8 +28,9 @@ Shaders have integer and float division and the common math built-ins; the float
 functions were measured within Vulkan's precision limits on this GPU
 (`build\math_test.exe`).
 
-Not supported in shaders yet: vectors, shared
-memory, barriers, atomics, images and function calls.
+Shared memory, barriers and atomics work too.
+
+Not supported in shaders yet: vectors, images and function calls.
 
 ## Goal
 

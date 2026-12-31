@@ -143,6 +143,7 @@ API void VKAPI_CALL hsw_GetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysic
         l->maxComputeWorkGroupSize[axis] = IR_MAX_LOCAL;
     }
     l->maxComputeWorkGroupInvocations = IR_MAX_LOCAL;
+    l->maxComputeSharedMemorySize = IR_MAX_SHARED * 4;
     l->minMemoryMapAlignment = 64;
     l->minStorageBufferOffsetAlignment = 4;
     l->nonCoherentAtomSize = 64;
@@ -338,7 +339,9 @@ static pipeline *build_pipeline(const VkComputePipelineCreateInfo *info)
     if (gen75_compile(&p->program, any, code)) { strcpy(error, "shader does not fit the registers"); goto fail; }
     for (int n = 0; n < p->program.count; n++) {
         const ir_inst *i = &p->program.inst[n];
-        if ((i->op == IR_LOAD || i->op == IR_WRITE) && i->imm < BINDINGS) p->uses |= 1ull << i->imm;
+        int plain = i->op == IR_LOAD || i->op == IR_WRITE, atomic = i->op == IR_ATOMIC || i->op == IR_CMPXCHG;
+        uint32_t slot = atomic ? i->imm & 0xFF : i->imm;
+        if ((plain || atomic) && slot < BINDINGS) p->uses |= 1ull << slot;
     }
     free(code);
     return p;

@@ -47,7 +47,7 @@ if(EXISTS ${DEPS}/SPIRV-Headers/include AND EXISTS ${DEPS}/glslang/bin/glslang.e
     set(SHADER_DIR ${CMAKE_BINARY_DIR}/shaders)
     file(MAKE_DIRECTORY ${SHADER_DIR})
     set(SPIRV_FILES)
-    foreach(name arithmetic collatz primes grid full math buffers divide)
+    foreach(name arithmetic collatz primes grid full math buffers divide shared atomics)
         set(src ${CMAKE_SOURCE_DIR}/tests/shaders/${name}.comp)
         add_custom_command(OUTPUT ${SHADER_DIR}/${name}.spv
             COMMAND ${DEPS}/glslang/bin/glslang.exe -V --quiet ${src} -o ${SHADER_DIR}/${name}.spv
@@ -55,15 +55,21 @@ if(EXISTS ${DEPS}/SPIRV-Headers/include AND EXISTS ${DEPS}/glslang/bin/glslang.e
         list(APPEND SPIRV_FILES ${SHADER_DIR}/${name}.spv)
     endforeach()
     # the same shaders with workgroups large enough to need SIMD16
-    foreach(variant "divide|-DSIZE=1024" "math|-DSIZE=1024" "collatz|-DSIZE=1024" "grid|-DLX=13u -DLY=9u -DLZ=7u")
+    foreach(variant "shared_one|-DSIZE=8" "shared|-DSIZE=1024" "atomics|-DSIZE=1024" "divide|-DSIZE=1024" "math|-DSIZE=1024" "collatz|-DSIZE=1024" "grid|-DLX=13u -DLY=9u -DLZ=7u")
         string(REGEX REPLACE "\\|.*" "" name "${variant}")
         string(REGEX REPLACE "^[^|]*\\|" "" defines "${variant}")
         separate_arguments(defines)
-        set(src ${CMAKE_SOURCE_DIR}/tests/shaders/${name}.comp)
-        add_custom_command(OUTPUT ${SHADER_DIR}/${name}_wide.spv
-            COMMAND ${DEPS}/glslang/bin/glslang.exe -V --quiet ${defines} ${src} -o ${SHADER_DIR}/${name}_wide.spv
+        if(name STREQUAL "shared_one")
+            set(src ${CMAKE_SOURCE_DIR}/tests/shaders/shared.comp)
+            set(out ${SHADER_DIR}/shared_one.spv)
+        else()
+            set(src ${CMAKE_SOURCE_DIR}/tests/shaders/${name}.comp)
+            set(out ${SHADER_DIR}/${name}_wide.spv)
+        endif()
+        add_custom_command(OUTPUT ${out}
+            COMMAND ${DEPS}/glslang/bin/glslang.exe -V --quiet ${defines} ${src} -o ${out}
             DEPENDS ${src} VERBATIM)
-        list(APPEND SPIRV_FILES ${SHADER_DIR}/${name}_wide.spv)
+        list(APPEND SPIRV_FILES ${out})
     endforeach()
     add_custom_target(shaders DEPENDS ${SPIRV_FILES})
 

@@ -12,13 +12,16 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#include <stdlib.h>
 
 #define IR_MAX 1024
 #define IR_LOOP_LIMIT 100000    /* interpreter only */
 /* Buffers are addressed by dword. An index outside one is wrapped if its length
  * is a power of two and otherwise clamped to the last element. */
-#define IR_BUFFERS       65
+#define IR_BUFFERS       66
 #define IR_PUSH_BUFFER   64     /* push constants; 0..63 are descriptor bindings */
+#define IR_SHARED_BUFFER 65     /* the workgroup's shared memory */
+#define IR_MAX_SHARED    16384  /* dwords */
 /* the sizes of buffers 0 and 1 in the one-input, one-output tests */
 #define IR_INPUT_DWORDS  256
 #define IR_OUTPUT_DWORDS 65536
@@ -42,6 +45,9 @@ typedef enum {
     IR_UDIV, IR_UREM, /* unsigned; dividing by zero gives an unspecified value */
     IR_FLOOR, IR_TRUNC, IR_ROUND, IR_FRACT,  /* float; ROUND goes to even */
     IR_SQRT, IR_RSQ, IR_INV, IR_LOG2, IR_EXP2, IR_SIN, IR_COS, IR_POW,  /* float, approximate */
+    IR_ATOMIC,      /* atomically combine element a with b; the value is the old
+                     * element. imm: buffer | IR_AOP_* << 8 */
+    IR_CMPXCHG,     /* if element a equals c, replace it with b; value and imm as above */
     IR_LOAD,        /* buffer imm, element a */
     IR_VAR,         /* a variable, initialised with a */
     IR_STORE,       /* variable a = b; no value */
@@ -50,15 +56,22 @@ typedef enum {
     IR_LOOP,
     IR_BREAK_IF,    /* leave the innermost loop if a != 0 */
     IR_ENDLOOP,
-    IR_WRITE        /* buffer imm, element a = b; no value */
+    IR_WRITE,       /* buffer imm, element a = b; no value */
+    IR_BARRIER,     /* wait for the whole workgroup */
+    IR_FENCE        /* make this thread's buffer writes visible to others */
 } ir_op;
+
+/* operations of IR_ATOMIC, numbered as the hardware does */
+enum { IR_AOP_AND = 1, IR_AOP_OR = 2, IR_AOP_XOR = 3, IR_AOP_XCHG = 4, IR_AOP_ADD = 7, IR_AOP_SMAX = 10,
+       IR_AOP_SMIN = 11, IR_AOP_UMAX = 12, IR_AOP_UMIN = 13, IR_AOP_CMPXCHG = 14 };
 
 typedef struct { ir_op op; int a, b, c; uint32_t imm; } ir_inst;
 
 /* A program without WRITE stores its last instruction, which must then be a
  * value, at element invocation id of buffer 1. */
-/* local is the workgroup size; all zero means 8x1x1. */
-typedef struct { ir_inst inst[IR_MAX]; int count; uint32_t local[3]; } ir_program;
+/* local is the workgroup size; all zero means 8x1x1. shared is the size of the
+ * shared memory in dwords, a power of two or 0. */
+typedef struct { ir_inst inst[IR_MAX]; int count; uint32_t local[3], shared; } ir_program;
 
 #define IR_MAX_LOCAL 1024       /* invocations in a workgroup */
 
@@ -76,7 +89,8 @@ static inline int ir_operands(ir_op op)
     case IR_FLOOR: case IR_TRUNC: case IR_ROUND: case IR_FRACT: case IR_SQRT: case IR_RSQ:
     case IR_INV: case IR_LOG2: case IR_EXP2: case IR_SIN: case IR_COS:
     case IR_U2F: case IR_I2F: case IR_F2U: case IR_F2I: case IR_LOAD: case IR_VAR: case IR_IF: case IR_BREAK_IF: return 1;
-    case IR_SELECT: return 3;
+    case IR_SELECT: case IR_CMPXCHG: return 3;
+    case IR_BARRIER: case IR_FENCE: return 0;
     default: return 2;
     }
 }
@@ -84,7 +98,7 @@ static inline int ir_operands(ir_op op)
 static inline int ir_has_writes(const ir_program *p)
 {
     for (int n = 0; n < p->count; n++)
-        if (p->inst[n].op == IR_WRITE) return 1;
+        if (p->inst[n].op == IR_WRITE || p->inst[n].op == IR_ATOMIC || p->inst[n].op == IR_CMPXCHG) return 1;
     return 0;
 }
 
@@ -154,85 +168,86 @@ static inline uint32_t *ir_element(const ir_memory *m, uint32_t buffer, uint32_t
     return m->data[buffer] + index;
 }
 
-static inline uint32_t ir_eval_at(const ir_program *p, const uint32_t ids[9], const ir_memory *memory)
+static inline uint32_t ir_atomic(uint32_t aop, uint32_t old, uint32_t value)
 {
-    uint32_t *element;
-    uint32_t v[IR_MAX] = { 0 };
-    int loop[IR_MAX], depth = 0, iterations = 0;
+    switch (aop) {
+    case IR_AOP_AND:  return old & value;
+    case IR_AOP_OR:   return old | value;
+    case IR_AOP_XOR:  return old ^ value;
+    case IR_AOP_XCHG: return value;
+    case IR_AOP_ADD:  return old + value;
+    case IR_AOP_SMAX: return (int32_t)old > (int32_t)value ? old : value;
+    case IR_AOP_SMIN: return (int32_t)old < (int32_t)value ? old : value;
+    case IR_AOP_UMAX: return old > value ? old : value;
+    default:          return old < value ? old : value;
+    }
+}
 
-    for (int n = 0; n < p->count; n++) {
+/* One invocation part way through a program. Zeroed, it is at the start. */
+typedef struct { int pc, depth, iterations, loop[IR_MAX]; uint32_t v[IR_MAX]; } ir_invocation;
+
+/* Runs an invocation until it reaches a barrier (returns 1) or ends (0). */
+static inline int ir_resume(const ir_program *p, const uint32_t ids[9], const ir_memory *memory,
+                            ir_invocation *s)
+{
+    uint32_t *v = s->v, *element;
+
+    for (int n = s->pc; n < p->count; n++) {
         const ir_inst *i = &p->inst[n];
         int k = ir_operands(i->op);
         uint32_t a = k > 0 ? v[i->a] : 0, b = k > 1 ? v[i->b] : 0, c = k > 2 ? v[i->c] : 0;
         switch (i->op) {
-        case IR_ID:     v[n] = ids[i->imm]; break;
-        case IR_CONST:  v[n] = i->imm; break;
-        case IR_ADD:    v[n] = a + b; break;
-        case IR_AND:    v[n] = a & b; break;
-        case IR_OR:     v[n] = a | b; break;
-        case IR_XOR:    v[n] = a ^ b; break;
-        case IR_SHL:    v[n] = a << (b & 31); break;
-        case IR_SHR:    v[n] = a >> (b & 31); break;
-        case IR_MUL:    v[n] = a * b; break;
-        case IR_ULT:    v[n] = a < b ? ~0u : 0; break;
-        case IR_IEQ:    v[n] = a == b ? ~0u : 0; break;
-        case IR_SELECT: v[n] = c ? a : b; break;
-        case IR_FADD:   v[n] = ir_from_float(ir_to_float(a) + ir_to_float(b)); break;
-        case IR_FMUL:   v[n] = ir_from_float(ir_to_float(a) * ir_to_float(b)); break;
-        case IR_U2F:    v[n] = ir_from_float((float)a); break;
-        case IR_I2F:    v[n] = ir_from_float((float)(int32_t)a); break;
-        case IR_F2U:    v[n] = ir_float_to_uint(ir_to_float(a)); break;
-        case IR_F2I:    v[n] = ir_float_to_int(ir_to_float(a)); break;
-        case IR_FLT:    v[n] = ir_to_float(a) < ir_to_float(b) ? ~0u : 0; break;
-        case IR_FEQ:    v[n] = ir_to_float(a) == ir_to_float(b) ? ~0u : 0; break;
-        case IR_UDIV:   v[n] = b ? a / b : ~0u; break;
-        case IR_UREM:   v[n] = b ? a % b : ~0u; break;
-#define F(x) ir_from_float(x)
-        case IR_FLOOR:  v[n] = F(floorf(ir_to_float(a))); break;
-        case IR_TRUNC:  v[n] = F(truncf(ir_to_float(a))); break;
-        case IR_ROUND:  v[n] = F(rintf(ir_to_float(a))); break;
-        case IR_FRACT:  v[n] = F(ir_to_float(a) - floorf(ir_to_float(a))); break;
-        case IR_SQRT:   v[n] = F(sqrtf(ir_to_float(a))); break;
-        case IR_RSQ:    v[n] = F(1.0f / sqrtf(ir_to_float(a))); break;
-        case IR_INV:    v[n] = F(1.0f / ir_to_float(a)); break;
-        case IR_LOG2:   v[n] = F(log2f(ir_to_float(a))); break;
-        case IR_EXP2:   v[n] = F(exp2f(ir_to_float(a))); break;
-        case IR_SIN:    v[n] = F(sinf(ir_to_float(a))); break;
-        case IR_COS:    v[n] = F(cosf(ir_to_float(a))); break;
-        case IR_POW:    v[n] = F(powf(ir_to_float(a), ir_to_float(b))); break;
-#undef F
-        case IR_LOAD:
-            element = ir_element(memory, i->imm, a);
-            v[n] = element ? *element : 0;
-            break;
-        case IR_WRITE:
-            element = ir_element(memory, i->imm, a);
-            if (element) *element = b;
-            break;
-        case IR_VAR:    v[n] = a; break;
-        case IR_STORE:  v[i->a] = b; break;
-        case IR_IF:
-            if (!a) n = ir_block_end(p, n + 1);         /* lands on ELSE or ENDIF */
-            break;
-        case IR_ELSE:   n = ir_block_end(p, n + 1); break;
-        case IR_ENDIF:  break;
-        case IR_LOOP:   loop[depth++] = n; break;
-        case IR_BREAK_IF:
-            if (a) {                                    /* go to this loop's ENDLOOP */
-                int end = loop[depth - 1] + 1;
-                while (p->inst[end = ir_block_end(p, end)].op != IR_ENDLOOP) end++;
-                n = end;
-                depth--;
-            }
-            break;
-        case IR_ENDLOOP:
-            if (++iterations < IR_LOOP_LIMIT) n = loop[depth - 1];
-            break;
+#include "ir_eval.inc"
+        case IR_BARRIER:
+            s->pc = n + 1;
+            return 1;
+        case IR_FENCE:  break;
         }
     }
-    return p->count ? v[p->count - 1] : 0;
+    s->pc = p->count;
+    return 0;
 }
 
+/* A single invocation on its own: barriers do not wait. */
+static inline uint32_t ir_eval_at(const ir_program *p, const uint32_t ids[9], const ir_memory *memory)
+{
+    static ir_invocation s;
+    s.pc = s.depth = s.iterations = 0;
+    memset(s.v, 0, sizeof s.v);
+    while (ir_resume(p, ids, memory, &s)) { }
+    return p->count ? s.v[p->count - 1] : 0;
+}
+
+/* Runs one workgroup, its invocations advancing together from barrier to
+ * barrier. Returns 0 on success. */
+static inline int ir_eval_group(const ir_program *p, const uint32_t group[3], ir_memory memory)
+{
+    uint32_t size = ir_local(p, 0) * ir_local(p, 1) * ir_local(p, 2);
+    ir_invocation *s = (ir_invocation *)calloc(size, sizeof *s);
+    uint32_t *shared = (uint32_t *)calloc(p->shared ? p->shared : 1, 4);
+    int waiting = s && shared;
+
+    memory.data[IR_SHARED_BUFFER] = shared;
+    memory.dwords[IR_SHARED_BUFFER] = p->shared;
+    while (waiting) {
+        waiting = 0;
+        for (uint32_t at = 0; at < size; at++) {
+            uint32_t ids[9];
+            ids[3] = at % ir_local(p, 0);
+            ids[4] = at / ir_local(p, 0) % ir_local(p, 1);
+            ids[5] = at / (ir_local(p, 0) * ir_local(p, 1));
+            for (int axis = 0; axis < 3; axis++) {
+                ids[6 + axis] = group[axis];
+                ids[axis] = group[axis] * ir_local(p, axis) + ids[3 + axis];
+            }
+            waiting |= ir_resume(p, ids, &memory, &s[at]);
+        }
+    }
+    int failed = !s || !shared;
+    free(s);
+    free(shared);
+    return failed;
+}
 /* Invocation id along x, the others being zero: enough for one-row tests. */
 static inline uint32_t ir_eval(const ir_program *p, uint32_t id, const uint32_t *input,
                                uint32_t *output)

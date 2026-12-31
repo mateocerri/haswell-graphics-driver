@@ -1,6 +1,6 @@
 /* Compile GLSL compute shaders (through SPIR-V) and compare what they compute
  * with the same function written in C.
- * usage: spirv_test.exe [--submit]   (run from the build directory or root) */
+ * usage: spirv_test.exe [--submit] [name]   (run from the build directory or root) */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -97,8 +97,53 @@ static uint32_t divide_reference(uint32_t id, uint32_t v)
 }
 static uint32_t divide(uint32_t at) { return divide_reference(at, input[at & 255]); }
 
+
+/* shared.comp: four rounds of s[l] += s[l + 1], which leaves binomial weights */
+static uint32_t shared_reference(uint32_t id, uint32_t size)
+{
+    static const uint32_t weight[5] = { 1, 4, 6, 4, 1 };
+    uint32_t first = id / size * size, sum = 0;
+    for (uint32_t j = 0; j < 5; j++) sum += weight[j] * ((first + (id - first + j) % size) * 3 + 1);
+    return sum;
+}
+
+static uint32_t shared_one(uint32_t id) { return shared_reference(id, 8); }
+static uint32_t shared_64(uint32_t id) { return shared_reference(id, 64); }
+static uint32_t shared_wide(uint32_t id) { return shared_reference(id, 1024); }
+
+/* atomics.comp, over the whole output buffer: ~0 where it writes nothing */
+static uint32_t atomics_reference(uint32_t at, uint32_t groups, uint32_t size)
+{
+    uint32_t total = groups * size;
+    if (at < groups * 8) {
+        uint32_t sum = 0, low = ~0u, high = 0, bits = 0, parity = 0, ids = 0;
+        int32_t smallest = 0x7fffffff, largest = -0x7fffffff;
+        for (uint32_t l = 0; l < size; l++) {
+            uint32_t v = input[(at / 8 * size + l) & 255];
+            sum += v; parity ^= v; bits |= 1u << (l & 31); ids += l;
+            if (v < low) low = v;
+            if (v > high) high = v;
+            if ((int32_t)v < smallest) smallest = (int32_t)v;
+            if ((int32_t)v > largest) largest = (int32_t)v;
+        }
+        const uint32_t r[8] = { sum, low, high, bits, parity, (uint32_t)smallest, (uint32_t)largest, ids };
+        return r[at % 8];
+    }
+    /* the buffer starts as all ones, which is the first ticket */
+    if (at == 1024) return total - 1;
+    if (at == 1025) return total * (total - 1) / 2 - 1;
+    if (at >= 2048 && at < 3072 && (at == 3071 || at - 2048 < total - 1)) return 0;
+    return ~0u;
+}
+
+static uint32_t atomics(uint32_t at) { return atomics_reference(at, 4, 64); }
+static uint32_t atomics_wide(uint32_t at) { return atomics_reference(at, 1, 1024); }
+
 /* groups: the dispatch; values: how many results the shader writes */
 static const struct { const char *name; uint32_t (*reference)(uint32_t); UINT groups[3], values; } tests[] = {
+    { "shared_one", shared_one, { 1, 1, 1 }, 8 }, { "shared", shared_64, { 128, 1, 1 }, 8192 },
+    { "shared_wide", shared_wide, { 16, 1, 1 }, 16384 }, { "atomics", atomics, { 4, 1, 1 }, 65536 },
+    { "atomics_wide", atomics_wide, { 1, 1, 1 }, 65536 },
     { "arithmetic", arithmetic, { 128, 1, 1 }, 1024 }, { "collatz", collatz, { 128, 1, 1 }, 1024 },
     { "primes", primes, { 128, 1, 1 }, 1024 }, { "grid", grid, { 3, 2, 2 }, 540 },
     { "full", full, { 2, 1, 1 }, 1024 }, { "math", math, { 16, 1, 1 }, 1024 },
@@ -106,19 +151,15 @@ static const struct { const char *name; uint32_t (*reference)(uint32_t); UINT gr
     { "grid_wide", grid_wide, { 3, 2, 2 }, 9828 },
     { "divide", divide, { 16, 1, 1 }, 1024 }, { "divide_wide", divide, { 1, 1, 1 }, 1024 } };
 
-static void interpret(const ir_program *p, const UINT groups[3], uint32_t *output)
+static int interpret(const ir_program *p, const UINT groups[3], uint32_t *output)
 {
-    uint32_t ids[9];
-    for (ids[8] = 0; ids[8] < groups[2]; ids[8]++)
-    for (ids[7] = 0; ids[7] < groups[1]; ids[7]++)
-    for (ids[6] = 0; ids[6] < groups[0]; ids[6]++)
-    for (ids[5] = 0; ids[5] < ir_local(p, 2); ids[5]++)
-    for (ids[4] = 0; ids[4] < ir_local(p, 1); ids[4]++)
-    for (ids[3] = 0; ids[3] < ir_local(p, 0); ids[3]++) {
-        for (int axis = 0; axis < 3; axis++) ids[axis] = ids[6 + axis] * ir_local(p, axis) + ids[3 + axis];
-        const ir_memory memory = { { input, output }, { IR_INPUT_DWORDS, IR_OUTPUT_DWORDS } };
-        ir_eval_at(p, ids, &memory);
-    }
+    const ir_memory memory = { { input, output }, { IR_INPUT_DWORDS, IR_OUTPUT_DWORDS } };
+    uint32_t group[3];
+    for (group[2] = 0; group[2] < groups[2]; group[2]++)
+    for (group[1] = 0; group[1] < groups[1]; group[1]++)
+    for (group[0] = 0; group[0] < groups[0]; group[0]++)
+        if (ir_eval_group(p, group, memory)) return 1;
+    return 0;
 }
 
 static size_t load_spirv(const char *name, uint32_t *words, size_t max)
@@ -134,7 +175,11 @@ static size_t load_spirv(const char *name, uint32_t *words, size_t max)
 
 int main(int argc, char **argv)
 {
-    int submit = argc > 1 && !strcmp(argv[1], "--submit");
+    int submit = 0;
+    const char *only = NULL;                /* run just the tests with this name */
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--submit")) submit = 1;
+        else only = argv[i];
     static uint32_t words[16384], code[GEN75_KERNEL_DWORDS], output[IR_OUTPUT_DWORDS];
     static ir_program p;
     static hsw_device dev;
@@ -145,6 +190,7 @@ int main(int argc, char **argv)
     int failed = 0;
     for (size_t t = 0; t < sizeof tests / sizeof tests[0]; t++) {
         char error[128] = "";
+        if (only && strcmp(only, tests[t].name)) continue;
         size_t n = load_spirv(tests[t].name, words, sizeof words / 4);
         if (!n || spirv_to_ir(words, n, &p, error, sizeof error)) {
             printf("%-13s not translated: %s\n", tests[t].name, error);
@@ -168,10 +214,14 @@ int main(int argc, char **argv)
             if (gen75_run(&c, tests[t].groups, &p, buffers)) return 1;
             memcpy(output, c.out, sizeof output);
         } else {
-            interpret(&p, tests[t].groups, output);
+            if (interpret(&p, tests[t].groups, output)) return 1;
         }
         int wrong = 0;
-        for (uint32_t id = 0; id < tests[t].values; id++) wrong += output[id] != tests[t].reference(id);
+        for (uint32_t id = 0; id < tests[t].values; id++) {
+            if (output[id] != tests[t].reference(id) && wrong < 12)
+                printf("  at %u: got %u, expected %u\n", id, output[id], tests[t].reference(id));
+            wrong += output[id] != tests[t].reference(id);
+        }
         for (uint32_t id = tests[t].values; id < IR_OUTPUT_DWORDS; id++) wrong += output[id] != ~0u;
         printf("SIMD%-2u %-13s %3d IR instructions, %d values %s, %d wrong\n", gen75_simd(&p), tests[t].name, p.count,
                (int)tests[t].values, submit ? "on the GPU" : "interpreted", wrong);

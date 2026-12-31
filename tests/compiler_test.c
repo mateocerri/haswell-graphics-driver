@@ -64,6 +64,9 @@ static void operation(gen *g)
         a = pick(g, 0); result = 1;
     } else if (op == IR_F2U || op == IR_F2I) {
         a = pick(g, 1);
+    } else if (op == IR_ATOMIC || op == IR_CMPXCHG) {
+        op = IR_ADD;                    /* order dependent: the shaders test those */
+        a = pick(g, 0); b = pick(g, 0);
     } else if (op == IR_UDIV || op == IR_UREM) {
         a = pick(g, 0);                 /* never divide by zero: the result is unspecified */
         int one = emit(g, IR_CONST, 0, 0, 0, 1, 0);

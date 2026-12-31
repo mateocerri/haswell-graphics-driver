@@ -6,8 +6,8 @@
  * 2 (SIMD16).
  *
  * Thread payload: r0 header (r0.1, r0.6, r0.7 = group x, y, z), r1-r2 shared
- * constants, then local x, y, z per channel. HEADER, ADDRESS and DATA are one
- * message and must be consecutive, as must LOAD_HEADER and LOAD_ADDRESS. TMP
+ * constants, then local x, y, z per channel. HEADER, ADDRESS and DATA (two
+ * values, for a compare-and-swap) are one message and must be consecutive, as must LOAD_HEADER and LOAD_ADDRESS. TMP
  * holds an intermediate result within one IR instruction, CONSTANT its constant
  * operands: constants are loaded where used and occupy no register otherwise. */
 enum { LOCAL = 3, END = 127, LAST = 126 };
@@ -25,7 +25,7 @@ static layout make_layout(unsigned simd)
     r.header = LOCAL + 3 * r.w;
     r.address = r.header + 1;
     r.data = r.address + r.w;
-    r.id = r.data + r.w;
+    r.id = r.data + 2 * r.w;
     r.load_header = r.id + 3 * r.w + (r.w - 1);     /* so LOAD_ADDRESS is aligned */
     r.load_address = r.load_header + 1;
     r.tmp = r.load_address + r.w;
@@ -53,6 +53,37 @@ static uint32_t *address(const layout *r, uint32_t *k, unsigned dst, eu_src inde
     k = op2(r, k, EU_SHL, 0, dst, eu_grf(dst), eu_imm(2));
     if (b.offset & 1023) k = op2(r, k, EU_ADD, 0, dst, eu_grf(dst), eu_imm(b.offset & 1023));
     return k;
+}
+
+/* A read, write or atomic on a buffer or on shared memory. dst is 0 if nothing
+ * is returned; value and compare are unused by reads. */
+static uint32_t *memory_access(const layout *r, uint32_t *k, unsigned type, unsigned simd, gen75_buffer b,
+                               int shared, unsigned dst, eu_src index, eu_src value, eu_src compare,
+                               unsigned aop)
+{
+    unsigned w = r->w, bti = shared ? EU_BTI_SHARED : EU_BTI_STATELESS;
+    unsigned header = type == EU_UNTYPED_READ ? r->load_header : r->header;
+    unsigned at = type == EU_UNTYPED_READ ? r->load_address : r->address;
+    unsigned data = 0;
+
+    if (!shared) {
+        if (type == EU_UNTYPED_READ) {
+            eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, header, 0, eu_grf(r->header), eu_none()); k += 4;
+        }
+        eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, header, 5, eu_imm(b.offset & ~1023u), eu_none()); k += 4;
+    }
+    k = address(r, k, at, index, b);
+    if (type != EU_UNTYPED_READ) {
+        if (aop == IR_AOP_CMPXCHG) {
+            k = op2(r, k, EU_MOV, 0, r->data, compare, eu_none());
+            data = 1;
+        }
+        k = op2(r, k, EU_MOV, 0, r->data + data * w, value, eu_none());
+        data++;
+    }
+    eu_data_port(k, simd, dst, shared ? at : header,
+                 eu_untyped_descriptor(type, simd, bti, !shared + w + data * w, dst ? w : 0, aop));
+    return k + 4;
 }
 
 /* Checks block nesting and visibility, and finds for each value the last
@@ -144,14 +175,19 @@ int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
     uint32_t *start[IR_MAX + 1], *jump[IR_MAX];
     const gen75_buffer out = buffers[1];        /* where the last value goes */
     if (analyse(p, last_use) || (!ir_has_writes(p) && !out.dwords)) return 1;
-    for (int n = 0; n < p->count; n++)
-        if ((p->inst[n].op == IR_LOAD || p->inst[n].op == IR_WRITE) &&
-            (p->inst[n].imm >= IR_BUFFERS || !buffers[p->inst[n].imm].dwords))
-            return 1;
+    if (p->shared > IR_MAX_SHARED || (p->shared & (p->shared - 1))) return 1;
+    const gen75_buffer shared = { 0, p->shared };
+    for (int n = 0; n < p->count; n++) {
+        const ir_inst *i = &p->inst[n];
+        if (i->op != IR_LOAD && i->op != IR_WRITE && i->op != IR_ATOMIC && i->op != IR_CMPXCHG) continue;
+        uint32_t slot = i->op == IR_LOAD || i->op == IR_WRITE ? i->imm : i->imm & 0xFF;
+        if (slot >= IR_BUFFERS || !(slot == IR_SHARED_BUFFER ? p->shared : buffers[slot].dwords)) return 1;
+    }
     for (unsigned q = 0; q <= LAST; q++) owner[q] = -1;
     memset(code, 0, GEN75_KERNEL_DWORDS * 4);
 
 #define NEXT (k += 4)
+    if (p->shared) { eu_load_shared_index(k); NEXT; }
     eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, r.header, 0, eu_imm(0), none);          NEXT;
     eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, r.header, 5, eu_imm(out.offset & ~1023u), none); NEXT;
     eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, r.header, 7, eu_imm(0xFFFF), none);     NEXT;
@@ -251,22 +287,27 @@ int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
             break;
         }
         case IR_LOAD:
-            eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, r.load_header, 0, eu_grf(r.header), none); NEXT;
-            eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, r.load_header, 5,
-                   eu_imm(buffers[i->imm].offset & ~1023u), none);                  NEXT;
-            k = address(&r, k, r.load_address, a, buffers[i->imm]);
-            if (simd == 16) eu_stateless_read16(k, dst, r.load_header);
-            else eu_stateless_read8(k, dst, r.load_header);
-            NEXT;
-            break;
         case IR_WRITE:
-            eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, r.header, 5,
-                   eu_imm(buffers[i->imm].offset & ~1023u), none);                  NEXT;
-            k = address(&r, k, r.address, a, buffers[i->imm]);
-            OP(EU_MOV, 0, r.data, b, none);
-            if (simd == 16) eu_stateless_write16(k, r.header);
-            else eu_stateless_write8(k, r.header);
-            NEXT;
+        case IR_ATOMIC:
+        case IR_CMPXCHG: {
+            int atomic = i->op == IR_ATOMIC || i->op == IR_CMPXCHG;
+            uint32_t slot = atomic ? i->imm & 0xFF : i->imm;
+            int in_shared = slot == IR_SHARED_BUFFER;
+            unsigned type = atomic ? EU_UNTYPED_ATOMIC : i->op == IR_LOAD ? EU_UNTYPED_READ : EU_UNTYPED_WRITE;
+            k = memory_access(&r, k, type, simd, in_shared ? shared : buffers[slot], in_shared, dst, a, b, c,
+                              i->op == IR_CMPXCHG ? IR_AOP_CMPXCHG : atomic ? i->imm >> 8 : 0);
+            break;
+        }
+        case IR_BARRIER:
+        case IR_FENCE:
+            /* both take a header: r0.2, of which the barrier id is kept */
+            eu_alu(k, EU_AND, EU_SIMD8, EU_ALL_CHANNELS, r.tmp, 0, eu_scalar(0, 2), eu_imm(0x0F000000)); NEXT;
+            if (i->op == IR_FENCE) {
+                eu_memory_fence(k, r.tmp); NEXT;
+            } else {
+                eu_barrier(k, r.tmp); NEXT;
+                eu_wait(k); NEXT;
+            }
             break;
         case IR_VAR:   OP(EU_MOV, 0, dst, a, none); break;
         case IR_STORE: OP(EU_MOV, 0, (unsigned)reg[i->a], b, none); break;

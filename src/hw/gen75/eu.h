@@ -112,6 +112,60 @@ static inline void eu_stateless_read16(uint32_t o[4], unsigned dst, unsigned src
     o[1] = 0x20000D29 | (dst << 21);
 }
 
+/* Data port messages for one dword per channel, their fields as captured from
+ * Intel's compiler. Buffers are stateless memory with a header, or shared memory
+ * without one. */
+enum { EU_BTI_SHARED = 0xFE, EU_BTI_STATELESS = 0xFF };
+enum { EU_UNTYPED_READ = 1, EU_UNTYPED_ATOMIC = 2, EU_UNTYPED_WRITE = 9 };
+
+/* mlen and rlen count registers. aop is the atomic operation. */
+static inline uint32_t eu_untyped_descriptor(unsigned type, unsigned simd, unsigned bti, unsigned mlen,
+                                             unsigned rlen, unsigned aop)
+{
+    uint32_t control = type == EU_UNTYPED_ATOMIC
+        ? (simd == 8 ? 0x1000u : 0) | (rlen ? 0x2000u : 0) | aop << 8
+        : (simd == 8 ? 0x2000u : 0x1000u) | 0xE00u;     /* red channel only */
+    return mlen << 25 | rlen << 20 | (bti == EU_BTI_STATELESS ? 0x80000u : 0) | type << 14 | control | bti;
+}
+
+/* dst is 0 if nothing is returned. */
+static inline void eu_data_port(uint32_t o[4], unsigned simd, unsigned dst, unsigned src, uint32_t descriptor)
+{
+    eu_message(o, simd == 16 ? 0x0C800031 : 0x0C600031, src, descriptor);
+    o[1] = (simd == 16 ? 0x20000D28 : 0x20000C20) | (dst ? 1 | dst << 21 : 0);
+}
+
+/* The barrier message; src holds r0.2 masked to the barrier id. */
+static inline void eu_barrier(uint32_t o[4], unsigned src)
+{
+    eu_message(o, 0x03600231, src, 0x02008004);
+    o[1] = 0x20000C3C;
+}
+
+/* Wait for the barrier's notification. */
+static inline void eu_wait(uint32_t o[4])
+{
+    o[0] = 0x00000230;
+    o[1] = 0x32000000;
+    o[2] = 0x00001200;
+    o[3] = 0;
+}
+
+static inline void eu_memory_fence(uint32_t o[4], unsigned src)
+{
+    eu_message(o, 0x0A600231, src, 0x0209C000);
+}
+
+/* mov sr0.1<UW> r0.1<UW>, as Intel's kernels start: tells the hardware which
+ * slot of shared memory this thread's group has. Without it all groups use one. */
+static inline void eu_load_shared_index(uint32_t o[4])
+{
+    o[0] = 0x00008201;
+    o[1] = 0x2E040128;
+    o[2] = 0x00000002;
+    o[3] = 0;
+}
+
 /* End a compute thread. src holds a copy of r0 and must be g112 or higher. */
 static inline void eu_thread_end(uint32_t o[4], unsigned src)
 {

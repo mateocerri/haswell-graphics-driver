@@ -1,0 +1,24 @@
+#version 450
+#ifndef SIZE
+#define SIZE 64
+#endif
+layout(local_size_x = SIZE) in;
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+
+shared uint s[SIZE];
+shared uint t[SIZE];
+
+/* Four rounds of adding the neighbour's value, in step through barriers. */
+void main()
+{
+    uint l = gl_LocalInvocationIndex;
+    s[l] = gl_GlobalInvocationID.x * 3u + 1u;
+    barrier();
+    for (uint step = 0u; step < 4u; step++) {
+        t[l] = s[l] + s[(l + 1u) % uint(SIZE)];
+        barrier();
+        s[l] = t[l];
+        barrier();
+    }
+    o[gl_GlobalInvocationID.x] = s[l];
+}

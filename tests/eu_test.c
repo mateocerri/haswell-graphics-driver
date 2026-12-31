@@ -14,6 +14,13 @@ static void expect(const char *name, const uint32_t *got, uint32_t a, uint32_t b
     failures++;
 }
 
+static void check_word(const char *name, uint32_t got, uint32_t want)
+{
+    if (got == want) return;
+    printf("%s: %08X, expected %08X\n", name, got, want);
+    failures++;
+}
+
 int main(void)
 {
     uint32_t o[4];
@@ -25,6 +32,27 @@ int main(void)
     expect("stateless read", o, 0x0C600031, 0x20E00C21, 0x008D0080, 0x04186EFF);
     eu_stateless_write16(o, 9);
     expect("stateless write, SIMD16", o, 0x0C800031, 0x20000D28, 0x008D0120, 0x0A0A5EFF);
+    eu_data_port(o, 16, 0, 9, eu_untyped_descriptor(EU_UNTYPED_WRITE, 16, EU_BTI_STATELESS, 5, 0, 0));
+    expect("SIMD16 write by formula", o, 0x0C800031, 0x20000D28, 0x008D0120, 0x0A0A5EFF);
+    eu_data_port(o, 8, 7, 4, eu_untyped_descriptor(EU_UNTYPED_READ, 8, EU_BTI_STATELESS, 2, 1, 0));
+    expect("SIMD8 read by formula", o, 0x0C600031, 0x20E00C21, 0x008D0080, 0x04186EFF);
+    eu_data_port(o, 16, 0, 7, eu_untyped_descriptor(EU_UNTYPED_WRITE, 16, EU_BTI_SHARED, 4, 0, 0));
+    expect("shared write", o, 0x0C800031, 0x20000D28, 0x008D00E0, 0x08025EFE);
+    eu_data_port(o, 16, 23, 19, eu_untyped_descriptor(EU_UNTYPED_READ, 16, EU_BTI_SHARED, 2, 2, 0));
+    expect("shared read", o, 0x0C800031, 0x22E00D29, 0x008D0260, 0x04205EFE);
+    eu_data_port(o, 8, 53, 44, eu_untyped_descriptor(EU_UNTYPED_READ, 8, EU_BTI_SHARED, 1, 1, 0));
+    expect("shared read, SIMD8", o, 0x0C600031, 0x26A00C21, 0x008D0580, 0x02106EFE);
+    eu_data_port(o, 16, 0, 33, eu_untyped_descriptor(EU_UNTYPED_ATOMIC, 16, EU_BTI_STATELESS, 5, 0, 7));
+    expect("atomic add", o, 0x0C800031, 0x20000D28, 0x008D0420, 0x0A0887FF);
+    check_word("atomic on shared memory", eu_untyped_descriptor(EU_UNTYPED_ATOMIC, 8, EU_BTI_SHARED, 2, 0, 7), 0x040097FE);
+    eu_barrier(o, 39);
+    expect("barrier", o, 0x03600231, 0x20000C3C, 0x008D04E0, 0x02008004);
+    eu_wait(o);
+    expect("wait", o, 0x00000230, 0x32000000, 0x00001200, 0);
+    eu_memory_fence(o, 39);
+    expect("memory fence", o, 0x0A600231, 0x20000C20, 0x008D04E0, 0x0209C000);
+    eu_load_shared_index(o);
+    expect("shared memory slot", o, 0x00008201, 0x2E040128, 0x00000002, 0);
     eu_thread_end(o, 127);
     expect("thread end", o, 0x07600031, 0x20000C20, 0x008D0FE0, 0x82000010);
     eu_rt_write8_eot(o);
