@@ -11,9 +11,9 @@ $source = Join-Path $root 'tests\shaders'
 $out = Join-Path $root 'build\shaders'
 New-Item -ItemType Directory -Force $out | Out-Null
 
-function Invoke-Glslang($name, $output, $defines) {
+function Invoke-Glslang($name, $output, $defines, $kind = 'comp') {
     $target = Join-Path $out "$output.spv"
-    & $glslang -V --quiet @defines (Join-Path $source "$name.comp") -o $target
+    & $glslang -V --quiet @defines (Join-Path $source "$name.$kind") -o $target
     if ($LASTEXITCODE) { throw "glslang failed on $output" }
 }
 
@@ -21,6 +21,7 @@ foreach ($name in 'arithmetic', 'collatz', 'primes', 'grid', 'full', 'math', 'bu
                   'shared', 'atomics', 'vectors', 'calls', 'matrices', 'switch', 'bits', 'functions', 'specialized') {
     Invoke-Glslang $name $name @()
 }
+Invoke-Glslang 'pixel' 'pixel' @() 'frag'
 # the same shaders with workgroups large enough to need SIMD16
 foreach ($name in 'bits', 'functions', 'switch', 'matrices', 'calls', 'vectors', 'shared', 'atomics', 'divide', 'math', 'collatz') {
     Invoke-Glslang $name "${name}_wide" @('-DSIZE=1024')

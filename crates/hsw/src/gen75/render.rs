@@ -38,7 +38,9 @@ pub const MAX_TEXTURE: u32 = 64;
 const RGBA8_SURFACE: u32 = 0x231D_0000;
 const VERTEX_BYTES: u32 = 32;
 /// The vertex kernel, after the pixel kernel in the shader area.
-const VERTEX_KERNEL: u32 = 0x200;
+const VERTEX_KERNEL: u32 = 0xF000;
+/// Room for the pixel kernel, before it.
+const PIXEL_KERNEL_DWORDS: usize = VERTEX_KERNEL as usize / 4;
 /// SURFACE_STATE dword 0: a linear 2D image of four 32-bit integers or floats.
 const UINT_SURFACE: u32 = 0x2009_0000;
 const FLOAT_SURFACE: u32 = 0x2001_0000;
@@ -311,7 +313,9 @@ fn build_batch(topology: Topology, count: u32, vertex_stage: bool, textured: boo
     emit(&[
         0x7820_0006,
         0, // kernel
-        0x8408_0000,
+        // without "single program flow" (bit 31): channels of a thread may take
+        // different paths
+        0x0408_0000,
         0,
         0x6580_1401,
         0x0004_0000,
@@ -458,6 +462,15 @@ impl<'a> Renderer<'a> {
         };
         self.bo.write((DYNAMIC_AREA + SAMPLER) as usize, &sampler);
         self.draw_shaded(vertices, &textured_shader(), true)
+    }
+
+    /// Draws with a compiled fragment shader. Its location 0 is the position,
+    /// 1 the colour and 2 the texture coordinate.
+    pub fn draw_with(&mut self, vertices: &[Vertex], kernel: &[u32]) -> Result {
+        if kernel.len() > PIXEL_KERNEL_DWORDS {
+            return Err("pixel shader too long".into());
+        }
+        self.draw_shaded(vertices, kernel, true)
     }
 
     fn draw_shaded(&mut self, vertices: &[Vertex], pixel: &[u32], textured: bool) -> Result {

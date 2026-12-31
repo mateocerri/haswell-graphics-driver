@@ -9,6 +9,8 @@
 
 /// The most instructions a program may have.
 pub const MAX: usize = 4096;
+/// Locations a fragment shader's inputs can use.
+pub const MAX_LOCATIONS: u32 = 16;
 /// The most invocations in a workgroup.
 pub const MAX_LOCAL: u32 = 1024;
 /// Buffers are addressed by dword. An index outside one is wrapped if its length
@@ -37,6 +39,9 @@ macro_rules! ops {
 }
 
 ops! {
+    /// Fragment shaders: component imm % 4 of the input at location imm / 4,
+    /// interpolated. It comes before `Id` so that the values stay one range.
+    Input,
     /// Component imm % 3 of the global (imm < 3), local (< 6) or workgroup (< 9) id.
     Id,
     Const,
@@ -85,6 +90,8 @@ ops! {
     Barrier,
     /// Make this thread's buffer writes visible to others.
     Fence,
+    /// Fragment shaders: component imm of the colour is a.
+    Output,
 }
 
 /// Operations of `Op::Atomic`, numbered as the hardware does.
@@ -109,13 +116,21 @@ impl Op {
     pub fn operands(self) -> usize {
         use Op::*;
         match self {
-            Id | Const | Else | Endif | Loop | Endloop | Barrier | Fence => 0,
+            Input | Id | Const | Else | Endif | Loop | Endloop | Barrier | Fence => 0,
             Floor | Trunc | Round | Fract | Sqrt | Rsq | Inv | Log2 | Exp2 | Sin | Cos | U2f
-            | I2f | F2u | F2i | Load | Var | If | BreakIf => 1,
+            | I2f | F2u | F2i | Load | Var | If | BreakIf | Output => 1,
             Select | Cmpxchg => 3,
             _ => 2,
         }
     }
+}
+
+/// The pipeline stage a program is for.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Stage {
+    #[default]
+    Compute,
+    Fragment,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -131,6 +146,7 @@ pub struct Inst {
 /// value, at element invocation id of buffer 1.
 #[derive(Clone, Default, Debug)]
 pub struct Program {
+    pub stage: Stage,
     pub inst: Vec<Inst>,
     /// The workgroup size; all zero means 8x1x1.
     pub local: [u32; 3],
@@ -154,7 +170,7 @@ impl Program {
     pub fn has_writes(&self) -> bool {
         self.inst
             .iter()
-            .any(|i| matches!(i.op, Op::Write | Op::Atomic | Op::Cmpxchg))
+            .any(|i| matches!(i.op, Op::Write | Op::Atomic | Op::Cmpxchg | Op::Output))
     }
 
     pub fn emit(&mut self, op: Op, a: u32, b: u32, c: u32, imm: u32) -> u32 {
@@ -214,12 +230,17 @@ fn atomic(op: u32, old: u32, value: u32) -> u32 {
 #[derive(Default)]
 pub struct Memory<'a> {
     pub buffers: Vec<Option<&'a mut [u32]>>,
+    /// Of a fragment shader: the interpolated inputs, by location and component,
+    /// and the colour it wrote.
+    pub inputs: &'a [u32],
+    pub outputs: [u32; 4],
 }
 
 impl<'a> Memory<'a> {
     pub fn new() -> Memory<'a> {
         Memory {
             buffers: (0..BUFFERS).map(|_| None).collect(),
+            ..Memory::default()
         }
     }
 
@@ -290,6 +311,11 @@ impl Invocation {
             let (x, y) = (to_float(a), to_float(b));
             let mask = |t: bool| if t { !0 } else { 0 };
             let value = match i.op {
+                Op::Input => Some(memory.inputs.get(i.imm as usize).copied().unwrap_or(0)),
+                Op::Output => {
+                    memory.outputs[i.imm as usize % 4] = a;
+                    None
+                }
                 Op::Id => Some(ids[i.imm as usize]),
                 Op::Const => Some(i.imm),
                 Op::Add => Some(a.wrapping_add(b)),

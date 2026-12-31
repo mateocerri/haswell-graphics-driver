@@ -23,7 +23,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use hsw::gen75::codegen::{self, Buffers};
 use hsw::gen75::compute::Compute;
-use hsw::ir::{self, Op, Program};
+use hsw::ir::{self, Op, Program, Stage};
 use hsw::kmt;
 
 /// Where application memory is mapped: above the dispatch buffer, below the
@@ -647,6 +647,9 @@ unsafe extern "system" fn destroy_nothing(_: DeviceHandle, _: u64, _: Allocator)
 /// The program of a pipeline, checked to compile.
 fn build(words: &[u32], specialization: &[(u32, u32)]) -> Result<Pipeline, String> {
     let program = hsw::spirv::translate_specialized(words, specialization)?;
+    if program.stage != Stage::Compute {
+        return Err("not a compute shader".into());
+    }
     if !program.has_writes() {
         return Err("shader writes nothing".into());
     }

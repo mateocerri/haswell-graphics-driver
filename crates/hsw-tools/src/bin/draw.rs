@@ -1,10 +1,13 @@
 //! Render with our own state, shader and vertices, and check every pixel.
 //! Needs no captured files.
-//! usage: draw fill|triangle|vertex|color|nearest|linear [--submit]
+//! usage: draw fill|triangle|vertex|color|nearest|linear|shader [--submit]
 //! From vertex on there is a vertex shader and colours are interpolated; the last
-//! two also sample a texture.
+//! two of these also sample a texture. shader runs tests/shaders/pixel.frag,
+//! compiled, and compares with the interpreter.
 
+use hsw::gen75::codegen::{self, Buffer, Buffers};
 use hsw::gen75::render::{Filter, Renderer, Texture, Topology, Vertex};
+use hsw::ir::{self, Program, Stage};
 use hsw::kmt::Device;
 
 const W: u32 = 256;
@@ -94,6 +97,51 @@ enum Pixels {
     Flat([f32; 4]),
     Interpolated,
     Textured(Filter),
+    Compiled(Box<Program>),
+}
+
+/// The colour the shader in p gives a pixel centre.
+fn evaluate(p: &Program, x: f32, y: f32) -> [f32; 4] {
+    let (color, uv) = (interpolated(&COLORS, x, y), interpolated(&UV, x, y));
+    let mut inputs = [0u32; 12];
+    for (to, from) in inputs[4..8].iter_mut().zip(color) {
+        *to = from.to_bits();
+    }
+    inputs[8] = uv[0].to_bits();
+    inputs[9] = uv[1].to_bits();
+    let mut memory = ir::Memory::new();
+    memory.inputs = &inputs;
+    ir::eval_at(p, &[0; 9], &mut memory);
+    memory.outputs.map(f32::from_bits)
+}
+
+/// Nothing where the shader jumps within a hundredth of a pixel, so that either
+/// side is right.
+fn expected_at(p: &Program, x: f32, y: f32) -> Option<[f32; 4]> {
+    let centre = evaluate(p, x, y);
+    let near = [(-0.01, 0.0), (0.01, 0.0), (0.0, -0.01), (0.0, 0.01)];
+    near.iter()
+        .all(|&(dx, dy)| {
+            let other = evaluate(p, x + dx, y + dy);
+            centre.iter().zip(other).all(|(a, b)| (a - b).abs() < 0.01)
+        })
+        .then_some(centre)
+}
+
+fn load_shader(name: &str) -> Result<Program, String> {
+    let path = format!("build\\shaders\\{name}.spv");
+    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let words: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| u32::from_le_bytes(b))
+        .collect();
+    let p = hsw::spirv::translate(&words)?;
+    if p.stage != Stage::Fragment {
+        return Err("not a fragment shader".into());
+    }
+    Ok(p)
 }
 
 /// Draws `TRI` through the vertex shader and checks every pixel: returns the
@@ -107,6 +155,11 @@ fn vertex_test(renderer: &mut Renderer, pixels: &Pixels, name: &str) -> Result<i
         })
         .collect();
     match *pixels {
+        Pixels::Compiled(ref p) => {
+            let none: Buffers = [Buffer::default(); ir::BUFFERS];
+            let kernel = codegen::compile(p, &none).map_err(|e| format!("{e:?}"))?;
+            renderer.draw_with(&vertices, &kernel)?;
+        }
         Pixels::Flat(color) => renderer.draw_colored(&vertices, Some(color))?,
         Pixels::Interpolated => renderer.draw_colored(&vertices, None)?,
         Pixels::Textured(filter) => {
@@ -126,6 +179,8 @@ fn vertex_test(renderer: &mut Renderer, pixels: &Pixels, name: &str) -> Result<i
     // texture filtering weighs texels with 8 bits of fraction
     let tolerance = match pixels {
         Pixels::Textured(Filter::Linear) => 1.0 / 128.0,
+        // its math is approximate
+        Pixels::Compiled(_) => 1.0 / 256.0,
         _ => 1.0 / 512.0,
     };
     let px = renderer.pixels();
@@ -142,6 +197,7 @@ fn vertex_test(renderer: &mut Renderer, pixels: &Pixels, name: &str) -> Result<i
             covered += i32::from(!empty);
             wrong += i32::from(if want {
                 let color = match *pixels {
+                    Pixels::Compiled(ref p) => expected_at(p, cx, cy),
                     Pixels::Flat(color) => Some(color),
                     Pixels::Interpolated => Some(interpolated(&COLORS, cx, cy)),
                     Pixels::Textured(filter) => {
@@ -200,9 +256,11 @@ fn bmp(px: &[u32]) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let modes = ["fill", "triangle", "vertex", "color", "nearest", "linear"];
+    let modes = [
+        "fill", "triangle", "vertex", "color", "nearest", "linear", "shader",
+    ];
     if args.len() < 2 || !modes.contains(&args[1].as_str()) {
-        println!("usage: draw.exe fill|triangle|vertex|color|nearest|linear [--submit]");
+        println!("usage: draw.exe fill|triangle|vertex|color|nearest|linear|shader [--submit]");
         std::process::exit(1);
     }
     let triangle = args[1] == "triangle";
@@ -233,6 +291,13 @@ fn main() {
         "color" => Some(Pixels::Interpolated),
         "nearest" => Some(Pixels::Textured(Filter::Nearest)),
         "linear" => Some(Pixels::Textured(Filter::Linear)),
+        "shader" => match load_shader("pixel") {
+            Ok(p) => Some(Pixels::Compiled(Box::new(p))),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        },
         _ => None,
     };
     if let Some(pixels) = pixels {

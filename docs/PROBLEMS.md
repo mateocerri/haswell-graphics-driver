@@ -73,3 +73,11 @@ GLSL used a loop where the HLSL did not. Both sources now do the same work.
   lowers its own integrity level first.
 - A compiler cache configured for the whole machine but not on `PATH` broke every
   build. A git-ignored `.cargo/config.toml` in the repository turns it off.
+
+## A copied bit that broke loops
+
+The first compiled pixel shader was wrong in 240 of 25088 pixels, only in a value
+built by a loop, and only where neighbouring pixels needed different counts. The
+compute tests run the same loops correctly, so the difference was in the pixel
+shader state: a bit copied from Intel, whose shader had no loops. See
+HARDWARE_NOTES.

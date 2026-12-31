@@ -1,4 +1,4 @@
-//! SPIR-V compute shaders to IR.
+//! SPIR-V compute and fragment shaders to IR.
 //!
 //! Function calls are inlined. Specialization constants take the values given.
 //! Supported: workgroups of up to 1024 invocations;
@@ -19,7 +19,7 @@ mod numbers;
 
 use std::collections::HashMap;
 
-use crate::ir::{self, Op, Program};
+use crate::ir::{self, Op, Program, Stage};
 use numbers::{op, *};
 
 const MAX_IDS: u32 = 4096;
@@ -77,6 +77,7 @@ struct Id {
     constant: Option<u32>,
     binding: Option<u32>,
     builtin: Option<u32>,
+    location: Option<u32>,
     /// The number an application overrides a specialization constant by.
     spec_id: Option<u32>,
     /// What a value is, or a pointer points to.
@@ -109,6 +110,8 @@ struct Translator<'w> {
     innermost: flow::Breakable,
     members: HashMap<(u32, u32), memory::Member>,
     phis: Vec<Phi>,
+    /// The fragment colour's variables.
+    colour: Vec<u32>,
 }
 
 impl<'w> Translator<'w> {
@@ -259,6 +262,41 @@ impl<'w> Translator<'w> {
         self.too_long()
     }
 
+    /// An input or the colour of a fragment shader: a float scalar or vector,
+    /// held in variables like a local one.
+    fn interface(&mut self, at: usize, input: bool) -> Result {
+        let w = self.instruction_at(at)?;
+        let ty = self.id(w[1])?.pointee;
+        let n = self.flat(ty);
+        let component = match self.type_op(ty) {
+            op::TYPE_VECTOR => self.instruction_at(self.id(ty)?.def.unwrap_or(0))?[2],
+            _ => ty,
+        };
+        if !(1..=4).contains(&n) || self.type_op(component) != op::TYPE_FLOAT {
+            return unsupported("only float vectors between stages", w[2]);
+        }
+        let location = self.id(w[2])?.location.unwrap_or(0);
+        if location >= ir::MAX_LOCATIONS {
+            return unsupported("unsupported location", location);
+        }
+        let mut vars = Vec::with_capacity(n);
+        for c in 0..n {
+            let initial = if input {
+                self.emit(Op::Input, 0, 0, 0, location * 4 + c as u32)
+            } else {
+                self.zero
+            };
+            vars.push(self.op1(Op::Var, initial));
+        }
+        if !input {
+            self.colour.clone_from(&vars);
+        }
+        let id = self.id_mut(w[2])?;
+        id.kind = Kind::Variable(vars);
+        id.ty = ty;
+        self.too_long()
+    }
+
     /// Declarations: constants, decorations, global variables, functions and
     /// labels. Returns the entry point's OpFunction.
     fn declarations(&mut self) -> Result<usize> {
@@ -266,6 +304,8 @@ impl<'w> Translator<'w> {
         let mut shared = 0;
         let mut constants = Vec::new();
         let mut privates = Vec::new();
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
         let mut in_function = false;
         let mut workgroup_size = None;
 
@@ -273,7 +313,14 @@ impl<'w> Translator<'w> {
         while at < self.w.len() {
             let w = self.instruction_at(at)?;
             match w[0] & 0xFFFF {
-                op::ENTRY_POINT => self.entry_point = w[2],
+                op::ENTRY_POINT => {
+                    self.p.stage = match w[1] {
+                        EXECUTION_MODEL_COMPUTE => Stage::Compute,
+                        EXECUTION_MODEL_FRAGMENT => Stage::Fragment,
+                        model => return unsupported("unsupported shader stage", model),
+                    };
+                    self.entry_point = w[2];
+                }
                 op::EXECUTION_MODE if w[2] == EXECUTION_MODE_LOCAL_SIZE => {
                     self.p.local = [w[3], w[4], w[5]];
                 }
@@ -289,6 +336,8 @@ impl<'w> Translator<'w> {
                         self.id_mut(w[1])?.stride = w[3];
                     }
                     DECORATION_BUILT_IN => self.id_mut(w[1])?.builtin = Some(w[3]),
+                    DECORATION_LOCATION => self.id_mut(w[1])?.location = Some(w[3]),
+                    DECORATION_FLAT => return unsupported("flat inputs", w[1]),
                     DECORATION_SPEC_ID => self.id_mut(w[1])?.spec_id = Some(w[3]),
                     _ => {}
                 },
@@ -364,7 +413,17 @@ impl<'w> Translator<'w> {
                     let pointee = self.id(w[1])?.pointee;
                     let builtin = self.id(w[2])?.builtin;
                     let binding = self.id(w[2])?.binding;
+                    let location = self.id(w[2])?.location;
+                    let fragment = self.p.stage == Stage::Fragment;
                     let kind = match (storage, builtin) {
+                        (STORAGE_CLASS_INPUT, None) if fragment && location.is_some() => {
+                            inputs.push(at);
+                            None
+                        }
+                        (STORAGE_CLASS_OUTPUT, None) if fragment && location == Some(0) => {
+                            outputs.push(at);
+                            None
+                        }
                         (STORAGE_CLASS_PRIVATE, _) => {
                             privates.push(at);
                             None
@@ -436,8 +495,9 @@ impl<'w> Translator<'w> {
         }
 
         let local = self.p.local;
-        if local.iter().any(|&n| n == 0 || n > ir::MAX_LOCAL)
-            || self.p.invocations() > u64::from(ir::MAX_LOCAL)
+        if self.p.stage == Stage::Compute
+            && (local.iter().any(|&n| n == 0 || n > ir::MAX_LOCAL)
+                || self.p.invocations() > u64::from(ir::MAX_LOCAL))
         {
             return unsupported("unsupported workgroup size", local[0]);
         }
@@ -457,6 +517,12 @@ impl<'w> Translator<'w> {
         for at in privates {
             let w = self.instruction_at(at)?;
             self.variable(w)?;
+        }
+        for at in inputs {
+            self.interface(at, true)?;
+        }
+        for at in outputs {
+            self.interface(at, false)?;
         }
         for i in 0..self.phis.len() {
             let w = self.instruction_at(self.phis[i].at)?;
@@ -597,9 +663,14 @@ fn run(words: &[u32], specialization: &[(u32, u32)]) -> Result<Program> {
         innermost: flow::Breakable::default(),
         members: HashMap::new(),
         phis: Vec::new(),
+        colour: Vec::new(),
     };
     let entry = t.declarations()?;
     t.function_body(entry)?;
+    for c in 0..t.colour.len() {
+        let value = t.colour[c];
+        t.emit(Op::Output, value, 0, 0, c as u32);
+    }
     t.too_long()?;
     Ok(t.p)
 }

@@ -95,3 +95,10 @@ buffers are mapped below that.
   table entry is an offset from the surface state base that reaches far beyond it.
 - A third vertex attribute arrives in planes g8 and g9, and `3DSTATE_SBE` dword 1
   grows to `0x00C01010`.
+
+## Single program flow
+
+Bit 31 of `3DSTATE_PS` dword 2 makes a thread's channels follow one instruction
+pointer. Intel sets it for kernels without flow control. With it set, a loop whose
+channels need different numbers of turns stops for all of them when the first is
+done. We leave it clear.

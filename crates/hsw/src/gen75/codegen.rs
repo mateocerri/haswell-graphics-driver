@@ -1,4 +1,4 @@
-//! IR to a Gen7.5 compute kernel, SIMD8 or SIMD16.
+//! IR to a Gen7.5 kernel: compute in SIMD8 or SIMD16, fragment in SIMD8.
 //!
 //! Register layout. A per-channel value takes w registers, w being 1 (SIMD8) or
 //! 2 (SIMD16).
@@ -13,9 +13,13 @@
 //! When the values do not fit, some live in scratch memory for their whole life:
 //! each is computed into SPILL[0] and written out after the SPILL_HEADER, and
 //! each use reads it back into SPILL[1..3].
+//!
+//! A fragment thread's payload is r0-r1, the barycentrics in r2-r3, then two
+//! registers of plane coefficients for each input location. Its colour is g124 to
+//! g127. It has no scratch space.
 
 use super::eu::{self, Src, math_function};
-use crate::ir::{self, Op, Program, aop};
+use crate::ir::{self, Op, Program, Stage, aop};
 
 /// The most threads in a workgroup.
 pub const MAX_THREADS: u32 = 64;
@@ -29,12 +33,16 @@ pub const KERNEL_DWORDS: usize = (ir::MAX * 16 + 48) * 4;
 const LOCAL: u32 = 3;
 const END: u32 = 127;
 const LAST: u32 = 126;
+const COLOUR: u32 = 124;
+/// Plane coefficients of location 0 in a fragment thread.
+const PLANES: u32 = 4;
+const BARYCENTRICS: u32 = 2;
 const GROUP_DWORD: [u32; 3] = [1, 6, 7];
 
 /// Invocations per thread: 16 only for a workgroup too big for 64 threads of 8,
 /// as it leaves room for half as many live values.
 pub fn simd(p: &Program) -> u32 {
-    if p.invocations() > u64::from(8 * MAX_THREADS) {
+    if p.stage == Stage::Compute && p.invocations() > u64::from(8 * MAX_THREADS) {
         16
     } else {
         8
@@ -78,9 +86,8 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(simd: u32) -> Layout {
+    fn new(simd: u32, header: u32) -> Layout {
         let w = simd / 8;
-        let header = LOCAL + 3 * w;
         let address = header + 1;
         let data = address + w;
         let id = data + 2 * w;
@@ -354,7 +361,17 @@ fn attempt(
     spills: &mut Spills,
 ) -> Result<Vec<u32>, Failure> {
     let simd = simd(p);
-    let mut r = Layout::new(simd);
+    let fragment = p.stage == Stage::Fragment;
+    let payload = if fragment {
+        let inputs = p.inst.iter().filter(|i| i.op == Op::Input);
+        PLANES + 2 * inputs.map(|i| i.imm / 4 + 1).max().unwrap_or(0)
+    } else {
+        LOCAL + 3 * (simd / 8)
+    };
+    let mut r = Layout::new(simd, payload);
+    if fragment {
+        r.last = COLOUR - 1;
+    }
     let (w, exec) = (r.w, r.exec);
     if let Some(registers) = registers {
         r.last = r.last.min(r.first + registers * w - 1);
@@ -393,11 +410,17 @@ fn attempt(
     if spills.count > 0 {
         e.mov_all(eu::SIMD8, r.spill_header, 0, Src::Grf(0));
     }
-    e.mov_all(eu::SIMD8, r.header, 0, Src::Imm(0));
-    e.mov_all(eu::SIMD1, r.header, 5, Src::Imm(out.offset & !1023));
-    e.mov_all(eu::SIMD1, r.header, 7, Src::Imm(0xFFFF));
+    if fragment {
+        for c in 0..4 {
+            e.mov_all(eu::SIMD8, COLOUR + c, 0, Src::Imm(0));
+        }
+    } else {
+        e.mov_all(eu::SIMD8, r.header, 0, Src::Imm(0));
+        e.mov_all(eu::SIMD1, r.header, 5, Src::Imm(out.offset & !1023));
+        e.mov_all(eu::SIMD1, r.header, 7, Src::Imm(0xFFFF));
+    }
     // global id = group * size + local
-    for axis in 0..3 {
+    for axis in 0..if fragment { 0 } else { 3 } {
         let id = r.id + axis * w;
         e.op(
             eu::MOV,
@@ -467,6 +490,13 @@ fn attempt(
         };
 
         match i.op {
+            Op::Input => {
+                let (location, component) = (i.imm / 4, i.imm % 4);
+                let plane = PLANES + 2 * location + component / 2;
+                e.code
+                    .push(eu::pln(dst, plane, (component % 2) * 4, BARYCENTRICS));
+            }
+            Op::Output => e.op(eu::MOV, 0, COLOUR + i.imm, a, Src::None),
             Op::Id => {
                 let src = match i.imm {
                     0..=2 => Src::Grf(r.id + i.imm * w),
@@ -617,6 +647,9 @@ fn attempt(
     }
 
     if let Some(victim) = new_victim {
+        if fragment {
+            return Err(Failure::Error(Error::TooLarge));
+        }
         if (spills.count + 1) * w * 32 > SCRATCH_BYTES {
             return Err(Failure::Error(Error::TooLarge));
         }
@@ -665,6 +698,10 @@ fn attempt(
         e.code[at] = o;
     }
 
+    if fragment {
+        e.code.push(eu::rt_write8_eot());
+        return Ok(e.code.into_iter().flatten().collect());
+    }
     if !p.has_writes() {
         // store the last value
         let value = e.operand(count - 1, 0);
@@ -690,6 +727,13 @@ pub fn compile_limited(
     registers: Option<u32>,
 ) -> Result<Vec<u32>, Error> {
     let last_use = analyse(p).ok_or(Error::Invalid)?;
+    let foreign = p.inst.iter().any(|i| match p.stage {
+        Stage::Compute => matches!(i.op, Op::Input | Op::Output),
+        Stage::Fragment => matches!(i.op, Op::Id | Op::Barrier | Op::Fence),
+    });
+    if foreign || p.inst.iter().any(|i| i.op == Op::Output && i.imm >= 4) {
+        return Err(Error::Invalid);
+    }
     if !p.has_writes() && buffers[1].dwords == 0 {
         return Err(Error::Invalid);
     }
