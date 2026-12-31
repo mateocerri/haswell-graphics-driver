@@ -233,6 +233,12 @@ pub const UNTYPED_READ: u32 = 1;
 pub const UNTYPED_ATOMIC: u32 = 2;
 pub const UNTYPED_WRITE: u32 = 9;
 
+/// A data port descriptor moving the first `channels` of four dwords at each
+/// address, not one: bits 8 to 11 leave channels out.
+pub fn with_channels(descriptor: u32, channels: u32) -> u32 {
+    (descriptor & !0xF00) | (((0xF << channels) & 0xF) << 8)
+}
+
 /// Descriptor of a data port message for one dword per channel. `mlen` and
 /// `rlen` count registers; `aop` is the atomic operation.
 pub fn untyped_descriptor(kind: u32, simd: u32, bti: u32, mlen: u32, rlen: u32, aop: u32) -> u32 {

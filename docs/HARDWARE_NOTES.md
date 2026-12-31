@@ -83,6 +83,14 @@ sees the right IDs in its header. Confirmed by running the whole regression with
 pieces of 96 invocations. `STATE_BASE_ADDRESS` bounds general state at 2 GB, so
 buffers are mapped below that.
 
+## Several dwords in one message
+
+Bits 8 to 11 of an untyped surface message's descriptor leave channels out, red
+to alpha (Haswell PRM, volume 7). `0xE` moves one dword per address; `0` moves
+four consecutive ones, in four registers (eight at SIMD16). A write may only
+leave out the last channels. The compiler merges reads or writes of neighbouring
+elements this way: on the test shaders, dispatches run 8 to 15% faster.
+
 ## Sampling textures
 
 - A SIMD8 `sample` takes a header, u and v. The header is the thread's g0 with

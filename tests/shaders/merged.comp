@@ -1,0 +1,31 @@
+#version 450
+#ifndef SIZE
+#define SIZE 64
+#endif
+layout(local_size_x = SIZE) in;
+
+struct Item { uvec4 a; uvec2 b; uint c; uint d; };
+layout(set = 0, binding = 0) readonly buffer In { uvec4 i[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { Item o[]; };
+
+shared uvec4 passed[SIZE];
+
+/* Reads and writes of neighbouring dwords, which the compiler merges into one
+ * message: whole vectors, parts of them, the last dwords of the buffer, and
+ * shared memory. */
+void main()
+{
+    uint id = gl_GlobalInvocationID.x, l = gl_LocalInvocationIndex;
+    uvec4 v = i[id & 63u];
+    uvec3 t = i[(id * 5u) & 63u].yzw;
+    uvec2 last = i[63].zw;
+
+    passed[l] = v.wzyx;
+    barrier();
+    uvec4 next = passed[(l + 1u) % uint(SIZE)];
+
+    o[id].a = v + next;
+    o[id].b = last ^ t.xy;
+    o[id].c = t.z + next.x;
+    o[id].d = i[(id + 9u) & 63u].x;
+}

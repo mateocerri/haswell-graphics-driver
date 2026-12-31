@@ -348,6 +348,30 @@ fn vectors_wide(input: &[u32], at: u32) -> u32 {
     vectors_reference(input, at, 1024)
 }
 
+/// merged.comp: eight dwords an invocation
+fn merged_reference(input: &[u32], at: u32, size: u32) -> u32 {
+    let (id, field) = (at / 8, at % 8);
+    let element = |k: u32, c: u32| input[((k & 63) * 4 + c) as usize];
+    // the neighbour's vector, its components reversed
+    let other = id / size * size + (id % size + 1) % size;
+    let next = |c: u32| element(other, 3 - c);
+    let t = |c: u32| element(id.wrapping_mul(5), 1 + c);
+    match field {
+        0..4 => element(id, field).wrapping_add(next(field)),
+        4 | 5 => element(63, field - 2) ^ t(field - 4),
+        6 => t(2).wrapping_add(next(0)),
+        _ => element(id + 9, 0),
+    }
+}
+
+fn merged(input: &[u32], at: u32) -> u32 {
+    merged_reference(input, at, 64)
+}
+
+fn merged_wide(input: &[u32], at: u32) -> u32 {
+    merged_reference(input, at, 1024)
+}
+
 /// calls.comp
 fn calls_pairs(n: u32) -> u32 {
     let mut count = 0u32;
@@ -735,6 +759,18 @@ struct Test {
 }
 
 const TESTS: &[Test] = &[
+    Test {
+        name: "merged",
+        reference: merged,
+        groups: [16, 1, 1],
+        values: 8192,
+    },
+    Test {
+        name: "merged_wide",
+        reference: merged_wide,
+        groups: [1, 1, 1],
+        values: 8192,
+    },
     Test {
         name: "bits",
         reference: bits,

@@ -31,9 +31,9 @@ size, so this shows movement, not how much work is left.
 | Phase 7: OpenGL | 0 / 8 | `..........` |
 | Phase 8: DirectX 12, levels 11_0 and 11_1 | 0 / 6 | `..........` |
 | Phase 9: feature levels 12_0 to 12_2 | 0 / 2 | `..........` |
-| Phase 10: performance, compiler | 0 / 11 | `..........` |
+| Phase 10: performance, compiler | 1 / 11 | `..........` |
 | Phase 11: performance, driver and 3D | 1 / 6 | `#.........` |
-| **All** | 19 / 108 | `#.........` |
+| **All** | 20 / 108 | `#.........` |
 <!-- progress:end -->
 
 ## Overview
@@ -235,7 +235,7 @@ algorithms.
 - [ ] S: remove the copies the front end makes, and multiply 16-bit values in one instruction
 - [ ] L: register allocation by live ranges, spilling only across the range that needs it
 - [ ] M: SIMD16 whenever the registers allow, not only for large workgroups
-- [ ] M: read and write up to four dwords per message, merging neighbouring accesses
+- [x] M: read and write up to four dwords per message, merging neighbouring accesses
 - [ ] M: emit compact 8-byte instructions
 - [ ] L: instruction scheduling around the latency of messages and maths
 

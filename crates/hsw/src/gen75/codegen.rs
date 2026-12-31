@@ -94,11 +94,12 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(simd: u32, header: u32) -> Layout {
+    /// `written` is the most dwords one message writes.
+    fn new(simd: u32, header: u32, written: u32) -> Layout {
         let w = simd / 8;
         let address = header + 1;
         let data = address + w;
-        let id = data + 2 * w;
+        let id = data + written.max(2) * w;
         let load_header = id + 3 * w + (w - 1); // so LOAD_ADDRESS is aligned
         let load_address = load_header + 1;
         let tmp = load_address + w;
@@ -120,6 +121,94 @@ impl Layout {
             spill: [0; 4],
         }
     }
+}
+
+/// Loads or writes of consecutive dwords that one message serves.
+#[derive(Clone, Copy)]
+struct Member {
+    /// Which of the group this instruction is, and how many there are.
+    at: u32,
+    of: u32,
+}
+
+/// The value an element index is counted from, if it is not constant, and how
+/// far from it.
+fn base_and_offset(p: &Program, v: u32) -> (Option<u32>, u32) {
+    let i = p.inst[v as usize];
+    let constant = |v: u32| {
+        let i = p.inst[v as usize];
+        (i.op == Op::Const).then_some(i.imm)
+    };
+    match (i.op, constant(i.a), constant(i.b)) {
+        (Op::Const, ..) => (None, i.imm),
+        (Op::Add, _, Some(c)) => {
+            let (base, offset) = base_and_offset(p, i.a);
+            (base, offset.wrapping_add(c))
+        }
+        (Op::Add, Some(c), _) => {
+            let (base, offset) = base_and_offset(p, i.b);
+            (base, offset.wrapping_add(c))
+        }
+        _ => (Some(v), 0),
+    }
+}
+
+/// Whether an instruction between two members leaves them able to share a
+/// message: it touches no memory, changes no variable and is in the same block.
+fn harmless(op: Op) -> bool {
+    !matches!(
+        op,
+        Op::Load
+            | Op::Write
+            | Op::Atomic
+            | Op::Cmpxchg
+            | Op::Store
+            | Op::If
+            | Op::Else
+            | Op::Endif
+            | Op::Loop
+            | Op::BreakIf
+            | Op::Endloop
+            | Op::Barrier
+            | Op::Fence
+    )
+}
+
+/// The accesses that can be merged, by instruction: up to four reads, or four
+/// writes, of one buffer at consecutive elements.
+fn groups(p: &Program, buffers: &Buffers) -> Vec<Option<Member>> {
+    let mut out: Vec<Option<Member>> = vec![None; p.inst.len()];
+    for (n, first) in p.inst.iter().enumerate() {
+        if !matches!(first.op, Op::Load | Op::Write) || out[n].is_some() {
+            continue;
+        }
+        let slot = first.imm as usize;
+        let dwords = if slot == ir::SHARED_BUFFER {
+            p.shared
+        } else {
+            buffers[slot].dwords
+        };
+        let (base, offset) = base_and_offset(p, first.a);
+        let mut members = vec![n];
+        for (m, i) in p.inst.iter().enumerate().skip(n + 1) {
+            if members.len() as u32 == dwords.min(4) {
+                break;
+            }
+            let next = offset.wrapping_add(members.len() as u32);
+            if i.op == first.op && i.imm == first.imm && base_and_offset(p, i.a) == (base, next) {
+                members.push(m);
+            } else if !harmless(i.op) {
+                break;
+            }
+        }
+        if members.len() > 1 {
+            let of = members.len() as u32;
+            for (at, &m) in members.iter().enumerate() {
+                out[m] = Some(Member { at: at as u32, of });
+            }
+        }
+    }
+    out
 }
 
 /// What one attempt carries over to the next.
@@ -183,6 +272,17 @@ impl Emitter<'_> {
         }
     }
 
+    /// As `address`, for a message of several dwords: an index too high is
+    /// brought down, never wrapped, so that the last dword stays inside.
+    fn clamp(&mut self, dst: u32, index: Src, b: Buffer) {
+        self.op(eu::CMP, eu::cond(eu::LESS), dst, index, Src::Imm(b.dwords));
+        self.op(eu::SEL, eu::PREDICATED, dst, index, Src::Imm(b.dwords - 1));
+        self.op(eu::SHL, 0, dst, Src::Grf(dst), Src::Imm(2));
+        if b.offset & 1023 != 0 {
+            self.op(eu::ADD, 0, dst, Src::Grf(dst), Src::Imm(b.offset & 1023));
+        }
+    }
+
     /// A read, write or atomic on a buffer or on shared memory. `dst` is 0 if
     /// nothing is returned; `operands` are the index, value and comparand.
     fn memory_access(
@@ -192,7 +292,7 @@ impl Emitter<'_> {
         shared: bool,
         dst: u32,
         [index, value, compare]: [Src; 3],
-        atomic_op: u32,
+        [atomic_op, channels]: [u32; 2],
     ) {
         let r = self.r;
         let simd = r.w * 8;
@@ -212,7 +312,20 @@ impl Emitter<'_> {
             }
             self.mov_all(eu::SIMD1, header, 5, Src::Imm(buffer.offset & !1023));
         }
-        self.address(at, index, buffer);
+        // the clamp keeps all the dwords of the message inside the buffer
+        let clamped = if channels > 1 {
+            Buffer {
+                dwords: buffer.dwords - (channels - 1),
+                ..buffer
+            }
+        } else {
+            buffer
+        };
+        if channels > 1 {
+            self.clamp(at, index, clamped);
+        } else {
+            self.address(at, index, buffer);
+        }
         if !read {
             if atomic_op == aop::CMPXCHG {
                 self.op(eu::MOV, 0, r.data, compare, Src::None);
@@ -226,15 +339,37 @@ impl Emitter<'_> {
         } else {
             eu::BTI_STATELESS
         };
+        // the other dwords of a merged write are in place already
+        if !read && channels > 1 {
+            data = channels;
+        }
         let mlen = u32::from(!shared) + r.w + data * r.w;
-        let rlen = if dst != 0 { r.w } else { 0 };
-        let descriptor = eu::untyped_descriptor(kind, simd, bti, mlen, rlen, atomic_op);
+        let rlen = if dst != 0 { channels * r.w } else { 0 };
+        let mut descriptor = eu::untyped_descriptor(kind, simd, bti, mlen, rlen, atomic_op);
+        if channels > 1 {
+            descriptor = eu::with_channels(descriptor, channels);
+        }
         self.code.push(eu::data_port(
             simd,
             dst,
             if shared { at } else { header },
             descriptor,
         ));
+    }
+
+    /// Sends the merged write whose address and data are in place.
+    fn send_write(&mut self, shared: bool, channels: u32) {
+        let r = self.r;
+        let simd = r.w * 8;
+        let (from, bti) = if shared {
+            (r.address, eu::BTI_SHARED)
+        } else {
+            (r.header, eu::BTI_STATELESS)
+        };
+        let mlen = u32::from(!shared) + r.w + channels * r.w;
+        let descriptor = eu::untyped_descriptor(eu::UNTYPED_WRITE, simd, bti, mlen, 0, 0);
+        let descriptor = eu::with_channels(descriptor, channels);
+        self.code.push(eu::data_port(simd, 0, from, descriptor));
     }
 
     /// The source for value `v`, loading it first if it is a constant or lives in
@@ -391,7 +526,12 @@ fn attempt(
         Stage::Vertex => 1 + locations(Op::Input, 0),
         Stage::Compute => LOCAL + 3 * (simd / 8),
     };
-    let mut r = Layout::new(simd, payload);
+    let merged = groups(p, buffers);
+    let longest = |op: Op| {
+        let of = p.inst.iter().zip(&merged).filter(|(i, _)| i.op == op);
+        of.filter_map(|(_, m)| m.map(|m| m.of)).max().unwrap_or(0)
+    };
+    let mut r = Layout::new(simd, payload, longest(Op::Write));
     if fragment {
         r.last = COLOUR - 1;
     } else if vertex {
@@ -402,6 +542,14 @@ fn attempt(
     let samples = p.inst.iter().any(|i| i.op == Op::Sample);
     let message = if samples {
         r.last -= 7;
+        r.last + 1
+    } else {
+        0
+    };
+    // where a merged read's dwords arrive
+    let read = longest(Op::Load);
+    let area = if read > 0 {
+        r.last -= read * w;
         r.last + 1
     } else {
         0
@@ -691,7 +839,37 @@ fn attempt(
                     Op::Atomic => i.imm >> 8,
                     _ => 0,
                 };
-                e.memory_access(kind, buffer, shared, dst, [a, b, c], atomic_op);
+                match merged[n] {
+                    None => {
+                        e.memory_access(kind, buffer, shared, dst, [a, b, c], [atomic_op, 1]);
+                    }
+                    Some(Member { at, of }) if i.op == Op::Load => {
+                        // the first asks for all of them
+                        if at == 0 {
+                            e.memory_access(kind, buffer, shared, area, [a, b, c], [0, of]);
+                        }
+                        e.op(eu::MOV, 0, dst, Src::Grf(area + at * w), Src::None);
+                    }
+                    Some(Member { at, of }) => {
+                        // each puts its value in the payload, after the
+                        // address the first one computes
+                        if at == 0 {
+                            let to = if shared { r.address } else { r.header };
+                            if !shared {
+                                e.mov_all(eu::SIMD1, to, 5, Src::Imm(buffer.offset & !1023));
+                            }
+                            let short = Buffer {
+                                dwords: buffer.dwords - (of - 1),
+                                ..buffer
+                            };
+                            e.clamp(r.address, a, short);
+                        }
+                        e.op(eu::MOV, 0, r.data + at * w, b, Src::None);
+                        if at + 1 == of {
+                            e.send_write(shared, of);
+                        }
+                    }
+                }
             }
             Op::Barrier | Op::Fence => {
                 // both take a header: r0.2, of which the barrier id is kept
@@ -877,5 +1055,40 @@ pub fn compile_limited(
             Err(Failure::Error(error)) => return Err(error),
             Err(Failure::Again) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    /// How many messages a program that copies `n` dwords takes.
+    fn sends(n: u32, stride: u32) -> usize {
+        let mut p = Program::default();
+        let mut values = Vec::new();
+        for k in 0..n {
+            let at = p.emit(Op::Const, 0, 0, 0, k * stride);
+            values.push(p.emit(Op::Load, at, 0, 0, 0));
+        }
+        for (k, value) in values.into_iter().enumerate() {
+            let at = p.emit(Op::Const, 0, 0, 0, k as u32 * stride);
+            p.emit(Op::Write, at, value, 0, 1);
+        }
+        let buffers = [Buffer {
+            offset: 0,
+            dwords: 64,
+        }; ir::BUFFERS];
+        let kernel = compile(&p, &buffers).expect("compiles");
+        kernel.chunks(4).filter(|i| i[0] & 0x7F == 0x31).count()
+    }
+
+    #[test]
+    fn neighbours_share_a_message() {
+        // the last message ends the thread
+        assert_eq!(sends(1, 1), 3);
+        assert_eq!(sends(4, 1), 3);
+        assert_eq!(sends(6, 1), 5);
+        // apart, each needs its own
+        assert_eq!(sends(4, 2), 9);
     }
 }
