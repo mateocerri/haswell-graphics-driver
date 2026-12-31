@@ -1,0 +1,19 @@
+# Git hooks. Install once with: pwsh -File tools\setup-hooks.ps1
+lefthook: third_party/lefthook/lefthook.exe
+
+pre-commit:
+  jobs:
+    - name: private-files-and-secrets
+      run: pwsh -NoProfile -File tools/check-files.ps1
+    - name: roadmap-progress
+      run: pwsh -NoProfile -File tools/progress.ps1 -Check
+
+commit-msg:
+  jobs:
+    - name: message-format
+      run: pwsh -NoProfile -File tools/check-message.ps1 "{1}"
+
+pre-push:
+  jobs:
+    - name: build-and-offline-tests
+      run: cmd /c build.cmd

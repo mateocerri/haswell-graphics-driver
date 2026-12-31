@@ -11,20 +11,43 @@ planned properly.
 Sizes are relative: **S** a sitting, **M** several, **L** a subsystem, **XL** a
 project of its own.
 
+## Where we are
+
+**Current focus:** finishing M1.1 (`switch`, matrices, local arrays).
+
+Counted from the checkboxes below by `tools\progress.ps1`. Items differ a lot in
+size, so this shows movement, not how much work is left.
+
+<!-- progress:begin -->
+| Phase | Items done | |
+|---|---|---|
+| Phase 0: bring-up | 6 / 6 | `##########` |
+| Phase 1: shader compiler | 6 / 22 | `##........` |
+| Phase 2: driver foundations | 0 / 9 | `..........` |
+| Phase 3: 3D pipeline | 0 / 21 | `..........` |
+| Phase 4: on screen | 0 / 4 | `..........` |
+| Phase 5: Vulkan 1.0 | 0 / 7 | `..........` |
+| Phase 6: Vulkan 1.1 and 1.2 | 0 / 3 | `..........` |
+| Phase 7: OpenGL | 0 / 8 | `..........` |
+| Phase 8: DirectX 12, levels 11_0 and 11_1 | 0 / 6 | `..........` |
+| Phase 9: feature levels 12_0 to 12_2 | 0 / 2 | `..........` |
+| **All** | 12 / 88 | `#.........` |
+<!-- progress:end -->
+
 ## Overview
 
-| Phase | Name | Ends when | State |
-|---|---|---|---|
-| 0 | Bring-up | Our own commands, triangle and compute kernel run | Done |
-| 1 | Shader compiler | Real-world compute shaders build and run | In progress |
-| 2 | Driver foundations | Memory, submission and errors behave like a driver | Next |
-| 3 | 3D pipeline | Textured, depth-tested 3D scenes render | |
-| 4 | On screen | A program shows frames in a window | |
-| 5 | Vulkan 1.0 | Chosen conformance groups pass; simple games or demos run | |
-| 6 | Vulkan 1.1 and 1.2 | Version reported honestly | |
-| 7 | OpenGL 3.3 to 4.6 | Each version passes its tests in turn | |
-| 8 | DirectX 12 11_0 and 11_1 | D3D12 samples run on our driver | |
-| 9 | Feature levels 12_0 to 12_2 | Each emulated feature passes its tests | |
+| Phase | Name | Ends when |
+|---|---|---|
+| 0 | Bring-up | Our own commands, triangle and compute kernel run |
+| 1 | Shader compiler | Real-world compute shaders build and run |
+| 2 | Driver foundations | Memory, submission and errors behave like a driver |
+| 3 | 3D pipeline | Textured, depth-tested 3D scenes render |
+| 4 | On screen | A program shows frames in a window |
+| 5 | Vulkan 1.0 | Chosen conformance groups pass; simple games or demos run |
+| 6 | Vulkan 1.1 and 1.2 | Version reported honestly |
+| 7 | OpenGL 3.3 to 4.6 | Each version passes its tests in turn |
+| 8 | DirectX 12 11_0 and 11_1 | D3D12 samples run on our driver |
+| 9 | Feature levels 12_0 to 12_2 | Each emulated feature passes its tests |
 
 Phases 1 to 4 are shared by all three APIs. Phases 7 and 8 can start once 5 is
 stable, in either order.
@@ -140,10 +163,16 @@ The largest shared piece. Each step starts by capturing what Intel's driver send
 
 ## Phase 7: OpenGL
 
+Intel's driver stops at 4.3 on this chip. None of that carries over: a program that
+loads our driver does not use theirs, so every version is built here.
+
+
 - [ ] **spike** S: how applications load us (an `opengl32.dll` beside the program, or a registered ICD)
 - [ ] L: GLSL front end (compile to SPIR-V with glslang)
 - [ ] XL: OpenGL state machine and objects on top of the shared core
-- [ ] L: 3.3, then 4.3, 4.4, 4.5 (direct state access) and 4.6 (SPIR-V shaders)
+- [ ] L: 3.3, the first version programs commonly ask for
+- [ ] L: 4.3, the level of Intel's own driver
+- [ ] L: 4.4, 4.5 (direct state access) and 4.6 (SPIR-V shaders), beyond what Intel offers here
 - [ ] S: `GL_ARB_shading_language_include`
 - [ ] M: bindless textures and parallel shader compile
 
@@ -184,7 +213,7 @@ of these to be slow.
 - [ ] Every GPU feature has a test that compares against a CPU result
 - [ ] Offline tests in continuous integration (no GPU there)
 - [ ] Performance numbers kept per release
-- [ ] Contributor guide: how captures work, and why they must never be shared
+- [x] Contributor guide: how captures work, and why they must never be shared
 - [ ] First public release once phase 1 is complete and the build works from a fresh clone
 
 ## Main risks

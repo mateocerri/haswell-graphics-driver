@@ -1,0 +1,38 @@
+# Testing
+
+## Without a GPU
+
+`.\build.cmd` builds and runs these; so does CI.
+
+| Test | Checks |
+|---|---|
+| `eu_test` | instruction encodings against words captured from Intel's driver |
+| `compiler_test N` | random programs compile |
+| `spirv_test` | shaders translate, compile, and the interpreter matches reference code |
+
+## On the GPU
+
+Only on tested hardware, and only through the guard:
+
+```
+pwsh -File tools\run-safe.ps1 build\spirv_test.exe --submit
+```
+
+| Command | Checks | Run after changes to |
+|---|---|---|
+| `spirv_test.exe --submit [name]` | each shader against the CPU | compiler, compute |
+| `compiler_test.exe 1000 SEED --submit` | random programs, GPU against interpreter | code generator |
+| the same with `--wide` | SIMD16 | code generator |
+| the same with `--spill` | scratch memory | code generator |
+| `vulkan_test.exe --submit third_party\build-loader\loader\vulkan-1.dll` | the driver through the loader, with out-of-bounds checks | driver |
+| `math_test.exe --submit` | float precision | maths |
+| `compute.exe 8192 --submit` | a large dispatch | compute |
+| `draw.exe triangle --submit` | pixel-exact coverage | renderer |
+
+`tools\build-loader.cmd` builds the Khronos loader once.
+
+## The guard
+
+`run-safe.ps1` leaves a marker in `captures\` while a program runs. A failure, a
+timeout or a display reset leaves it there, and further runs are refused. Find the
+cause, then `pwsh -File tools\run-safe.ps1 -Reset`.

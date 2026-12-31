@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - name: No private files or secrets
+        shell: pwsh
+        run: ./tools/check-files.ps1 -All
+      - name: Roadmap progress table is current
+        shell: pwsh
+        run: ./tools/progress.ps1 -Check
+
+  build:
+    # There is no Haswell GPU here: this builds everything and runs the offline tests.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch dependencies
+        shell: pwsh
+        run: ./tools/fetch-deps.ps1
+      - name: Build and test
+        shell: cmd
+        run: .\build.cmd

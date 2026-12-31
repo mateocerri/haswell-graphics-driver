@@ -1,0 +1,21 @@
+# Changelog
+
+Not released yet.
+
+## Unreleased
+
+### Shader compiler
+- SPIR-V compute shaders: integer and float maths, division and built-ins
+- Control flow with `continue`, early return and inlined functions
+- Vectors, structs, arrays, shared memory, barriers, atomics
+- SIMD8 and SIMD16; register spilling to scratch memory
+
+### Driver
+- Vulkan 1.0 compute driver, loadable through the Khronos loader
+
+### Hardware
+- Own command submission through D3DKMT
+- Flat triangles with our own pipeline state
+
+### Project
+- Roadmap with progress tracking, git hooks, CI and draft releases

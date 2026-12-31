@@ -12,28 +12,14 @@ today:
 - drawing flat-coloured 2D triangles into an image, with its own pipeline state,
   vertices and pixel shader
 - running compute shaders
-- compiling a small integer and float intermediate representation, with branches and loops, to Haswell machine code,
-  checked on the GPU against a CPU interpreter
-- translating a subset of SPIR-V compute shaders, written in GLSL, and running them
-  on the GPU
-- the start of a Vulkan driver: ordinary compute programs run on it, with up to
-  64 storage buffers, push constants, workgroups of up to 1024 invocations and 3D
-  dispatches. It is not conformant and reports Vulkan 1.0. It works both loaded directly and
+- compiling SPIR-V compute shaders, written in GLSL, to Haswell machine code and
+  running them: maths, control flow and functions, vectors and structs, shared
+  memory, barriers and atomics, with every result checked against the CPU. Matrices,
+  images and `switch` are missing
+- the start of a Vulkan driver: compute programs run on it, with up to 64 storage
+  buffers, push constants, workgroups of up to 1024 invocations and 3D dispatches.
+  It is not conformant and reports Vulkan 1.0. It works both loaded directly and
   through the Khronos loader
-
-Above 512 invocations the compiler runs 16 per thread, which leaves room for about
-half as many live values, so a large shader may fail to build.
-
-Shaders have integer and float division and the common math built-ins; the float
-functions were measured within Vulkan's precision limits on this GPU
-(`build\math_test.exe`).
-
-Shared memory, barriers and atomics work too.
-
-Functions (inlined), continue and early return, vectors, structs and arrays in buffers and shared memory work, and values that
-do not fit the registers are spilled to scratch memory.
-
-Not supported in shaders yet: matrices, images and switch.
 
 ## Goal
 
@@ -42,7 +28,9 @@ Features the chip lacks are to be emulated, on the GPU where possible and on the
 CPU otherwise. Expect the heavier ones to be slow. Mesa is a reference, not a
 dependency.
 
-The plan, in phases and milestones, is in [docs/ROADMAP.md](docs/ROADMAP.md).
+Progress and plan: [docs/ROADMAP.md](docs/ROADMAP.md). Also: [architecture](docs/ARCHITECTURE.md),
+[testing](docs/TESTING.md), [hardware notes](docs/HARDWARE_NOTES.md),
+[contributing](CONTRIBUTING.md), [changelog](CHANGELOG.md).
 
 Versions are built up in order:
 
