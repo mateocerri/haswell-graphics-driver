@@ -4,7 +4,7 @@
 
 #include "../../compiler/ir.h"
 
-#define GEN75_KERNEL_DWORDS ((IR_MAX + 16) * 4)
+#define GEN75_KERNEL_DWORDS ((IR_MAX * 6 + 16) * 4)
 
 /* out_offset is the output buffer relative to the general state base, 1 KB
  * aligned. Returns 0, or 1 if the program is empty or malformed. */

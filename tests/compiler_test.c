@@ -15,20 +15,57 @@ static uint32_t rnd(void)       /* xorshift32: same sequence everywhere */
     return state;
 }
 
+/* A float constant: usually a modest number, sometimes any bit pattern. */
+static uint32_t float_bits(void)
+{
+    if (rnd() % 8 == 0) return rnd();
+    return ir_from_float((float)(int)(rnd() % 2001 - 1000) / 16.0f);
+}
+
+/* A random earlier value of the wanted kind, favouring recent ones so that
+ * chains stay long. There is always one of each. */
+static int pick(const int *is_float, int count, int want)
+{
+    int i = rnd() % 2 ? count - 1 - (int)(rnd() % (count < 4 ? count : 4)) : (int)(rnd() % count);
+    while (is_float[i] != want) i = (i + count - 1) % count;
+    return i;
+}
+
+/* Values are typed here so that float bit patterns, whose NaN payloads may
+ * differ between CPU and GPU, never feed integer operations. */
 static void generate(ir_program *p)
 {
+    int is_float[IR_MAX] = { 0 };
     p->count = 0;
     ir_emit(p, IR_ID, 0, 0, 0);
     ir_emit(p, IR_CONST, 0, 0, rnd());
-    int length = 3 + rnd() % (IR_MAX - 3);
+    int f = ir_emit(p, IR_U2F, 0, 0, 0);
+    is_float[f] = 1;
+
+    int length = 4 + rnd() % (IR_MAX - 4);
     while (p->count < length) {
-        ir_op op = rnd() % 8 == 0 ? IR_CONST : (ir_op)(IR_ADD + rnd() % 6);
-        /* favour recent values so chains stay long */
-        int a = p->count - 1 - rnd() % (p->count < 4 ? p->count : 4);
-        int b = rnd() % p->count;
-        ir_emit(p, op, a, b, rnd());
+        int n = p->count;
+        ir_op op = (ir_op)(IR_CONST + rnd() % (IR_U2F - IR_CONST + 1));
+        int a = 0, b = 0, c = 0, result = 0;
+        uint32_t imm = 0;
+        if (op == IR_CONST) {
+            result = rnd() % 2;
+            imm = result ? float_bits() : rnd() % 2 ? rnd() : rnd() % 64;
+        } else if (op == IR_FADD || op == IR_FMUL) {
+            a = pick(is_float, n, 1); b = pick(is_float, n, 1); result = 1;
+        } else if (op == IR_U2F) {
+            a = pick(is_float, n, 0); result = 1;
+        } else if (op == IR_SELECT) {
+            result = rnd() % 2;
+            a = pick(is_float, n, result); b = pick(is_float, n, result); c = pick(is_float, n, 0);
+        } else {
+            a = pick(is_float, n, 0); b = pick(is_float, n, 0);
+        }
+        is_float[ir_emit3(p, op, a, b, c, imm)] = result;
     }
 }
+
+static int is_nan(uint32_t v) { return (v & 0x7F800000u) == 0x7F800000u && (v & 0x007FFFFFu); }
 
 int main(int argc, char **argv)
 {
@@ -56,13 +93,16 @@ int main(int argc, char **argv)
         }
         memset(c.out, 0, GROUPS * GEN75_LOCAL_SIZE * 4);
         if (gen75_dispatch(&c, GROUPS, &p)) return 1;       /* stop at the first GPU error */
-        for (uint32_t id = 0; id < GROUPS * GEN75_LOCAL_SIZE; id++)
-            if (c.out[id] != ir_eval(&p, id)) {
-                printf("seed %u (%d instructions): id %u gave %08X, expected %08X\n",
-                       seed, p.count, id, c.out[id], ir_eval(&p, id));
+        for (uint32_t id = 0; id < GROUPS * GEN75_LOCAL_SIZE; id++) {
+            uint32_t want = ir_eval(&p, id);
+            if (c.out[id] != want && !(is_nan(c.out[id]) && is_nan(want))) {
+                if (failed < 10)
+                    printf("seed %u (%d instructions): id %u gave %08X, expected %08X\n",
+                           seed, p.count, id, c.out[id], want);
                 failed++;
                 break;
             }
+        }
     }
     printf("%d programs %s, %d failed\n", programs, submit ? "run on the GPU" : "compiled only", failed);
     return failed != 0;

@@ -1,10 +1,15 @@
-/* Gen7.5 execution unit instruction encoding: align1, direct addressing, UD
- * operands, only what is used so far. Each instruction is 128 bits. */
+/* Gen7.5 execution unit instruction encoding: align1, direct addressing,
+ * only what is used so far. Each instruction is 128 bits. */
 #ifndef HSW_GEN75_EU_H
 #define HSW_GEN75_EU_H
 
 #include <stdint.h>
 
+enum { EU_UD = 0, EU_F = 7 };                           /* operand types */
+enum { EU_EQUAL = 1, EU_NOT_EQUAL = 2, EU_LESS = 5 };   /* comparisons */
+#define EU_COND(c) ((uint32_t)(c) << 24)                /* sets flag f0.0 */
+#define EU_PREDICATED (1u << 16)                        /* uses flag f0.0 */
+enum { EU_SEL = 0x02, EU_CMP = 0x10, EU_MUL = 0x41 };
 enum { EU_MOV = 0x01, EU_AND = 0x05, EU_OR = 0x06, EU_XOR = 0x07, EU_SHR = 0x08, EU_SHL = 0x09, EU_ADD = 0x40 };
 enum { EU_SIMD1 = 0, EU_SIMD8 = 3, EU_SIMD16 = 4 };     /* log2 of the width */
 #define EU_ALL_CHANNELS 0x200u                          /* ignore the dispatch mask */
@@ -26,14 +31,24 @@ static inline uint32_t eu_region(eu_src s)
     return s.byte | (s.reg << 5) | (s.scalar ? 0 : (4u << 21) | (3u << 18) | (1u << 16));
 }
 
-/* op(width) g<dst>.<dst_dword><1> a [b]. flags: 0 or EU_ALL_CHANNELS. */
-static inline void eu_alu(uint32_t o[4], unsigned op, unsigned width, unsigned flags,
-                          unsigned dst, unsigned dst_dword, eu_src a, eu_src b)
+/* op(width) g<dst>.<dst_dword><1> a [b]. flags: EU_ALL_CHANNELS, EU_COND(),
+ * EU_PREDICATED. Both sources have the same type. */
+static inline void eu_alu_typed(uint32_t o[4], unsigned op, unsigned width, uint32_t flags,
+                                unsigned dst_type, unsigned src_type,
+                                unsigned dst, unsigned dst_dword, eu_src a, eu_src b)
 {
     o[0] = op | flags | (width << 21);
-    o[1] = 1u | (a.file << 5) | (b.file << 10) | ((dst_dword * 4) << 16) | (dst << 21) | (1u << 29);
+    o[1] = 1u | (dst_type << 2) | (a.file << 5) | (src_type << 7) | (b.file << 10)
+         | (b.file ? src_type << 12 : 0) | ((dst_dword * 4) << 16) | (dst << 21) | (1u << 29);
     o[2] = a.file == 3 ? 0 : eu_region(a);
     o[3] = a.file == 3 ? a.imm : b.file == 3 ? b.imm : b.file ? eu_region(b) : 0;
+}
+
+/* The same with unsigned integer operands. */
+static inline void eu_alu(uint32_t o[4], unsigned op, unsigned width, uint32_t flags,
+                          unsigned dst, unsigned dst_dword, eu_src a, eu_src b)
+{
+    eu_alu_typed(o, op, width, flags, EU_UD, EU_UD, dst, dst_dword, a, b);
 }
 
 /* The message instructions below are copied from what Intel's compiler emits;
