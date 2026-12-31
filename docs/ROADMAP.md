@@ -289,9 +289,29 @@ Vulkan.
       process or the desktop with it
 - [ ] M: a list of programs known to work, run again before each release
 - [ ] S: a way to turn the driver off that works when programs on it do not start
+- [ ] L: full system install, opt-in and at the user's risk, with a recovery path
+      that works from safe mode
+- [ ] **spike** M: whether a system-wide driver can hand `dwm.exe` to Intel's, so
+      that the desktop does not depend on ours
 - [ ] **spike** M: what OpenGL and Direct3D allow per program without touching
       Intel's registration
 
+## Extensions beyond OpenGL 4.6
+
+What 4.6 already includes is covered by the version phases. These are extra, in
+the order programs are likely to miss them.
+
+- [ ] M: WGL context creation, pixel formats and swap control (with windows)
+- [ ] M: `EXT_texture_compression_s3tc`
+- [ ] M: `ARB_shading_language_include`, `ARB_parallel_shader_compile`
+- [ ] M: `KHR_shader_subgroup`, `ARB_shader_viewport_layer_array`, `ARB_shader_clock`
+- [ ] L: `ARB_bindless_texture`, `ARB_gpu_shader_int64`
+- [ ] L: `EXT_memory_object` and `EXT_semaphore` for Windows, to share with Vulkan
+- [ ] L: `KHR_blend_equation_advanced`, `ARB_fragment_shader_interlock`
+- [ ] XL: sparse textures, conservative rasterisation, mesh shaders (emulated)
+- [ ] **spike** M: `NV_DX_interop2`, sharing with a Direct3D that is not ours
+
+---
 ## Our own OpenGL extensions
 
 After 4.6, and as extensions under our own prefix: the version number is
