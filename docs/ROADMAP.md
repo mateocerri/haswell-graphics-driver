@@ -264,6 +264,22 @@ compared with the same algorithm on those.
 
 ---
 
+## Debugging and profiling
+
+Standard interfaces first, so that existing tools work, then what only the driver
+can offer. All of it is off unless asked for, and costs nothing then. Dumps hold
+the application's data, so they are written only on request.
+
+- [ ] M: GPU timestamps, exposed as Vulkan and OpenGL queries
+- [ ] S: debug names, labels and messages (`VK_EXT_debug_utils`, `KHR_debug`)
+- [ ] S: kernel statistics (instructions, registers, spills), also through
+      `VK_KHR_pipeline_executable_properties`
+- [ ] M: a trace of every submission with its GPU time, in a format a standard viewer opens
+- [ ] S: dump SPIR-V, IR, machine code and batches to a folder
+- [ ] M: run a chosen dispatch on the CPU interpreter and inspect any value
+- [ ] M: find out what RenderDoc needs from a driver, and check that it captures on ours
+
+---
 ## Across all phases
 
 - [ ] Every GPU feature has a test that compares against a CPU result
