@@ -20,3 +20,5 @@ docs/process.md
 
 # downloaded dependencies (tools\fetch-deps.ps1)
 third_party/
+/.cargo/
+/target/

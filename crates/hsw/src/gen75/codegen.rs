@@ -1,0 +1,723 @@
+//! IR to a Gen7.5 compute kernel, SIMD8 or SIMD16.
+//!
+//! Register layout. A per-channel value takes w registers, w being 1 (SIMD8) or
+//! 2 (SIMD16).
+//!
+//! Thread payload: r0 header (r0.1, r0.6, r0.7 = group x, y, z), r1-r2 shared
+//! constants, then local x, y, z per channel. HEADER, ADDRESS and DATA (two
+//! values, for a compare-and-swap) are one message and must be consecutive, as
+//! must LOAD_HEADER and LOAD_ADDRESS. TMP holds an intermediate result within
+//! one IR instruction, CONSTANT its constant operands: constants are loaded
+//! where used and occupy no register otherwise.
+//!
+//! When the values do not fit, some live in scratch memory for their whole life:
+//! each is computed into SPILL[0] and written out after the SPILL_HEADER, and
+//! each use reads it back into SPILL[1..3].
+
+use super::eu::{self, Src, math_function};
+use crate::ir::{self, Op, Program, aop};
+
+/// The most threads in a workgroup.
+pub const MAX_THREADS: u32 = 64;
+/// Values that do not fit the registers go to scratch memory: this much per
+/// hardware thread, and room for this many thread ids.
+pub const SCRATCH_BYTES: u32 = 0x10000;
+pub const SCRATCH_IDS: u32 = 256;
+/// The most dwords a kernel can take.
+pub const KERNEL_DWORDS: usize = (ir::MAX * 16 + 48) * 4;
+
+const LOCAL: u32 = 3;
+const END: u32 = 127;
+const LAST: u32 = 126;
+const GROUP_DWORD: [u32; 3] = [1, 6, 7];
+
+/// Invocations per thread: 16 only for a workgroup too big for 64 threads of 8,
+/// as it leaves room for half as many live values.
+pub fn simd(p: &Program) -> u32 {
+    if p.invocations() > u64::from(8 * MAX_THREADS) {
+        16
+    } else {
+        8
+    }
+}
+
+/// A buffer as the kernel sees it: `offset` bytes from the general state base, a
+/// multiple of 4, and its length (0: not bound). See `ir` about indices.
+#[derive(Clone, Copy, Default)]
+pub struct Buffer {
+    pub offset: u32,
+    pub dwords: u32,
+}
+
+pub type Buffers = [Buffer; ir::BUFFERS];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The program is empty or malformed, or uses a buffer that is not bound.
+    Invalid,
+    /// It does not fit the registers and the scratch space together.
+    TooLarge,
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    w: u32,
+    exec: u32,
+    header: u32,
+    address: u32,
+    data: u32,
+    id: u32,
+    load_header: u32,
+    load_address: u32,
+    tmp: u32,
+    constant: u32,
+    first: u32,
+    last: u32,
+    spill_header: u32,
+    spill: [u32; 4],
+}
+
+impl Layout {
+    fn new(simd: u32) -> Layout {
+        let w = simd / 8;
+        let header = LOCAL + 3 * w;
+        let address = header + 1;
+        let data = address + w;
+        let id = data + 2 * w;
+        let load_header = id + 3 * w + (w - 1); // so LOAD_ADDRESS is aligned
+        let load_address = load_header + 1;
+        let tmp = load_address + w;
+        let constant = tmp + w;
+        Layout {
+            w,
+            exec: if simd == 16 { eu::SIMD16 } else { eu::SIMD8 },
+            header,
+            address,
+            data,
+            id,
+            load_header,
+            load_address,
+            tmp,
+            constant,
+            first: constant + 3 * w,
+            last: LAST,
+            spill_header: 0,
+            spill: [0; 4],
+        }
+    }
+}
+
+/// What one attempt carries over to the next.
+#[derive(Default)]
+struct Spills {
+    /// The scratch slot of each value kept in memory.
+    slot: Vec<Option<u32>>,
+    count: u32,
+}
+
+enum Failure {
+    Error(Error),
+    /// A value was added to the spills: start over.
+    Again,
+}
+
+struct Emitter<'a> {
+    p: &'a Program,
+    r: Layout,
+    slot: &'a [Option<u32>],
+    reg: Vec<u32>,
+    code: Vec<eu::Inst>,
+}
+
+impl Emitter<'_> {
+    fn op(&mut self, op: u32, flags: u32, dst: u32, a: Src, b: Src) {
+        self.code
+            .push(eu::alu(op, self.r.exec, flags, (dst, 0), a, b));
+    }
+
+    /// A SIMD1 or SIMD8 move that ignores the dispatch mask.
+    fn mov_all(&mut self, width: u32, dst: u32, dword: u32, src: Src) {
+        self.code.push(eu::alu(
+            eu::MOV,
+            width,
+            eu::ALL_CHANNELS,
+            (dst, dword),
+            src,
+            Src::None,
+        ));
+    }
+
+    fn typed(&mut self, op: u32, flags: u32, types: (u32, u32), dst: u32, a: Src, b: Src) {
+        self.code
+            .push(eu::alu_typed(op, self.r.exec, flags, types, (dst, 0), a, b));
+    }
+
+    /// The message header holds the 1 KB aligned part of a buffer's position and
+    /// the per-channel offsets the rest. Writes to `dst` the byte offset of
+    /// element `index`.
+    fn address(&mut self, dst: u32, index: Src, b: Buffer) {
+        if b.dwords & b.dwords.wrapping_sub(1) == 0 {
+            self.op(eu::AND, 0, dst, index, Src::Imm(b.dwords.wrapping_sub(1)));
+        } else {
+            self.op(eu::CMP, eu::cond(eu::LESS), dst, index, Src::Imm(b.dwords));
+            self.op(eu::SEL, eu::PREDICATED, dst, index, Src::Imm(b.dwords - 1));
+        }
+        self.op(eu::SHL, 0, dst, Src::Grf(dst), Src::Imm(2));
+        if b.offset & 1023 != 0 {
+            self.op(eu::ADD, 0, dst, Src::Grf(dst), Src::Imm(b.offset & 1023));
+        }
+    }
+
+    /// A read, write or atomic on a buffer or on shared memory. `dst` is 0 if
+    /// nothing is returned; `operands` are the index, value and comparand.
+    fn memory_access(
+        &mut self,
+        kind: u32,
+        buffer: Buffer,
+        shared: bool,
+        dst: u32,
+        [index, value, compare]: [Src; 3],
+        atomic_op: u32,
+    ) {
+        let r = self.r;
+        let simd = r.w * 8;
+        let read = kind == eu::UNTYPED_READ;
+        let header = if read { r.load_header } else { r.header };
+        let at = if read { r.load_address } else { r.address };
+        let mut data = 0;
+
+        if !shared {
+            if read {
+                self.mov_all(eu::SIMD8, header, 0, Src::Grf(r.header));
+            }
+            self.mov_all(eu::SIMD1, header, 5, Src::Imm(buffer.offset & !1023));
+        }
+        self.address(at, index, buffer);
+        if !read {
+            if atomic_op == aop::CMPXCHG {
+                self.op(eu::MOV, 0, r.data, compare, Src::None);
+                data = 1;
+            }
+            self.op(eu::MOV, 0, r.data + data * r.w, value, Src::None);
+            data += 1;
+        }
+        let bti = if shared {
+            eu::BTI_SHARED
+        } else {
+            eu::BTI_STATELESS
+        };
+        let mlen = u32::from(!shared) + r.w + data * r.w;
+        let rlen = if dst != 0 { r.w } else { 0 };
+        let descriptor = eu::untyped_descriptor(kind, simd, bti, mlen, rlen, atomic_op);
+        self.code.push(eu::data_port(
+            simd,
+            dst,
+            if shared { at } else { header },
+            descriptor,
+        ));
+    }
+
+    /// The source for value `v`, loading it first if it is a constant or lives in
+    /// scratch memory.
+    fn operand(&mut self, v: usize, slot: usize) -> Src {
+        let r = self.r;
+        if let Some(spill) = self.slot[v] {
+            let at = r.spill[1 + slot];
+            self.code.push(eu::scratch_read(r.w * 8, at, spill * r.w));
+            return Src::Grf(at);
+        }
+        if self.p.inst[v].op != Op::Const {
+            return Src::Grf(self.reg[v]);
+        }
+        let at = r.constant + slot as u32 * r.w;
+        self.op(eu::MOV, 0, at, Src::Imm(self.p.inst[v].imm), Src::None);
+        Src::Grf(at)
+    }
+
+    fn spill(&mut self, slot: u32) {
+        let r = self.r;
+        self.code
+            .push(eu::scratch_write(r.w * 8, r.spill_header, slot * r.w));
+    }
+}
+
+/// Checks block nesting and visibility, and finds for each value the last
+/// instruction that needs its register.
+fn analyse(p: &Program) -> Option<Vec<usize>> {
+    let count = p.inst.len();
+    let writes = p.has_writes();
+    if count < 1 || count > ir::MAX {
+        return None;
+    }
+    if (0..3).any(|axis| p.local(axis) > ir::MAX_LOCAL)
+        || p.invocations() > u64::from(ir::MAX_LOCAL)
+    {
+        return None;
+    }
+    if !writes && !p.inst[count - 1].op.has_value() {
+        return None;
+    }
+    let mut block = vec![None; count]; // innermost IF, ELSE or LOOP around each
+    let mut open: Vec<usize> = Vec::new();
+    let mut last_use = vec![0; count];
+    for (n, i) in p.inst.iter().enumerate() {
+        let inner = open.last().map(|&o| p.inst[o].op);
+        match i.op {
+            Op::Else if inner != Some(Op::If) => return None,
+            Op::Endif if inner != Some(Op::If) && inner != Some(Op::Else) => return None,
+            Op::Endloop if inner != Some(Op::Loop) => return None,
+            Op::BreakIf if !open.iter().any(|&o| p.inst[o].op == Op::Loop) => return None,
+            _ => {}
+        }
+        if matches!(i.op, Op::Else | Op::Endif | Op::Endloop) {
+            open.pop();
+        }
+        block[n] = open.last().copied();
+        last_use[n] = n;
+
+        for &v in [i.a, i.b, i.c].iter().take(i.op.operands()) {
+            let v = v as usize;
+            if v >= n || !p.inst[v].op.has_value() {
+                return None;
+            }
+            // defined around here?
+            let mut depth = open.len();
+            while depth > 0 && Some(open[depth - 1]) != block[v] {
+                depth -= 1;
+            }
+            if block[v].is_some() && depth == 0 {
+                return None;
+            }
+            last_use[v] = n;
+            // used inside a loop it was defined outside of: live to the end
+            for &o in &open[depth..] {
+                if p.inst[o].op == Op::Loop {
+                    let mut end = o + 1;
+                    loop {
+                        end = p.block_end(end)?;
+                        if p.inst[end].op == Op::Endloop {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    last_use[v] = last_use[v].max(end);
+                }
+            }
+        }
+        if i.op == Op::Store && p.inst[i.a as usize].op != Op::Var {
+            return None;
+        }
+        if matches!(i.op, Op::If | Op::Else | Op::Loop) {
+            open.push(n);
+        }
+    }
+    if !open.is_empty() {
+        return None;
+    }
+    if !writes {
+        last_use[count - 1] = count; // the result stays live
+    }
+    Some(last_use)
+}
+
+/// The nearest loop still open at instruction `n`.
+fn enclosing_loop(p: &Program, n: usize) -> usize {
+    let mut open = 0;
+    for m in (0..n).rev() {
+        match p.inst[m].op {
+            Op::Endloop => open += 1,
+            Op::Loop if open == 0 => return m,
+            Op::Loop => open -= 1,
+            _ => {}
+        }
+    }
+    unreachable!("analyse() admits breaks and loop ends only inside loops")
+}
+
+/// The next ENDLOOP at the depth of `from`.
+fn loop_end(p: &Program, from: usize) -> usize {
+    let mut end = from;
+    loop {
+        end = p.block_end(end).expect("open loop");
+        if p.inst[end].op == Op::Endloop {
+            return end;
+        }
+    }
+}
+
+/// One attempt, with the values in `spills` kept in memory.
+fn attempt(
+    p: &Program,
+    buffers: &Buffers,
+    registers: Option<u32>,
+    last_use: &[usize],
+    spills: &mut Spills,
+) -> Result<Vec<u32>, Failure> {
+    let simd = simd(p);
+    let mut r = Layout::new(simd);
+    let (w, exec) = (r.w, r.exec);
+    if let Some(registers) = registers {
+        r.last = r.last.min(r.first + registers * w - 1);
+    }
+    if spills.count > 0 {
+        r.spill_header = r.first | 1; // so that SPILL[0] is even
+        for q in 0..4 {
+            r.spill[q] = r.spill_header + 1 + q as u32 * w;
+        }
+        let first = r.spill_header + 1 + 4 * w;
+        if registers.is_some() {
+            r.last += first - r.first;
+        }
+        r.first = first;
+        r.last = r.last.min(LAST);
+    }
+
+    let count = p.inst.len();
+    let out = buffers[1]; // where the last value goes
+    let mut owner: [Option<usize>; LAST as usize + 1] = [None; LAST as usize + 1];
+    let mut e = Emitter {
+        p,
+        r,
+        slot: &spills.slot,
+        reg: vec![0; count],
+        code: Vec::new(),
+    };
+    // where each instruction starts and where its jump goes, patched at the end
+    let mut start = vec![0usize; count + 1];
+    let mut jump: Vec<Option<usize>> = vec![None; count];
+    let mut new_victim = None;
+
+    if p.shared != 0 {
+        e.code.push(eu::load_shared_index());
+    }
+    if spills.count > 0 {
+        e.mov_all(eu::SIMD8, r.spill_header, 0, Src::Grf(0));
+    }
+    e.mov_all(eu::SIMD8, r.header, 0, Src::Imm(0));
+    e.mov_all(eu::SIMD1, r.header, 5, Src::Imm(out.offset & !1023));
+    e.mov_all(eu::SIMD1, r.header, 7, Src::Imm(0xFFFF));
+    // global id = group * size + local
+    for axis in 0..3 {
+        let id = r.id + axis * w;
+        e.op(eu::MOV, 0, r.tmp, Src::Imm(p.local(axis as usize)), Src::None);
+        let group = Src::Scalar(0, GROUP_DWORD[axis as usize]);
+        e.op(eu::MUL, 0, id, group, Src::Grf(r.tmp));
+        e.op(eu::ADD, 0, id, Src::Grf(id), Src::Grf(LOCAL + axis * w));
+    }
+
+    for (n, &i) in p.inst.iter().enumerate() {
+        let operands = i.op.operands();
+        start[n] = e.code.len();
+        if i.op == Op::Const {
+            continue;
+        }
+        // Operands are read before the destination is written, so a register
+        // whose value dies here can be reused by this instruction.
+        for q in r.first..=r.last {
+            if owner[q as usize].is_some_and(|v| last_use[v] <= n) {
+                owner[q as usize] = None;
+            }
+        }
+        let mut dst = 0;
+        if i.op.has_value() && e.slot[n].is_some() {
+            dst = r.spill[0];
+        } else if i.op.has_value() {
+            dst = r.first;
+            while dst + w - 1 <= r.last && owner[dst as usize].is_some() {
+                dst += w;
+            }
+            if dst + w - 1 > r.last {
+                // spill whichever is needed again last, and start over
+                let mut victim = n;
+                for q in (r.first..=r.last).step_by(w as usize) {
+                    if let Some(v) = owner[q as usize] {
+                        if last_use[v] > last_use[victim] {
+                            victim = v;
+                        }
+                    }
+                }
+                new_victim = Some(victim);
+                break;
+            }
+            owner[dst as usize] = Some(n);
+            e.reg[n] = dst;
+        }
+
+        // a STORE's first operand is the variable being written, not a source
+        let a = if operands > 0 && i.op != Op::Store {
+            e.operand(i.a as usize, 0)
+        } else {
+            Src::None
+        };
+        let b = if operands > 1 {
+            e.operand(i.b as usize, 1)
+        } else {
+            Src::None
+        };
+        let c = if operands > 2 {
+            e.operand(i.c as usize, 2)
+        } else {
+            Src::None
+        };
+
+        match i.op {
+            Op::Id => {
+                let src = match i.imm {
+                    0..=2 => Src::Grf(r.id + i.imm * w),
+                    3..=5 => Src::Grf(LOCAL + (i.imm - 3) * w),
+                    6..=8 => Src::Scalar(0, GROUP_DWORD[i.imm as usize - 6]),
+                    _ => return Err(Failure::Error(Error::Invalid)),
+                };
+                e.op(eu::MOV, 0, dst, src, Src::None);
+            }
+            Op::Add => e.op(eu::ADD, 0, dst, a, b),
+            Op::And => e.op(eu::AND, 0, dst, a, b),
+            Op::Or => e.op(eu::OR, 0, dst, a, b),
+            Op::Xor => e.op(eu::XOR, 0, dst, a, b),
+            Op::Shl => e.op(eu::SHL, 0, dst, a, b),
+            Op::Shr => e.op(eu::SHR, 0, dst, a, b),
+            Op::Mul => {
+                // A dword multiply only takes 16 bits of its second operand:
+                // a * b = a * b.low + (a * b.high << 16). The destination may
+                // share a register with a source, so it is written last.
+                let (low, high) = (r.tmp, r.load_address);
+                e.op(eu::AND, 0, low, b, Src::Imm(0xFFFF));
+                e.op(eu::MUL, 0, low, a, Src::Grf(low));
+                e.op(eu::SHR, 0, high, b, Src::Imm(16));
+                e.op(eu::MUL, 0, high, a, Src::Grf(high));
+                e.op(eu::SHL, 0, high, Src::Grf(high), Src::Imm(16));
+                e.op(eu::ADD, 0, dst, Src::Grf(low), Src::Grf(high));
+            }
+            Op::Ult => e.op(eu::CMP, eu::cond(eu::LESS), dst, a, b),
+            Op::Ieq => e.op(eu::CMP, eu::cond(eu::EQUAL), dst, a, b),
+            Op::Select => {
+                // set the flag register from c, then pick per channel
+                e.op(eu::CMP, eu::cond(eu::NOT_EQUAL), r.tmp, c, Src::Imm(0));
+                e.op(eu::SEL, eu::PREDICATED, dst, a, b);
+            }
+            Op::Fadd => e.typed(eu::ADD, 0, (eu::F, eu::F), dst, a, b),
+            Op::Fmul => e.typed(eu::MUL, 0, (eu::F, eu::F), dst, a, b),
+            Op::U2f => e.typed(eu::MOV, 0, (eu::F, eu::UD), dst, a, Src::None),
+            Op::I2f => e.typed(eu::MOV, 0, (eu::F, eu::D), dst, a, Src::None),
+            Op::F2u => e.typed(eu::MOV, 0, (eu::UD, eu::F), dst, a, Src::None),
+            Op::F2i => e.typed(eu::MOV, 0, (eu::D, eu::F), dst, a, Src::None),
+            Op::Flt => e.typed(eu::CMP, eu::cond(eu::LESS), (eu::F, eu::F), dst, a, b),
+            Op::Feq => e.typed(eu::CMP, eu::cond(eu::EQUAL), (eu::F, eu::F), dst, a, b),
+            Op::Udiv | Op::Urem => {
+                let function = if i.op == Op::Udiv {
+                    math_function::QUOTIENT
+                } else {
+                    math_function::REMAINDER
+                };
+                for half in 0..w {
+                    let flags = if half != 0 { eu::SECOND_HALF } else { 0 };
+                    e.code.push(eu::math(
+                        function,
+                        eu::SIMD8,
+                        flags,
+                        eu::UD,
+                        dst + half,
+                        a.offset(half),
+                        b.offset(half),
+                    ));
+                }
+            }
+            Op::Floor => e.typed(eu::RNDD, 0, (eu::F, eu::F), dst, a, Src::None),
+            Op::Trunc => e.typed(eu::RNDZ, 0, (eu::F, eu::F), dst, a, Src::None),
+            Op::Round => e.typed(eu::RNDE, 0, (eu::F, eu::F), dst, a, Src::None),
+            Op::Fract => e.typed(eu::FRC, 0, (eu::F, eu::F), dst, a, Src::None),
+            Op::Sqrt
+            | Op::Rsq
+            | Op::Inv
+            | Op::Log2
+            | Op::Exp2
+            | Op::Sin
+            | Op::Cos
+            | Op::Pow => {
+                let function = match i.op {
+                    Op::Sqrt => math_function::SQRT,
+                    Op::Rsq => math_function::RSQ,
+                    Op::Inv => math_function::INV,
+                    Op::Log2 => math_function::LOG,
+                    Op::Exp2 => math_function::EXP,
+                    Op::Sin => math_function::SIN,
+                    Op::Cos => math_function::COS,
+                    _ => math_function::POW,
+                };
+                e.code
+                    .push(eu::math(function, exec, 0, eu::F, dst, a, b));
+            }
+            Op::Load | Op::Write | Op::Atomic | Op::Cmpxchg => {
+                let atomic = matches!(i.op, Op::Atomic | Op::Cmpxchg);
+                let slot = if atomic { i.imm & 0xFF } else { i.imm } as usize;
+                let shared = slot == ir::SHARED_BUFFER;
+                let buffer = if shared {
+                    Buffer {
+                        offset: 0,
+                        dwords: p.shared,
+                    }
+                } else {
+                    buffers[slot]
+                };
+                let kind = if atomic {
+                    eu::UNTYPED_ATOMIC
+                } else if i.op == Op::Load {
+                    eu::UNTYPED_READ
+                } else {
+                    eu::UNTYPED_WRITE
+                };
+                let atomic_op = match i.op {
+                    Op::Cmpxchg => aop::CMPXCHG,
+                    Op::Atomic => i.imm >> 8,
+                    _ => 0,
+                };
+                e.memory_access(kind, buffer, shared, dst, [a, b, c], atomic_op);
+            }
+            Op::Barrier | Op::Fence => {
+                // both take a header: r0.2, of which the barrier id is kept
+                e.code.push(eu::alu(
+                    eu::AND,
+                    eu::SIMD8,
+                    eu::ALL_CHANNELS,
+                    (r.tmp, 0),
+                    Src::Scalar(0, 2),
+                    Src::Imm(0x0F00_0000),
+                ));
+                if i.op == Op::Fence {
+                    e.code.push(eu::memory_fence(r.tmp));
+                } else {
+                    e.code.push(eu::barrier(r.tmp));
+                    e.code.push(eu::wait());
+                }
+            }
+            Op::Var => e.op(eu::MOV, 0, dst, a, Src::None),
+            Op::Store => {
+                if let Some(slot) = e.slot[i.a as usize] {
+                    e.op(eu::MOV, 0, r.spill[0], b, Src::None);
+                    e.spill(slot);
+                } else {
+                    e.op(eu::MOV, 0, e.reg[i.a as usize], b, Src::None);
+                }
+            }
+            Op::If | Op::BreakIf => {
+                e.op(eu::CMP, eu::cond(eu::NOT_EQUAL), r.tmp, a, Src::Imm(0));
+                jump[n] = Some(e.code.len());
+                e.code.push([0; 4]);
+            }
+            Op::Else | Op::Endif | Op::Endloop => {
+                jump[n] = Some(e.code.len());
+                e.code.push([0; 4]);
+            }
+            Op::Loop => {}
+            Op::Const => unreachable!(),
+        }
+        if i.op.has_value() {
+            if let Some(slot) = e.slot[n] {
+                e.spill(slot);
+            }
+        }
+    }
+
+    if let Some(victim) = new_victim {
+        if (spills.count + 1) * w * 32 > SCRATCH_BYTES {
+            return Err(Failure::Error(Error::TooLarge));
+        }
+        spills.slot[victim] = Some(spills.count);
+        spills.count += 1;
+        return Err(Failure::Again);
+    }
+    start[count] = e.code.len();
+
+    // Jumps: distances in 8-byte units, so 2 per instruction.
+    for n in 0..count {
+        let Some(at) = jump[n] else { continue };
+        let to = |target: usize| (target as i32 - at as i32) * 2;
+        let mut o = match p.inst[n].op {
+            Op::If => {
+                let mid = p.block_end(n + 1).expect("open IF");
+                let end = if p.inst[mid].op == Op::Else {
+                    p.block_end(mid + 1).expect("open ELSE")
+                } else {
+                    mid
+                };
+                let jip = if mid == end {
+                    start[end]
+                } else {
+                    jump[mid].expect("ELSE has a jump") + 1
+                };
+                eu::if_(to(jip), to(start[end]))
+            }
+            Op::Else => eu::else_(to(start[p.block_end(n + 1).expect("open ELSE")])),
+            Op::Endif => eu::endif(),
+            Op::BreakIf => {
+                let end = loop_end(p, enclosing_loop(p, n) + 1);
+                let block = p.block_end(n + 1).expect("open block");
+                let jip = if block == end { start[end] } else { start[block] };
+                eu::break_(to(jip), to(start[end]))
+            }
+            _ => eu::while_(to(start[enclosing_loop(p, n)])),
+        };
+        if simd == 16 {
+            eu::widen(&mut o);
+        }
+        e.code[at] = o;
+    }
+
+    if !p.has_writes() {
+        // store the last value
+        let value = e.operand(count - 1, 0);
+        e.address(r.address, Src::Grf(r.id), out);
+        e.op(eu::MOV, 0, r.data, value, Src::None);
+        e.code.push(eu::stateless_write(simd, r.header));
+    }
+    e.mov_all(eu::SIMD8, END, 0, Src::Grf(0));
+    e.code.push(eu::thread_end(END));
+    Ok(e.code.into_iter().flatten().collect())
+}
+
+/// Compiles a program to kernel dwords.
+pub fn compile(p: &Program, buffers: &Buffers) -> Result<Vec<u32>, Error> {
+    compile_limited(p, buffers, None)
+}
+
+/// As `compile`, leaving the values only `registers` registers, to make tests
+/// spill.
+pub fn compile_limited(
+    p: &Program,
+    buffers: &Buffers,
+    registers: Option<u32>,
+) -> Result<Vec<u32>, Error> {
+    let last_use = analyse(p).ok_or(Error::Invalid)?;
+    if !p.has_writes() && buffers[1].dwords == 0 {
+        return Err(Error::Invalid);
+    }
+    if p.shared > ir::MAX_SHARED || p.shared & p.shared.wrapping_sub(1) != 0 {
+        return Err(Error::Invalid);
+    }
+    for i in &p.inst {
+        let slot = match i.op {
+            Op::Load | Op::Write => i.imm,
+            Op::Atomic | Op::Cmpxchg => i.imm & 0xFF,
+            _ => continue,
+        } as usize;
+        let bound = if slot == ir::SHARED_BUFFER {
+            p.shared != 0
+        } else {
+            slot < ir::BUFFERS && buffers[slot].dwords != 0
+        };
+        if !bound {
+            return Err(Error::Invalid);
+        }
+    }
+    let mut spills = Spills {
+        slot: vec![None; p.inst.len()],
+        count: 0,
+    };
+    loop {
+        match attempt(p, buffers, registers, &last_use, &mut spills) {
+            Ok(code) => return Ok(code),
+            Err(Failure::Error(error)) => return Err(error),
+            Err(Failure::Again) => {}
+        }
+    }
+}
