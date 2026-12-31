@@ -26,6 +26,17 @@ int main(void)
     eu_rt_write8_eot(o);
     expect("render target write", o, 0x05600032, 0x20000C20, 0x008D0F80, 0x88031401);
 
+    eu_if(o, 16, 17);
+    expect("if", o, 0x00610022, 0, 0, 0x00110010);
+    eu_else(o, 3);
+    expect("else", o, 0x00600024, 0, 0, 0x00000003);
+    eu_endif(o);
+    expect("endif", o, 0x00600025, 0, 0, 0x00000002);
+    eu_break(o, 7, 7);
+    expect("break", o, 0x00610028, 0x00001C00, 0x00001400, 0x00070007);
+    eu_while(o, -9);
+    expect("while", o, 0x00600027, 0, 0, 0x0000FFF7);
+
     printf(failures ? "%d failure(s)\n" : "eu encoder: all passed\n", failures);
     return failures != 0;
 }

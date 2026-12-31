@@ -14,6 +14,54 @@ static uint32_t *op2(uint32_t *k, unsigned op, unsigned flags, unsigned dst, eu_
     return k + 4;
 }
 
+/* Checks block nesting and visibility, and finds for each value the last
+ * instruction that needs its register. Returns 0 if the program is valid. */
+static int analyse(const ir_program *p, int last_use[IR_MAX])
+{
+    int block[IR_MAX];          /* innermost IF, ELSE or LOOP around each instruction */
+    int open[IR_MAX], depth = 0;
+
+    if (p->count < 1 || p->count > IR_MAX || !ir_has_value(p->inst[p->count - 1].op)) return 1;
+    for (int n = 0; n < p->count; n++) {
+        const ir_inst *i = &p->inst[n];
+        const int operand[3] = { i->a, i->b, i->c };
+        ir_op inner = depth ? p->inst[open[depth - 1]].op : IR_ID;
+
+        if (i->op == IR_ELSE && inner != IR_IF) return 1;
+        if (i->op == IR_ENDIF && inner != IR_IF && inner != IR_ELSE) return 1;
+        if (i->op == IR_ENDLOOP && inner != IR_LOOP) return 1;
+        if (i->op == IR_BREAK_IF) {
+            int d = depth;
+            while (d && p->inst[open[d - 1]].op != IR_LOOP) d--;
+            if (!d) return 1;
+        }
+        if (i->op == IR_ELSE || i->op == IR_ENDIF || i->op == IR_ENDLOOP) depth--;
+        block[n] = depth ? open[depth - 1] : -1;
+        last_use[n] = n;
+
+        for (int j = 0; j < ir_operands(i->op); j++) {
+            int v = operand[j], d = depth;
+            if (v < 0 || v >= n || !ir_has_value(p->inst[v].op)) return 1;
+            while (d > 0 && open[d - 1] != block[v]) d--;       /* defined around here? */
+            if (block[v] != -1 && !d) return 1;
+            last_use[v] = n;
+            /* used inside a loop it was defined outside of: live to the end */
+            for (int k = d; k < depth; k++)
+                if (p->inst[open[k]].op == IR_LOOP) {
+                    int end = open[k] + 1;
+                    while (p->inst[end = ir_block_end(p, end)].op != IR_ENDLOOP) end++;
+                    if (end < 0) return 1;
+                    if (end > last_use[v]) last_use[v] = end;
+                }
+        }
+        if (i->op == IR_STORE && p->inst[i->a].op != IR_VAR) return 1;
+        if (i->op == IR_IF || i->op == IR_ELSE || i->op == IR_LOOP) open[depth++] = n;
+    }
+    if (depth) return 1;
+    last_use[p->count - 1] = p->count;          /* the result stays live */
+    return 0;
+}
+
 int gen75_compile(const ir_program *p, uint32_t out_offset, uint32_t code[GEN75_KERNEL_DWORDS])
 {
     int last_use[IR_MAX], reg[IR_MAX];
@@ -21,17 +69,9 @@ int gen75_compile(const ir_program *p, uint32_t out_offset, uint32_t code[GEN75_
     uint32_t *k = code;
     const eu_src none = eu_none();
 
-    if (p->count < 1 || p->count > IR_MAX) return 1;
-    for (int n = 0; n < p->count; n++) {
-        const ir_inst *i = &p->inst[n];
-        const int operand[3] = { i->a, i->b, i->c };
-        last_use[n] = n;
-        for (int j = 0; j < ir_operands(i->op); j++) {
-            if (operand[j] < 0 || operand[j] >= n) return 1;
-            last_use[operand[j]] = n;
-        }
-    }
-    last_use[p->count - 1] = p->count;          /* the result stays live */
+    /* jumps are patched once the position of every instruction is known */
+    uint32_t *start[IR_MAX + 1];
+    if (analyse(p, last_use)) return 1;
     for (int r = 0; r <= LAST; r++) owner[r] = -1;
     memset(code, 0, GEN75_KERNEL_DWORDS * 4);
 
@@ -47,15 +87,18 @@ int gen75_compile(const ir_program *p, uint32_t out_offset, uint32_t code[GEN75_
         const ir_inst *i = &p->inst[n];
         int operands = ir_operands(i->op);
 
+        start[n] = k;
         /* Operands are read before the destination is written, so a register
          * whose value dies here can be reused by this instruction. */
         for (int r = FIRST; r <= LAST; r++)
             if (owner[r] >= 0 && last_use[owner[r]] <= n) owner[r] = -1;
-        int dst = FIRST;
-        while (dst <= LAST && owner[dst] >= 0) dst++;
-        if (dst > LAST) return 1;
-        owner[dst] = n;
-        reg[n] = dst;
+        int dst = 0;
+        if (ir_has_value(i->op)) {
+            for (dst = FIRST; dst <= LAST && owner[dst] >= 0; dst++) { }
+            if (dst > LAST) return 1;
+            owner[dst] = n;
+            reg[n] = dst;
+        }
 
         eu_src a = operands > 0 ? eu_grf(reg[i->a]) : none;
         eu_src b = operands > 1 ? eu_grf(reg[i->b]) : none;
@@ -92,10 +135,65 @@ int gen75_compile(const ir_program *p, uint32_t out_offset, uint32_t code[GEN75_
             eu_alu_typed(k, EU_MUL, EU_SIMD8, 0, EU_F, EU_F, dst, 0, a, b); NEXT; break;
         case IR_U2F:
             eu_alu_typed(k, EU_MOV, EU_SIMD8, 0, EU_F, EU_UD, dst, 0, a, none); NEXT; break;
+        case IR_VAR:   k = op2(k, EU_MOV, 0, dst, a, none); break;
+        case IR_STORE: k = op2(k, EU_MOV, 0, reg[i->a], b, none); break;
+        case IR_IF:
+        case IR_BREAK_IF:
+            k = op2(k, EU_CMP, EU_COND(EU_NOT_EQUAL), TMP0, a, eu_imm(0));
+            NEXT;                               /* the jump itself */
+            break;
+        case IR_ELSE:
+        case IR_ENDIF:
+        case IR_ENDLOOP:
+            NEXT;
+            break;
+        case IR_LOOP:
+            break;
         default:
             return 1;
         }
     }
+
+    start[p->count] = k;
+
+    /* Jumps: distances in 8-byte units, so 2 per instruction of 4 dwords. */
+#define TO(target) ((int)((target) - at) / 2)
+    for (int n = 0; n < p->count; n++) {
+        const ir_op op = p->inst[n].op;
+        uint32_t *at;
+        if (op == IR_IF) {
+            int mid = ir_block_end(p, n + 1);
+            int end = p->inst[mid].op == IR_ELSE ? ir_block_end(p, mid + 1) : mid;
+            at = start[n] + 4;                                  /* after the CMP */
+            eu_if(at, TO(mid == end ? start[end] : start[mid] + 4), TO(start[end]));
+        } else if (op == IR_ELSE) {
+            at = start[n];
+            eu_else(at, TO(start[ir_block_end(p, n + 1)]));
+        } else if (op == IR_ENDIF) {
+            eu_endif(start[n]);
+        } else if (op == IR_BREAK_IF) {
+            /* the enclosing loop: the nearest LOOP still open here */
+            int open = 0, m = n - 1;
+            for (; m >= 0; m--) {
+                if (p->inst[m].op == IR_ENDLOOP) open++;
+                else if (p->inst[m].op == IR_LOOP && !open--) break;
+            }
+            int end = m + 1;
+            while (p->inst[end = ir_block_end(p, end)].op != IR_ENDLOOP) end++;
+            int block = ir_block_end(p, n + 1);
+            at = start[n] + 4;
+            eu_break(at, TO(block == end ? start[end] : start[block]), TO(start[end]));
+        } else if (op == IR_ENDLOOP) {
+            int open = 0, m = n - 1;
+            for (; m >= 0; m--) {
+                if (p->inst[m].op == IR_ENDLOOP) open++;
+                else if (p->inst[m].op == IR_LOOP && !open--) break;
+            }
+            at = start[n];
+            eu_while(at, TO(start[m]));
+        }
+    }
+#undef TO
 
     k = op2(k, EU_SHL, 0, ADDRESS, eu_grf(ID), eu_imm(2));
     k = op2(k, EU_MOV, 0, DATA, eu_grf(reg[p->count - 1]), none);

@@ -12,7 +12,7 @@ today:
 - drawing flat-coloured 2D triangles into an image, with its own pipeline state,
   vertices and pixel shader
 - running compute shaders
-- compiling a small integer and float intermediate representation to Haswell machine code,
+- compiling a small integer and float intermediate representation, with branches and loops, to Haswell machine code,
   checked on the GPU against a CPU interpreter
 
 ## Goal

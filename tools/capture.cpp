@@ -1,7 +1,8 @@
 /* Capture what Intel's D3D12 driver sends to its KMD, inside our own process.
  * Hooks the win32u syscall stubs; runs a plain buffer copy on the official driver.
  * usage: capture.exe [buffer_bytes]     a buffer copy
- *        capture.exe compute            a small compute dispatch */
+ *        capture.exe compute            a small compute dispatch
+ *        capture.exe compute branch     the same with an if and a loop */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -245,15 +246,23 @@ static ID3D12Resource *buffer(ID3D12Device *d, D3D12_HEAP_TYPE type, UINT64 n, D
 
 /* One dispatch of 4 groups of 8 threads writing id * 3 + 7 into a buffer. */
 static int compute(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *ca,
-                   ID3D12GraphicsCommandList *cl, ID3D12Fence *f)
+                   ID3D12GraphicsCommandList *cl, ID3D12Fence *f, int branch)
 {
-    static const char hlsl[] =
+    static const char branchy[] =
+        "RWByteAddressBuffer o : register(u0);\n"
+        "[numthreads(8,1,1)] void main(uint3 id : SV_DispatchThreadID)\n"
+        "{ uint v;\n"
+        "  [branch] if (id.x & 1) v = o.Load(0) + id.x * 5; else v = id.x + 100;\n"
+        "  [loop] for (uint i = 0; i < (id.x & 7); i++) v = v * v + 3;\n"
+        "  o.Store(id.x * 4, v); }\n";
+    static const char plain[] =
         "RWByteAddressBuffer o : register(u0);\n"
         "[numthreads(8,1,1)] void main(uint3 id : SV_DispatchThreadID)\n"
         "{ o.Store(id.x * 4, id.x * 3 + 7); }\n";
     ID3DBlob *cs, *rsb, *err = NULL;
     ID3D12RootSignature *rs; ID3D12PipelineState *pso;
-    CHECK(D3DCompile(hlsl, sizeof hlsl - 1, NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &cs, &err));
+    const char *hlsl = branch ? branchy : plain;
+    CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &cs, &err));
 
     D3D12_ROOT_PARAMETER param = { D3D12_ROOT_PARAMETER_TYPE_UAV };
     D3D12_ROOT_SIGNATURE_DESC rsd = { 1, &param };
@@ -320,7 +329,7 @@ int main(int argc, char **argv)
     CHECK(d->CreateCommandList(0, qd.Type, ca, NULL, IID_PPV_ARGS(&cl)));
     CHECK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)));
 
-    if (is_compute) return compute(d, q, ca, cl, f);
+    if (is_compute) return compute(d, q, ca, cl, f, argc > 2 && !strcmp(argv[2], "branch"));
 
     ID3D12Resource *up = buffer(d, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *down = buffer(d, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST);

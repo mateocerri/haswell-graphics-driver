@@ -22,47 +22,157 @@ static uint32_t float_bits(void)
     return ir_from_float((float)(int)(rnd() % 2001 - 1000) / 16.0f);
 }
 
-/* A random earlier value of the wanted kind, favouring recent ones so that
- * chains stay long. There is always one of each. */
-static int pick(const int *is_float, int count, int want)
-{
-    int i = rnd() % 2 ? count - 1 - (int)(rnd() % (count < 4 ? count : 4)) : (int)(rnd() % count);
-    while (is_float[i] != want) i = (i + count - 1) % count;
-    return i;
-}
-
 /* Values are typed here so that float bit patterns, whose NaN payloads may
  * differ between CPU and GPU, never feed integer operations. */
+typedef struct {
+    ir_program *p;
+    int visible[IR_MAX], count;     /* values usable at this point */
+    int is_float[IR_MAX];
+    int locked[IR_MAX];             /* loop counters: only their loop writes them */
+} gen;
+
+static int emit(gen *g, ir_op op, int a, int b, int c, uint32_t imm, int is_float)
+{
+    int n = ir_emit3(g->p, op, a, b, c, imm);
+    if (ir_has_value(op)) {
+        g->is_float[n] = is_float;
+        g->visible[g->count++] = n;
+    }
+    return n;
+}
+
+/* A random visible value of the wanted kind, favouring recent ones so that
+ * chains stay long. There is always one of each. */
+static int pick(const gen *g, int want)
+{
+    int i = rnd() % 2 ? g->count - 1 - (int)(rnd() % (g->count < 4 ? g->count : 4)) : (int)(rnd() % g->count);
+    while (g->is_float[g->visible[i]] != want) i = (i + g->count - 1) % g->count;
+    return g->visible[i];
+}
+
+static void operation(gen *g)
+{
+    ir_op op = (ir_op)(IR_CONST + rnd() % (IR_VAR - IR_CONST + 1));
+    int a = 0, b = 0, c = 0, result = 0;
+    uint32_t imm = 0;
+    if (op == IR_CONST) {
+        result = rnd() % 2;
+        imm = result ? float_bits() : rnd() % 2 ? rnd() : rnd() % 64;
+    } else if (op == IR_FADD || op == IR_FMUL) {
+        a = pick(g, 1); b = pick(g, 1); result = 1;
+    } else if (op == IR_U2F) {
+        a = pick(g, 0); result = 1;
+    } else if (op == IR_VAR) {
+        result = rnd() % 2; a = pick(g, result);
+    } else if (op == IR_SELECT) {
+        result = rnd() % 2;
+        a = pick(g, result); b = pick(g, result); c = pick(g, 0);
+    } else {
+        a = pick(g, 0); b = pick(g, 0);
+    }
+    emit(g, op, a, b, c, imm, result);
+}
+
+/* Assign to some earlier variable, if one is visible. */
+static void store(gen *g)
+{
+    int first = (int)(rnd() % g->count);
+    for (int k = 0; k < g->count; k++) {
+        int v = g->visible[(first + k) % g->count];
+        if (g->p->inst[v].op != IR_VAR || g->locked[v]) continue;
+        emit(g, IR_STORE, v, pick(g, g->is_float[v]), 0, 0, 0);
+        return;
+    }
+}
+
+/* A condition that differs between channels more often than not. */
+static int condition(gen *g)
+{
+    int bit = emit(g, IR_CONST, 0, 0, 0, 1u << rnd() % 5, 0);
+    int some = emit(g, IR_AND, rnd() % 2 ? 0 : pick(g, 0), bit, 0, 0, 0);
+    return some;
+}
+
+static void block(gen *g, int depth, int loops);
+
+static void if_block(gen *g, int depth, int loops)
+{
+    emit(g, IR_IF, condition(g), 0, 0, 0, 0);
+    int scope = g->count;
+    block(g, depth + 1, loops);
+    g->count = scope;
+    if (rnd() % 2) {
+        emit(g, IR_ELSE, 0, 0, 0, 0, 0);
+        block(g, depth + 1, loops);
+        g->count = scope;
+    }
+    emit(g, IR_ENDIF, 0, 0, 0, 0, 0);
+}
+
+/* A counted loop: counter from 0 to a limit of at most 7, sometimes with a
+ * second, data-dependent way out. */
+static void loop_block(gen *g, int depth, int loops)
+{
+    int seven = emit(g, IR_CONST, 0, 0, 0, 7, 0);
+    int limit = rnd() % 2 ? emit(g, IR_AND, 0, seven, 0, 0, 0)          /* varies by channel */
+                          : emit(g, IR_CONST, 0, 0, 0, rnd() % 6, 0);
+    int zero = emit(g, IR_CONST, 0, 0, 0, 0, 0);
+    int one = emit(g, IR_CONST, 0, 0, 0, 1, 0);
+    int counter = emit(g, IR_VAR, zero, 0, 0, 0, 0);
+    g->locked[counter] = 1;
+
+    emit(g, IR_LOOP, 0, 0, 0, 0, 0);
+    int scope = g->count;
+    int done = emit(g, IR_IEQ, counter, limit, 0, 0, 0);
+    emit(g, IR_BREAK_IF, done, 0, 0, 0, 0);
+    int next = emit(g, IR_ADD, counter, one, 0, 0, 0);
+    emit(g, IR_STORE, counter, next, 0, 0, 0);
+    block(g, depth + 1, loops + 1);
+    if (rnd() % 4 == 0 && g->p->count < IR_MAX - 24) {
+        if (rnd() % 2) {                                /* a break nested in an if */
+            emit(g, IR_IF, condition(g), 0, 0, 0, 0);
+            int inner = g->count;
+            emit(g, IR_BREAK_IF, condition(g), 0, 0, 0, 0);
+            g->count = inner;
+            emit(g, IR_ENDIF, 0, 0, 0, 0, 0);
+        } else {
+            emit(g, IR_BREAK_IF, condition(g), 0, 0, 0, 0);
+        }
+        store(g);
+    }
+    g->count = scope;
+    emit(g, IR_ENDLOOP, 0, 0, 0, 0, 0);
+}
+
+static void block(gen *g, int depth, int loops)
+{
+    int length = 1 + rnd() % (depth ? 6 : 24);
+    for (int s = 0; s < length && g->p->count < IR_MAX - 40; s++) {
+        unsigned what = rnd() % 12;
+        if (what == 0 && depth < 3) if_block(g, depth, loops);
+        else if (what == 1 && depth < 3 && loops < 2) loop_block(g, depth, loops);
+        else if (what < 5) store(g);
+        else operation(g);
+    }
+}
+
 static void generate(ir_program *p)
 {
-    int is_float[IR_MAX] = { 0 };
+    static gen g;
+    memset(&g, 0, sizeof g);
+    g.p = p;
     p->count = 0;
-    ir_emit(p, IR_ID, 0, 0, 0);
-    ir_emit(p, IR_CONST, 0, 0, rnd());
-    int f = ir_emit(p, IR_U2F, 0, 0, 0);
-    is_float[f] = 1;
+    emit(&g, IR_ID, 0, 0, 0, 0, 0);
+    int seed = emit(&g, IR_CONST, 0, 0, 0, rnd(), 0);
+    emit(&g, IR_U2F, 0, 0, 0, 0, 1);
+    int vars[2];
+    for (int i = 0; i < 2; i++) vars[i] = emit(&g, IR_VAR, i ? seed : 0, 0, 0, 0, 0);
 
-    int length = 4 + rnd() % (IR_MAX - 4);
-    while (p->count < length) {
-        int n = p->count;
-        ir_op op = (ir_op)(IR_CONST + rnd() % (IR_U2F - IR_CONST + 1));
-        int a = 0, b = 0, c = 0, result = 0;
-        uint32_t imm = 0;
-        if (op == IR_CONST) {
-            result = rnd() % 2;
-            imm = result ? float_bits() : rnd() % 2 ? rnd() : rnd() % 64;
-        } else if (op == IR_FADD || op == IR_FMUL) {
-            a = pick(is_float, n, 1); b = pick(is_float, n, 1); result = 1;
-        } else if (op == IR_U2F) {
-            a = pick(is_float, n, 0); result = 1;
-        } else if (op == IR_SELECT) {
-            result = rnd() % 2;
-            a = pick(is_float, n, result); b = pick(is_float, n, result); c = pick(is_float, n, 0);
-        } else {
-            a = pick(is_float, n, 0); b = pick(is_float, n, 0);
-        }
-        is_float[ir_emit3(p, op, a, b, c, imm)] = result;
-    }
+    block(&g, 0, 0);
+
+    /* the result depends on what the control flow did to the variables */
+    int mixed = emit(&g, IR_XOR, vars[0], vars[1], 0, 0, 0);
+    emit(&g, IR_ADD, mixed, pick(&g, 0), 0, 0, 0);
 }
 
 static int is_nan(uint32_t v) { return (v & 0x7F800000u) == 0x7F800000u && (v & 0x007FFFFFu); }
@@ -83,10 +193,16 @@ int main(int argc, char **argv)
     static uint32_t code[GEN75_KERNEL_DWORDS];
     if (submit && (hsw_open(&dev) || gen75_compute_init(&c, &dev))) return 1;
 
-    int failed = 0;
+    int failed = 0, ifs = 0, elses = 0, loops = 0, breaks = 0, nested = 0;
     for (int t = 0; t < programs; t++) {
         uint32_t seed = state;
         generate(&p);
+        for (int n = 0, depth = 0; n < p.count; n++) {       /* what got covered */
+            ir_op op = p.inst[n].op;
+            if (op == IR_IF || op == IR_LOOP) nested += depth++ > 0;
+            else if (op == IR_ENDIF || op == IR_ENDLOOP) depth--;
+            ifs += op == IR_IF; elses += op == IR_ELSE; loops += op == IR_LOOP; breaks += op == IR_BREAK_IF;
+        }
         if (!submit) {
             if (gen75_compile(&p, 0, code)) { printf("seed %u: did not compile\n", seed); return 1; }
             continue;
@@ -104,6 +220,8 @@ int main(int argc, char **argv)
             }
         }
     }
+    printf("covered: %d if, %d else, %d loops, %d breaks, %d nested blocks\n",
+           ifs, elses, loops, breaks, nested);
     printf("%d programs %s, %d failed\n", programs, submit ? "run on the GPU" : "compiled only", failed);
     return failed != 0;
 }

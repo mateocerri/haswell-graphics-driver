@@ -1,14 +1,19 @@
 /* The shader intermediate representation, shared by future front ends and the
- * hardware backend. So far: straight-line 32-bit code in SSA form. Each
- * instruction defines one value, named by its index. Values are raw 32 bits;
- * the operation decides how to read them. */
+ * hardware backend.
+ *
+ * 32-bit values, named by the index of the instruction that defines them.
+ * Values are raw bits; the operation decides how to read them. Control flow is
+ * structured: IF/ELSE/ENDIF and LOOP/BREAK_IF/ENDLOOP. A value is visible only
+ * inside the block that defines it, so whatever must survive a block goes
+ * through a variable (VAR, STORE). */
 #ifndef HSW_IR_H
 #define HSW_IR_H
 
 #include <stdint.h>
 #include <string.h>
 
-#define IR_MAX 64
+#define IR_MAX 128
+#define IR_LOOP_LIMIT 100000    /* interpreter only */
 
 typedef enum {
     IR_ID,          /* global invocation index */
@@ -19,17 +24,31 @@ typedef enum {
     IR_ULT, IR_IEQ, /* unsigned a < b, a == b: all ones or zero */
     IR_SELECT,      /* c != 0 ? a : b */
     IR_FADD, IR_FMUL,
-    IR_U2F          /* unsigned integer a to float */
+    IR_U2F,         /* unsigned integer a to float */
+    IR_VAR,         /* a variable, initialised with a */
+    IR_STORE,       /* variable a = b; no value */
+    IR_IF,          /* a != 0; no value, like all that follow */
+    IR_ELSE, IR_ENDIF,
+    IR_LOOP,
+    IR_BREAK_IF,    /* leave the innermost loop if a != 0 */
+    IR_ENDLOOP
 } ir_op;
 
 typedef struct { ir_op op; int a, b, c; uint32_t imm; } ir_inst;
 
-/* The result of a program is its last value. */
+/* The result of a program is its last instruction, which must be a value. */
 typedef struct { ir_inst inst[IR_MAX]; int count; } ir_program;
+
+static inline int ir_has_value(ir_op op) { return op <= IR_VAR; }
 
 static inline int ir_operands(ir_op op)
 {
-    return op <= IR_CONST ? 0 : op == IR_U2F ? 1 : op == IR_SELECT ? 3 : 2;
+    switch (op) {
+    case IR_ID: case IR_CONST: case IR_ELSE: case IR_ENDIF: case IR_LOOP: case IR_ENDLOOP: return 0;
+    case IR_U2F: case IR_VAR: case IR_IF: case IR_BREAK_IF: return 1;
+    case IR_SELECT: return 3;
+    default: return 2;
+    }
 }
 
 static inline int ir_emit3(ir_program *p, ir_op op, int a, int b, int c, uint32_t imm)
@@ -61,10 +80,27 @@ static inline uint32_t ir_from_float(float f)
     return bits & 0x7F800000u ? bits : bits & 0x80000000u;
 }
 
-/* Reference interpreter, used to check what the hardware computes. */
+/* Index of the instruction that ends the block containing from: the next ELSE,
+ * ENDIF or ENDLOOP at the same depth. */
+static inline int ir_block_end(const ir_program *p, int from)
+{
+    int depth = 0;
+    for (int n = from; n < p->count; n++) {
+        ir_op op = p->inst[n].op;
+        if (!depth && (op == IR_ELSE || op == IR_ENDIF || op == IR_ENDLOOP)) return n;
+        if (op == IR_IF || op == IR_LOOP) depth++;
+        else if (op == IR_ENDIF || op == IR_ENDLOOP) depth--;
+    }
+    return -1;
+}
+
+/* Reference interpreter, used to check what the hardware computes. The program
+ * must be valid (gen75_compile accepts it). */
 static inline uint32_t ir_eval(const ir_program *p, uint32_t id)
 {
     uint32_t v[IR_MAX] = { 0 };
+    int loop[IR_MAX], depth = 0, iterations = 0;
+
     for (int n = 0; n < p->count; n++) {
         const ir_inst *i = &p->inst[n];
         int k = ir_operands(i->op);
@@ -85,6 +121,25 @@ static inline uint32_t ir_eval(const ir_program *p, uint32_t id)
         case IR_FADD:   v[n] = ir_from_float(ir_to_float(a) + ir_to_float(b)); break;
         case IR_FMUL:   v[n] = ir_from_float(ir_to_float(a) * ir_to_float(b)); break;
         case IR_U2F:    v[n] = ir_from_float((float)a); break;
+        case IR_VAR:    v[n] = a; break;
+        case IR_STORE:  v[i->a] = b; break;
+        case IR_IF:
+            if (!a) n = ir_block_end(p, n + 1);         /* lands on ELSE or ENDIF */
+            break;
+        case IR_ELSE:   n = ir_block_end(p, n + 1); break;
+        case IR_ENDIF:  break;
+        case IR_LOOP:   loop[depth++] = n; break;
+        case IR_BREAK_IF:
+            if (a) {                                    /* go to this loop's ENDLOOP */
+                int end = loop[depth - 1] + 1;
+                while (p->inst[end = ir_block_end(p, end)].op != IR_ENDLOOP) end++;
+                n = end;
+                depth--;
+            }
+            break;
+        case IR_ENDLOOP:
+            if (++iterations < IR_LOOP_LIMIT) n = loop[depth - 1];
+            break;
         }
     }
     return p->count ? v[p->count - 1] : 0;

@@ -81,4 +81,24 @@ static inline void eu_thread_end(uint32_t o[4], unsigned src)
     eu_message(o, 0x07600031, src, 0x82000010);
 }
 
+/* Structured control flow, encoded as Intel's compiler emits it. Jump targets
+ * are relative to the instruction itself, in 8-byte units: jip is where to
+ * continue when no channel stays in this block, uip the end of the construct. */
+static inline void eu_flow(uint32_t o[4], uint32_t dw0, uint32_t dw1, uint32_t dw2, int jip, int uip)
+{
+    o[0] = dw0;
+    o[1] = dw1;
+    o[2] = dw2;
+    o[3] = ((uint32_t)jip & 0xFFFF) | ((uint32_t)uip << 16);
+}
+
+static inline void eu_if(uint32_t o[4], int jip, int uip) { eu_flow(o, 0x00610022, 0, 0, jip, uip); }
+static inline void eu_else(uint32_t o[4], int jip)        { eu_flow(o, 0x00600024, 0, 0, jip, 0); }
+static inline void eu_endif(uint32_t o[4])                { eu_flow(o, 0x00600025, 0, 0, 2, 0); }
+static inline void eu_while(uint32_t o[4], int jip)       { eu_flow(o, 0x00600027, 0, 0, jip, 0); }
+static inline void eu_break(uint32_t o[4], int jip, int uip)
+{
+    eu_flow(o, 0x00610028, 0x00001C00, 0x00001400, jip, uip);
+}
+
 #endif
