@@ -39,3 +39,23 @@ After `tools\research\build.cmd`, `build\capture.exe [mode] > captures\name.txt`
 under Intel's driver and dumps what reaches the kernel into `captures\bin`. To
 learn a feature, write a mode whose HLSL needs it, then read the batch and the
 kernel.
+
+## What Intel's compiler does that ours does not
+
+The same two shaders, written in HLSL for Intel's Direct3D 12 driver and in GLSL
+for ours, compiled SIMD8. These are static counts, not timings.
+
+| Shader | | Instructions | Bytes | Messages |
+|---|---|---|---|---|
+| maths and division | Intel | 86 | 984 | 7 |
+| | ours | 382 | 6112 | 19 |
+| 200 live values (spills) | Intel | 3491 | 36344 | 551 |
+| | ours | 7417 | 118672 | 1999 |
+
+Seen in Intel's kernels:
+
+- Writes to consecutive dwords are merged into one message of four, also when the
+  source writes them one at a time.
+- Most instructions use the compact 8-byte form. We only emit the 16-byte one.
+- Constants are immediate operands.
+- Far fewer scratch messages are needed for the same live values.
