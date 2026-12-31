@@ -1,13 +1,16 @@
 //! Render with our own state, shader and vertices, and check every pixel.
 //! Needs no captured files.
-//! usage: draw fill|triangle|vertex|color|nearest|linear|shader|shaders [--submit]
+//! usage: draw fill|triangle|vertex|color|nearest|linear|shader|shaders|direct [--submit]
 //! From vertex on there is a vertex shader and colours are interpolated; the last
 //! two of these also sample a texture. shader runs tests/shaders/pixel.frag,
 //! compiled, and `shaders` adds tests/shaders/vertex.vert; both are compared
 //! with the interpreter.
 
 use hsw::gen75::codegen::{self, Buffer, Buffers};
-use hsw::gen75::render::{Filter, Renderer, Texture, Topology, Vertex};
+use hsw::gen75::render::{
+    Attribute, AttributeFormat, Draw, Filter, Format, Pipeline3d, Renderer, Target, Texture,
+    Topology, Vertex, VertexBinding, Viewport,
+};
 use hsw::ir::{self, Program, Stage};
 use hsw::kmt::Device;
 
@@ -290,6 +293,106 @@ fn vertex_test(renderer: &mut Renderer, pixels: &Pixels, name: &str) -> Result<i
     Ok(wrong)
 }
 
+/// The compiled shaders of `shaders`, drawing into an 8-bit image with padded
+/// rows from a vertex buffer laid out another way, through `Pipeline3d`.
+fn direct_test(dev: &mut Device, vertex: &Program, pixel: &Program) -> Result<i32, String> {
+    const PITCH: u32 = W * 4 + 64;
+    const IMAGE_VA: u32 = 0x0200_0000;
+    const VERTICES_VA: u32 = 0x0300_0000;
+    let mut three_d = Pipeline3d::new(dev)?;
+    let mut image = dev.alloc(IMAGE_VA.into(), (PITCH * H) as usize)?;
+    image.fill(0, (PITCH * H / 4) as usize, 0);
+    let mut vertices = dev.alloc(VERTICES_VA.into(), 4096)?;
+    // position, colour in bytes, coordinate; a first vertex that is skipped
+    let mut data = vec![0u32; 6];
+    for i in 0..3 {
+        let x = TRI[i * 2] / W as f32 * 2.0 - 1.0;
+        let y = 1.0 - TRI[i * 2 + 1] / H as f32 * 2.0;
+        let color = COLORS[i].map(|c| (c * 255.0).round() as u8);
+        data.extend([x.to_bits(), y.to_bits(), 0, u32::from_le_bytes(color)]);
+        data.extend(UV[i].map(f32::to_bits));
+    }
+    vertices.write(0, &data);
+
+    let none: Buffers = [Buffer::default(); ir::BUFFERS];
+    let build = |p| codegen::compile(p, &none).map_err(|e| format!("{e:?}"));
+    let attribute = |offset, format| Attribute {
+        binding: 0,
+        offset,
+        format,
+    };
+    // the shaders' clip space has y up; a negative height turns it over
+    let viewport = Viewport {
+        x: 0.0,
+        y: H as f32,
+        width: W as f32,
+        height: -(H as f32),
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    three_d.draw(
+        dev,
+        &Draw {
+            target: Target {
+                address: IMAGE_VA,
+                width: W,
+                height: H,
+                pitch: PITCH,
+                format: Format::Rgba8,
+            },
+            bindings: &[VertexBinding {
+                address: VERTICES_VA,
+                bytes: data.len() as u32 * 4,
+                stride: 24,
+            }],
+            attributes: &[
+                attribute(0, AttributeFormat::Float3),
+                attribute(12, AttributeFormat::Unorm8x4),
+                attribute(16, AttributeFormat::Float2),
+            ],
+            vertex: &build(vertex)?,
+            pixel: &build(pixel)?,
+            locations: 3,
+            viewport,
+            topology: Topology::Triangles,
+            count: 3,
+            first: 1,
+        },
+    )?;
+
+    let mut px = vec![0u32; (PITCH * H / 4) as usize];
+    image.read(0, &mut px);
+    let scene = transformed(vertex);
+    let (mut covered, mut expected, mut wrong) = (0, 0, 0);
+    let mut worst = 0.0f32;
+    for y in 0..H {
+        for x in 0..PITCH / 4 {
+            let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let want = x < W && inside(&scene.corners, cx, cy);
+            let got = px[(y * PITCH / 4 + x) as usize];
+            expected += i32::from(want);
+            covered += i32::from(got != 0);
+            wrong += i32::from(if want {
+                let error = expected_at(pixel, &scene, cx, cy).map_or(0.0, |color| {
+                    got.to_le_bytes()
+                        .iter()
+                        .zip(color)
+                        .fold(0.0f32, |m, (&g, c)| {
+                            m.max((f32::from(g) / 255.0 - c.clamp(0.0, 1.0)).abs())
+                        })
+                });
+                worst = worst.max(error);
+                // the colours went in as bytes and came out as bytes
+                got == 0 || error > 2.0 / 255.0
+            } else {
+                got != 0
+            });
+        }
+    }
+    println!("{covered} pixels drawn, {expected} expected, {wrong} wrong, error {worst:.6}");
+    Ok(wrong)
+}
+
 /// A 24-bit BMP, top row first. Pixels are R, G, B, A dwords.
 fn bmp(px: &[u32]) -> Vec<u8> {
     let size = 54 + W * 3 * H;
@@ -319,11 +422,11 @@ fn bmp(px: &[u32]) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let modes = [
-        "fill", "triangle", "vertex", "color", "nearest", "linear", "shader", "shaders",
+        "fill", "triangle", "vertex", "color", "nearest", "linear", "shader", "shaders", "direct",
     ];
     if args.len() < 2 || !modes.contains(&args[1].as_str()) {
         println!(
-            "usage: draw.exe fill|triangle|vertex|color|nearest|linear|shader|shaders [--submit]"
+            "usage: draw.exe fill|triangle|vertex|color|nearest|linear|shader|shaders|direct [--submit]"
         );
         std::process::exit(1);
     }
@@ -338,6 +441,22 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if args[1] == "direct" {
+        if !submit {
+            println!("dry run: nothing submitted");
+            return;
+        }
+        let result = load_shader("vertex", Stage::Vertex)
+            .and_then(|v| Ok((v, load_shader("pixel", Stage::Fragment)?)))
+            .and_then(|(v, f)| direct_test(&mut dev, &v, &f));
+        match result {
+            Ok(wrong) => std::process::exit(i32::from(wrong != 0)),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let mut renderer = match Renderer::new(&mut dev, W, H) {
         Ok(r) => r,
         Err(e) => {

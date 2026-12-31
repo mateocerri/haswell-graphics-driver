@@ -7,6 +7,7 @@
 
 use super::common;
 use super::eu::{self, Src};
+use crate::ir;
 use crate::kmt::{Buffer, Device, Result};
 
 pub const MAX_VERTICES: u32 = 1024;
@@ -74,6 +75,8 @@ pub struct Texture<'t> {
 pub enum Topology {
     /// three vertices per triangle
     Triangles = 0x04,
+    Strip = 0x05,
+    Fan = 0x06,
     /// three corners of an axis-aligned rectangle
     Rectangle = 0x0F,
 }
@@ -245,7 +248,22 @@ fn textured_shader() -> Vec<u32> {
 /// CPU. Ends with MI_BATCH_BUFFER_END.
 /// `varyings` is what the pixel shader takes: how many locations, and whether
 /// the first is taken from one vertex instead of interpolated.
-fn build_batch(topology: Topology, count: u32, vertex_stage: bool, varyings: Varyings) -> Vec<u32> {
+struct Job<'a> {
+    topology: Topology,
+    count: u32,
+    first: u32,
+    vertex_stage: bool,
+    varyings: Varyings,
+    /// Pairs of attributes the vertex shader reads.
+    input_pairs: u32,
+    /// The drawing rectangle's last pixel, `y << 16 | x`.
+    last_pixel: u32,
+    /// The bodies of 3DSTATE_VERTEX_ELEMENTS and 3DSTATE_VERTEX_BUFFERS.
+    elements: &'a [u32],
+    buffers: &'a [u32],
+}
+
+fn build_batch(job: &Job) -> Vec<u32> {
     let mut p = Vec::new();
     common::preamble(
         &mut p,
@@ -260,9 +278,11 @@ fn build_batch(topology: Topology, count: u32, vertex_stage: bool, varyings: Var
 
     // Unused vertex, hull, tessellation, domain and geometry stages.
     emit(&[0x680B_0000]);
+    let vertex_stage = job.vertex_stage;
     if vertex_stage {
-        // one GRF of header, two pairs of attributes from the entry
-        emit(&[0x7810_0004, VERTEX_KERNEL, 0, 0, 0x0010_1000, 0x8B80_0401]); // VS
+        // one GRF of header, then pairs of attributes from the entry
+        let read = 0x0010_0000 | (job.input_pairs << 11);
+        emit(&[0x7810_0004, VERTEX_KERNEL, 0, 0, read, 0x8B80_0401]); // VS
     } else {
         emit(&[0x7810_0004, 0, 0, 0, 0x800, 0]); // VS off
     }
@@ -275,7 +295,7 @@ fn build_batch(topology: Topology, count: u32, vertex_stage: bool, varyings: Var
     emit(&[0x7811_0005, 0, 0, 0, 0x20000, 8, 0]); // GS
     emit(&[0x7816_0005, 0, 0, 5, 0, 0, 0]); // CONSTANT_GS
     emit(&[0x781E_0001, 0, 0]); // STREAMOUT
-    emit(&[0x7900_0002, 0, 0x3FFF_3FFF, 0]);
+    emit(&[0x7900_0002, 0, job.last_pixel, 0]); // DRAWING_RECTANGLE
 
     emit(&[0x780F_0000, SCISSOR]); // state pointers
     emit(&[0x7821_0000, SF_CLIP_VP]);
@@ -298,7 +318,7 @@ fn build_batch(topology: Topology, count: u32, vertex_stage: bool, varyings: Var
     emit(&[
         0x781F_000C,
         // attributes passed to the pixel shader, and how much of the entry to read
-        (varyings.count << 22) | (varyings.count.div_ceil(2) << 11) | 0x10,
+        (job.varyings.count << 22) | (job.varyings.count.div_ceil(2) << 11) | 0x10,
         0x0001_0000,
         0x0003_0002,
         0x0005_0004,
@@ -308,7 +328,7 @@ fn build_batch(topology: Topology, count: u32, vertex_stage: bool, varyings: Var
         0x000D_000C,
         0x000F_000E,
         0,
-        u32::from(varyings.first_is_flat),
+        u32::from(job.varyings.first_is_flat),
         0,
         0,
     ]); // SBE
@@ -341,40 +361,16 @@ fn build_batch(topology: Topology, count: u32, vertex_stage: bool, varyings: Var
     ]); // PS, SIMD8 only
     emit(&[0x7817_0005, 0, 0, 5, 0, 0, 0]); // CONSTANT_PS
     emit(&[0x790D_0002, 0, 0x8888_8888, 0x8888_8888]); // MULTISAMPLE: 1x
-    if vertex_stage {
-        // position (x, y, 0, 1), colour, texture coordinate
-        emit(&[
-            0x7809_0005,
-            0x0285_0000,
-            0x1123_0000,
-            0x0200_0008,
-            0x1111_0000,
-            0x0285_0018,
-            0x1123_0000,
-        ]); // VERTEX_ELEMENTS
-    } else {
-        emit(&[
-            0x7809_0007,
-            0x0200_0000,
-            0x2222_0000,
-            0x0200_0000,
-            0x1111_0000,
-            0x0200_0000,
-            0x1111_0000,
-            0x0200_0010,
-            0x1111_0000,
-        ]); // VERTEX_ELEMENTS
-    }
+    emit(&[0x7809_0000 | (job.elements.len() as u32 - 1)]); // VERTEX_ELEMENTS
+    emit(job.elements);
     emit(&[0x1100_0001, 0x7008, 0x0280_0000]);
     emit(&[0x782A_0000, SURFACE_AREA]); // BINDING_TABLE_PS
-    emit(&[
-        0x7808_0003,
-        0x0005_0000 | 0x4000 | VERTEX_BYTES, // VERTEX_BUFFERS
-        BASE + VERTEX_AREA,
-        BASE + VERTEX_AREA + count * VERTEX_BYTES - 1,
-        0,
-    ]);
-    emit(&[0x7B00_0005, topology as u32, count, 0, 1, 0, 0]); // 3DPRIMITIVE
+    if !job.buffers.is_empty() {
+        emit(&[0x7808_0000 | (job.buffers.len() as u32 - 1)]); // VERTEX_BUFFERS
+        emit(job.buffers);
+    }
+    let topology = job.topology as u32;
+    emit(&[0x7B00_0005, topology, job.count, job.first, 1, 0, 0]); // 3DPRIMITIVE
     emit(&[0x0280_0000]); // MI_ARB_CHECK
     emit(&[0x680B_0001]);
 
@@ -386,6 +382,16 @@ fn build_batch(topology: Topology, count: u32, vertex_stage: bool, varyings: Var
     emit(&[0x7A00_0003, 0x0010_1000, 0, 0, 0]);
     emit(&[0x0500_0000]); // MI_BATCH_BUFFER_END
     p
+}
+
+/// The vertex buffer state of the vertices `Renderer` writes itself.
+fn vertex_area(count: u32) -> [u32; 4] {
+    [
+        0x0005_4000 | VERTEX_BYTES,
+        BASE + VERTEX_AREA,
+        BASE + VERTEX_AREA + count * VERTEX_BYTES - 1,
+        0,
+    ]
 }
 
 impl<'a> Renderer<'a> {
@@ -437,7 +443,27 @@ impl<'a> Renderer<'a> {
             count: 2,
             first_is_flat: false,
         };
-        let batch = build_batch(topology, count, false, none);
+        let elements = [
+            0x0200_0000,
+            0x2222_0000,
+            0x0200_0000,
+            0x1111_0000,
+            0x0200_0000,
+            0x1111_0000,
+            0x0200_0010,
+            0x1111_0000,
+        ];
+        let batch = build_batch(&Job {
+            topology,
+            count,
+            first: 0,
+            vertex_stage: false,
+            varyings: none,
+            input_pairs: 0,
+            last_pixel: 0x3FFF_3FFF,
+            elements: &elements,
+            buffers: &vertex_area(count),
+        });
         self.dev.submit(&batch)
     }
 
@@ -544,7 +570,251 @@ impl<'a> Renderer<'a> {
             self.bo.write(offset, &data.map(f32::to_bits));
         }
 
-        let batch = build_batch(Topology::Triangles, count, true, varyings);
+        // position (x, y, 0, 1), colour, texture coordinate
+        let elements = [
+            0x0285_0000,
+            0x1123_0000,
+            0x0200_0008,
+            0x1111_0000,
+            0x0285_0018,
+            0x1123_0000,
+        ];
+        let batch = build_batch(&Job {
+            topology: Topology::Triangles,
+            count,
+            first: 0,
+            vertex_stage: true,
+            varyings,
+            input_pairs: 2,
+            last_pixel: 0x3FFF_3FFF,
+            elements: &elements,
+            buffers: &vertex_area(count),
+        });
         self.dev.submit(&batch)
+    }
+}
+
+/* ---- drawing from and into the caller's own memory ---- */
+
+/// The most vertex buffers and attributes of a `Draw`.
+pub const MAX_ATTRIBUTES: usize = ir::MAX_LOCATIONS as usize;
+
+/// How the pixels of a render target are stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Rgba32Float = 0x000,
+    Bgra8 = 0x0C0,
+    Rgba8 = 0x0C7,
+}
+
+impl Format {
+    pub fn bytes(self) -> u32 {
+        match self {
+            Format::Rgba32Float => 16,
+            Format::Bgra8 | Format::Rgba8 => 4,
+        }
+    }
+}
+
+/// How a vertex attribute is stored. Missing components read as 0, 0, 0, 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttributeFormat {
+    Float4 = 0x000,
+    Float3 = 0x040,
+    Float2 = 0x085,
+    Unorm8x4 = 0x0C7,
+    Float1 = 0x0D8,
+}
+
+impl AttributeFormat {
+    pub fn bytes(self) -> u32 {
+        match self {
+            AttributeFormat::Float4 => 16,
+            AttributeFormat::Float3 => 12,
+            AttributeFormat::Float2 => 8,
+            AttributeFormat::Unorm8x4 | AttributeFormat::Float1 => 4,
+        }
+    }
+
+    /// The second dword of its vertex element: what each component is.
+    fn controls(self) -> u32 {
+        const SOURCE: u32 = 1;
+        const ZERO: u32 = 2;
+        const ONE: u32 = 3;
+        let count = match self {
+            AttributeFormat::Float4 | AttributeFormat::Unorm8x4 => 4,
+            AttributeFormat::Float3 => 3,
+            AttributeFormat::Float2 => 2,
+            AttributeFormat::Float1 => 1,
+        };
+        (0..4).fold(0, |word, c| {
+            let control = match c {
+                _ if c < count => SOURCE,
+                3 => ONE,
+                _ => ZERO,
+            };
+            word | (control << (28 - 4 * c))
+        })
+    }
+}
+
+/// A linear image at a GPU address.
+#[derive(Clone, Copy, Debug)]
+pub struct Target {
+    pub address: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Bytes from one row to the next.
+    pub pitch: u32,
+    pub format: Format,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VertexBinding {
+    pub address: u32,
+    pub bytes: u32,
+    pub stride: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Attribute {
+    pub binding: u32,
+    pub offset: u32,
+    pub format: AttributeFormat,
+}
+
+/// Clip space to the target: y points down.
+#[derive(Clone, Copy, Debug)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Draw<'a> {
+    pub target: Target,
+    pub bindings: &'a [VertexBinding],
+    /// By location.
+    pub attributes: &'a [Attribute],
+    /// Kernels from `codegen::compile`.
+    pub vertex: &'a [u32],
+    pub pixel: &'a [u32],
+    /// Locations the pixel shader takes from the vertex shader.
+    pub locations: u32,
+    pub viewport: Viewport,
+    pub topology: Topology,
+    pub count: u32,
+    pub first: u32,
+}
+
+/// The state of the 3D pipeline, for draws into memory the caller owns.
+pub struct Pipeline3d {
+    bo: Buffer,
+}
+
+impl Pipeline3d {
+    /// Takes the same addresses as `Renderer`: a device has one of them.
+    pub fn new(dev: &mut Device) -> Result<Pipeline3d> {
+        let mut bo = dev.alloc(BASE.into(), IMAGE_AREA as usize)?;
+        bo.fill(0, IMAGE_AREA as usize / 4, 0);
+        write_state(&mut bo, 1, 1);
+        Ok(Pipeline3d { bo })
+    }
+
+    /// Draws and waits for the GPU. The addresses must be mapped on `dev`.
+    pub fn draw(&mut self, dev: &mut Device, d: &Draw) -> Result {
+        let t = d.target;
+        let row = t.width.checked_mul(t.format.bytes());
+        let fits = (1..=MAX_SIZE).contains(&t.width)
+            && (1..=MAX_SIZE).contains(&t.height)
+            && row.is_some_and(|row| t.pitch >= row && t.pitch <= 0x4_0000)
+            && t.address.is_multiple_of(t.format.bytes());
+        if !fits {
+            return Err("unsupported render target".into());
+        }
+        if d.bindings.len() > MAX_ATTRIBUTES
+            || d.attributes.len() > MAX_ATTRIBUTES
+            || d.locations > ir::MAX_LOCATIONS
+            || d.attributes
+                .iter()
+                .any(|a| a.binding as usize >= d.bindings.len() || a.offset > 2047)
+            || d.bindings.iter().any(|b| b.stride > 2048 || b.bytes == 0)
+        {
+            return Err("unsupported vertex input".into());
+        }
+        if d.vertex.len() > PIXEL_KERNEL_DWORDS || d.pixel.len() > PIXEL_KERNEL_DWORDS {
+            return Err("shader too long".into());
+        }
+        if d.count == 0 {
+            return Ok(());
+        }
+
+        self.bo.write(SHADER_AREA as usize, d.pixel);
+        self.bo
+            .write((SHADER_AREA + VERTEX_KERNEL) as usize, d.vertex);
+        let surface = [
+            0x2001_0000 | ((t.format as u32) << 18),
+            t.address,
+            ((t.height - 1) << 16) | (t.width - 1),
+            t.pitch - 1,
+            0,
+            0x0005_0000,
+            0,
+            0x0977_0000,
+        ];
+        self.bo
+            .write((SURFACE_AREA + SURFACE_STATE) as usize, &surface);
+        let v = d.viewport;
+        let viewport = [
+            v.width / 2.0,
+            v.height / 2.0,
+            v.max_depth - v.min_depth,
+            v.x + v.width / 2.0,
+            v.y + v.height / 2.0,
+            v.min_depth,
+        ]
+        .map(f32::to_bits);
+        self.bo
+            .write((DYNAMIC_AREA + SF_CLIP_VP) as usize, &viewport);
+
+        let mut elements: Vec<u32> = d
+            .attributes
+            .iter()
+            .flat_map(|a| {
+                let first = (a.binding << 26) | (1 << 25) | ((a.format as u32) << 16) | a.offset;
+                [first, a.format.controls()]
+            })
+            .collect();
+        if elements.is_empty() {
+            elements = vec![0x0200_0000, 0x2222_0000]; // there must be one
+        }
+        let buffers: Vec<u32> = d
+            .bindings
+            .iter()
+            .enumerate()
+            .flat_map(|(i, b)| {
+                let first = ((i as u32) << 26) | 0x0005_4000 | b.stride;
+                [first, b.address, b.address + (b.bytes - 1), 0]
+            })
+            .collect();
+        let batch = build_batch(&Job {
+            topology: d.topology,
+            count: d.count,
+            first: d.first,
+            vertex_stage: true,
+            varyings: Varyings {
+                count: d.locations.max(1),
+                first_is_flat: false,
+            },
+            input_pairs: (d.attributes.len() as u32).div_ceil(2).max(1),
+            last_pixel: ((t.height - 1) << 16) | (t.width - 1),
+            elements: &elements,
+            buffers: &buffers,
+        });
+        dev.submit(&batch)
     }
 }

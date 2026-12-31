@@ -34,4 +34,5 @@ Invoke-Guarded $bin\draw.exe nearest --submit
 Invoke-Guarded $bin\draw.exe linear --submit
 Invoke-Guarded $bin\draw.exe shader --submit
 Invoke-Guarded $bin\draw.exe shaders --submit
+Invoke-Guarded $bin\draw.exe direct --submit
 Invoke-Guarded $bin\math_test.exe --submit
