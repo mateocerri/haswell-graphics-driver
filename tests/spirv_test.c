@@ -6,8 +6,6 @@
 #include "../src/compiler/spirv_ir.h"
 #include "../src/hw/gen75/compute.h"
 
-#define GROUPS 128
-#define INVOCATIONS (GROUPS * GEN75_LOCAL_SIZE)
 
 static uint32_t input[IR_INPUT_DWORDS];
 
@@ -38,8 +36,39 @@ static uint32_t primes(uint32_t id)
     return id > 1;
 }
 
-static const struct { const char *name; uint32_t (*reference)(uint32_t); } tests[] = {
-    { "arithmetic", arithmetic }, { "collatz", collatz }, { "primes", primes } };
+static uint32_t grid(uint32_t at)
+{
+    uint32_t x = at % 15, y = at / 15 % 6, z = at / 90;
+    uint32_t lx = x % 5, ly = y % 3, lz = z % 3;
+    return lx + 10 * ly + 100 * lz + 1000 * (x / 5) + 10000 * (y / 3) + 100000 * (z / 3) +
+           1000000 * (lx + 5 * (ly + 3 * lz));
+}
+
+static uint32_t full(uint32_t at)
+{
+    uint32_t x = at % 64, y = at / 64;
+    return input[(x % 32 + 32 * y) & 255] + x / 32;
+}
+
+/* groups: the dispatch; values: how many results the shader writes */
+static const struct { const char *name; uint32_t (*reference)(uint32_t); UINT groups[3], values; } tests[] = {
+    { "arithmetic", arithmetic, { 128, 1, 1 }, 1024 }, { "collatz", collatz, { 128, 1, 1 }, 1024 },
+    { "primes", primes, { 128, 1, 1 }, 1024 }, { "grid", grid, { 3, 2, 2 }, 540 },
+    { "full", full, { 2, 1, 1 }, 1024 } };
+
+static void interpret(const ir_program *p, const UINT groups[3], uint32_t *output)
+{
+    uint32_t ids[9];
+    for (ids[8] = 0; ids[8] < groups[2]; ids[8]++)
+    for (ids[7] = 0; ids[7] < groups[1]; ids[7]++)
+    for (ids[6] = 0; ids[6] < groups[0]; ids[6]++)
+    for (ids[5] = 0; ids[5] < ir_local(p, 2); ids[5]++)
+    for (ids[4] = 0; ids[4] < ir_local(p, 1); ids[4]++)
+    for (ids[3] = 0; ids[3] < ir_local(p, 0); ids[3]++) {
+        for (int axis = 0; axis < 3; axis++) ids[axis] = ids[6 + axis] * ir_local(p, axis) + ids[3 + axis];
+        ir_eval_at(p, ids, input, output);
+    }
+}
 
 static size_t load_spirv(const char *name, uint32_t *words, size_t max)
 {
@@ -81,16 +110,19 @@ int main(int argc, char **argv)
         memset(output, 0xFF, sizeof output);
         if (submit) {
             memcpy(c.in, input, sizeof input);
-            memset(c.out, 0xFF, INVOCATIONS * 4);
-            if (gen75_dispatch(&c, GROUPS, &p)) return 1;
-            memcpy(output, c.out, INVOCATIONS * 4);
+            memset(c.out, 0xFF, sizeof output);
+            const gen75_buffer in = { (uint32_t)((char *)c.in - (char *)c.bo.cpu), IR_INPUT_DWORDS };
+            const gen75_buffer out = { (uint32_t)((char *)c.out - (char *)c.bo.cpu), IR_OUTPUT_DWORDS };
+            if (gen75_run(&c, tests[t].groups, &p, in, out)) return 1;
+            memcpy(output, c.out, sizeof output);
         } else {
-            for (uint32_t id = 0; id < INVOCATIONS; id++) ir_eval(&p, id, input, output);
+            interpret(&p, tests[t].groups, output);
         }
         int wrong = 0;
-        for (uint32_t id = 0; id < INVOCATIONS; id++) wrong += output[id] != tests[t].reference(id);
+        for (uint32_t id = 0; id < tests[t].values; id++) wrong += output[id] != tests[t].reference(id);
+        for (uint32_t id = tests[t].values; id < IR_OUTPUT_DWORDS; id++) wrong += output[id] != ~0u;
         printf("%-12s %3d IR instructions, %d values %s, %d wrong\n", tests[t].name, p.count,
-               INVOCATIONS, submit ? "on the GPU" : "interpreted", wrong);
+               (int)tests[t].values, submit ? "on the GPU" : "interpreted", wrong);
         failed += wrong != 0;
     }
     return failed != 0;

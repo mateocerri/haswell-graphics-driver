@@ -4,7 +4,9 @@
 
 #include "../../compiler/ir.h"
 
-#define GEN75_KERNEL_DWORDS ((IR_MAX * 8 + 16) * 4)
+#define GEN75_KERNEL_DWORDS ((IR_MAX * 8 + 32) * 4)
+#define GEN75_SIMD          8
+#define GEN75_MAX_THREADS   64      /* per workgroup */
 
 /* A buffer as the kernel sees it: offset bytes from the general state base, a
  * multiple of 4, and its length. An index outside it is wrapped if the length

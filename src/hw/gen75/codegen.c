@@ -2,11 +2,14 @@
 #include "codegen.h"
 #include "eu.h"
 
-/* Thread payload: r0 header (r0.1 = group x), r1-r2 constants, r3 local x per
- * channel. The message registers must be consecutive. TMP0 and TMP1 hold
+/* Thread payload: r0 header (r0.1, r0.6, r0.7 = group x, y, z), r1-r2 shared
+ * constants, r3-r5 local x, y, z per channel. The message registers must be
+ * consecutive. ID is three registers of global ids. TMP0 and TMP1 hold
  * intermediate results within one IR instruction. */
-enum { LOCAL = 3, HEADER = 4, ADDRESS = 5, DATA = 6, ID = 7, TMP0 = 8, TMP1 = 9,
-       FIRST = 10, LAST = 111, END = 127 };
+enum { LOCAL = 3, HEADER = 6, ADDRESS = 7, DATA = 8, ID = 9, TMP0 = 12, TMP1 = 13,
+       FIRST = 14, LAST = 111, END = 127 };
+
+static const unsigned group_dword[3] = { 1, 6, 7 };
 
 static uint32_t *op2(uint32_t *k, unsigned op, unsigned flags, unsigned dst, eu_src a, eu_src b)
 {
@@ -38,6 +41,9 @@ static int analyse(const ir_program *p, int last_use[IR_MAX])
 
     int writes = ir_has_writes(p);
     if (p->count < 1 || p->count > IR_MAX) return 1;
+    for (int axis = 0; axis < 3; axis++)
+        if (ir_local(p, axis) > IR_MAX_LOCAL) return 1;
+    if ((uint64_t)ir_local(p, 0) * ir_local(p, 1) * ir_local(p, 2) > IR_MAX_LOCAL) return 1;
     if (!writes && !ir_has_value(p->inst[p->count - 1].op)) return 1;
     for (int n = 0; n < p->count; n++) {
         const ir_inst *i = &p->inst[n];
@@ -97,9 +103,12 @@ int gen75_compile(const ir_program *p, gen75_buffer in, gen75_buffer out,
     eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, HEADER, 0, eu_imm(0), none);          NEXT;
     eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, HEADER, 5, eu_imm(out.offset & ~1023u), none); NEXT;
     eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, HEADER, 7, eu_imm(0xFFFF), none);     NEXT;
-    /* id = group * 8 + local */
-    k = op2(k, EU_SHL, 0, ID, eu_scalar(0, 1), eu_imm(3));
-    k = op2(k, EU_ADD, 0, ID, eu_grf(ID), eu_grf(LOCAL));
+    /* global id = group * size + local */
+    for (int axis = 0; axis < 3; axis++) {
+        k = op2(k, EU_MOV, 0, TMP0, eu_imm(ir_local(p, axis)), none);
+        k = op2(k, EU_MUL, 0, ID + axis, eu_scalar(0, group_dword[axis]), eu_grf(TMP0));
+        k = op2(k, EU_ADD, 0, ID + axis, eu_grf(ID + axis), eu_grf(LOCAL + axis));
+    }
 
     for (int n = 0; n < p->count; n++) {
         const ir_inst *i = &p->inst[n];
@@ -122,7 +131,12 @@ int gen75_compile(const ir_program *p, gen75_buffer in, gen75_buffer out,
         eu_src b = operands > 1 ? eu_grf(reg[i->b]) : none;
 
         switch (i->op) {
-        case IR_ID:    k = op2(k, EU_MOV, 0, dst, eu_grf(ID), none); break;
+        case IR_ID:
+            if (i->imm >= 9) return 1;
+            k = op2(k, EU_MOV, 0, dst, i->imm < 3 ? eu_grf(ID + i->imm) :
+                                       i->imm < 6 ? eu_grf(LOCAL + i->imm - 3) :
+                                                    eu_scalar(0, group_dword[i->imm - 6]), none);
+            break;
         case IR_CONST: k = op2(k, EU_MOV, 0, dst, eu_imm(i->imm), none); break;
         case IR_ADD:   k = op2(k, EU_ADD, 0, dst, a, b); break;
         case IR_AND:   k = op2(k, EU_AND, 0, dst, a, b); break;

@@ -10,9 +10,11 @@
 /* what a SPIR-V id stands for */
 typedef enum {
     K_NONE, K_VALUE, K_VARIABLE,            /* val: IR index */
-    K_BUFFER_IN, K_BUFFER_OUT, K_ID_VECTOR, /* global variables */
+    K_BUFFER_IN, K_BUFFER_OUT,              /* global variables */
+    K_ID_VECTOR, K_LOCAL_INDEX,
     K_PTR_IN, K_PTR_OUT,                    /* val: IR index of the array index */
-    K_PTR_ID_X, K_LOADED_ID, K_LABEL        /* val of a label: its word offset */
+    K_PTR_ID, K_LOADED_ID,                  /* val: IR_ID component (first one if loaded) */
+    K_LABEL                                 /* val of a label: its word offset */
 } kind;
 
 typedef struct {
@@ -28,7 +30,7 @@ typedef struct {
     id_info id[MAX_IDS];
     uint32_t bound;
     ir_program *p;
-    int zero, invocation, depth, failed;
+    int zero, depth, failed;
     char *error;
     size_t error_size;
     struct { size_t at; int var; } phi[MAX_PHIS];       /* each phi becomes a variable */
@@ -72,6 +74,16 @@ static void define(parser *s, uint32_t id, kind k, int val)
 }
 
 static int constant(parser *s, uint32_t literal) { return emit(s, IR_CONST, 0, 0, 0, literal); }
+static int invocation_id(parser *s, int component) { return emit(s, IR_ID, 0, 0, 0, (uint32_t)component); }
+
+/* x + size.x * (y + size.y * z) of the local id */
+static int local_index(parser *s)
+{
+    int z = emit(s, IR_MUL, invocation_id(s, 5), constant(s, s->p->local[1]), 0, 0);
+    int yz = emit(s, IR_ADD, invocation_id(s, 4), z, 0, 0);
+    int rows = emit(s, IR_MUL, yz, constant(s, s->p->local[0]), 0, 0);
+    return emit(s, IR_ADD, invocation_id(s, 3), rows, 0, 0);
+}
 static int invert(parser *s, int v) { return emit(s, IR_XOR, v, constant(s, ~0u), 0, 0); }
 
 /* Signed comparison is unsigned comparison with the sign bits flipped. */
@@ -103,8 +115,8 @@ static void instruction(parser *s, unsigned op, const uint32_t *w, unsigned len)
     case SpvOpAccessChain: {
         NEED(5);
         const id_info *base = ref(s, w[3]);
-        if (base->k == K_ID_VECTOR && len == 5 && ref(s, w[4])->is_const && !ref(s, w[4])->literal)
-            define(s, w[2], K_PTR_ID_X, 0);
+        if (base->k == K_ID_VECTOR && len == 5 && ref(s, w[4])->is_const && ref(s, w[4])->literal < 3)
+            define(s, w[2], K_PTR_ID, base->val + (int)ref(s, w[4])->literal);
         else if ((base->k == K_BUFFER_IN || base->k == K_BUFFER_OUT) && len == 6 &&
                  ref(s, w[4])->is_const && !ref(s, w[4])->literal)      /* first member */
             define(s, w[2], base->k == K_BUFFER_IN ? K_PTR_IN : K_PTR_OUT, value(s, w[5]));
@@ -117,15 +129,16 @@ static void instruction(parser *s, unsigned op, const uint32_t *w, unsigned len)
         if (from->k == K_VARIABLE)      /* a copy, as later stores must not change it */
             define(s, w[2], K_VALUE, emit(s, IR_OR, from->val, from->val, 0, 0));
         else if (from->k == K_PTR_IN)  define(s, w[2], K_VALUE, emit(s, IR_LOAD, from->val, 0, 0, 0));
-        else if (from->k == K_PTR_ID_X) define(s, w[2], K_VALUE, s->invocation);
-        else if (from->k == K_ID_VECTOR) define(s, w[2], K_LOADED_ID, 0);
+        else if (from->k == K_PTR_ID) define(s, w[2], K_VALUE, invocation_id(s, from->val));
+        else if (from->k == K_ID_VECTOR) define(s, w[2], K_LOADED_ID, from->val);
+        else if (from->k == K_LOCAL_INDEX) define(s, w[2], K_VALUE, local_index(s));
         else fail(s, "unsupported load", w[3]);
         return;
     }
     case SpvOpCompositeExtract:
         NEED(5);
-        if (ref(s, w[3])->k != K_LOADED_ID || w[4] != 0) fail(s, "only gl_GlobalInvocationID.x", w[3]);
-        else define(s, w[2], K_VALUE, s->invocation);
+        if (ref(s, w[3])->k != K_LOADED_ID || w[4] > 2) fail(s, "unsupported composite", w[3]);
+        else define(s, w[2], K_VALUE, invocation_id(s, ref(s, w[3])->val + (int)w[4]));
         return;
     case SpvOpStore: {
         NEED(3);
@@ -287,14 +300,14 @@ static void region(parser *s, uint32_t label, uint32_t stop, uint32_t break_targ
 static uint32_t declarations(parser *s)
 {
     uint32_t entry = 0, constants[256];
-    int in_function = 0, functions = 0, nconstants = 0, local_size_ok = 0;
+    int in_function = 0, functions = 0, nconstants = 0;
 
     for (size_t at = 5; at < s->n && !s->failed;) {
         unsigned op = s->w[at] & 0xFFFF, len = s->w[at] >> 16;
         const uint32_t *w = s->w + at;
         if (!len || at + len > s->n) { fail(s, "truncated module", op); break; }
         if (op == SpvOpExecutionMode && len >= 6 && w[2] == SpvExecutionModeLocalSize)
-            local_size_ok = w[3] == 8 && w[4] == 1 && w[5] == 1;
+            memcpy(s->p->local, w + 3, 3 * sizeof *w);
         else if (op == SpvOpDecorate && len >= 4 && w[2] == SpvDecorationBinding)
             ref(s, w[1])->binding = (int)w[3] + 1;                  /* 0: none */
         else if (op == SpvOpDecorate && len >= 4 && w[2] == SpvDecorationDescriptorSet && w[3])
@@ -315,7 +328,13 @@ static uint32_t declarations(parser *s)
             id_info *i = ref(s, w[2]);
             uint32_t storage = w[3];
             if (storage == SpvStorageClassInput && i->builtin == SpvBuiltInGlobalInvocationId + 1)
-                i->k = K_ID_VECTOR;
+                i->k = K_ID_VECTOR, i->val = 0;
+            else if (storage == SpvStorageClassInput && i->builtin == SpvBuiltInLocalInvocationId + 1)
+                i->k = K_ID_VECTOR, i->val = 3;
+            else if (storage == SpvStorageClassInput && i->builtin == SpvBuiltInWorkgroupId + 1)
+                i->k = K_ID_VECTOR, i->val = 6;
+            else if (storage == SpvStorageClassInput && i->builtin == SpvBuiltInLocalInvocationIndex + 1)
+                i->k = K_LOCAL_INDEX;
             else if ((storage == SpvStorageClassUniform || storage == SpvStorageClassStorageBuffer) && i->binding == 1)
                 i->k = K_BUFFER_IN;
             else if ((storage == SpvStorageClassUniform || storage == SpvStorageClassStorageBuffer) && i->binding == 2)
@@ -336,13 +355,15 @@ static uint32_t declarations(parser *s)
         }
         at += len;
     }
-    if (!local_size_ok) fail(s, "local size must be 8x1x1", 0);
+    const uint32_t *local = s->p->local;
+    if (!local[0] || !local[1] || !local[2] || local[0] > IR_MAX_LOCAL || local[1] > IR_MAX_LOCAL ||
+        local[2] > IR_MAX_LOCAL || (uint64_t)local[0] * local[1] * local[2] > IR_MAX_LOCAL)
+        fail(s, "unsupported workgroup size", local[0]);
     if (!entry) fail(s, "no function", 0);
     if (s->failed) return 0;
 
     /* Values that must be visible everywhere come before any control flow. */
     s->zero = constant(s, 0);
-    s->invocation = emit(s, IR_ID, 0, 0, 0, 0);
     for (int i = 0; i < nconstants; i++)
         define(s, constants[i], K_VALUE, constant(s, s->id[constants[i]].literal));
     for (int i = 0; i < s->phis; i++)
@@ -360,6 +381,7 @@ int spirv_to_ir(const uint32_t *words, size_t count, ir_program *out, char *erro
     s->error = error;
     s->error_size = error_size;
     out->count = 0;
+    memset(out->local, 0, sizeof out->local);
 
     if (count < 5 || words[0] != SpvMagicNumber) fail(s, "not a SPIR-V module", 0);
     else if (words[3] > MAX_IDS) fail(s, "too many ids", words[3]);

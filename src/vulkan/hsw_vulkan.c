@@ -37,7 +37,7 @@ typedef struct { ir_program program; int reads; } pipeline;
 typedef struct { struct { buffer *buf; VkDeviceSize offset, range; } binding[2]; } set;
 typedef struct set_node { set s; struct set_node *next; } set_node;
 typedef struct { set_node *sets; } pool;
-typedef struct { pipeline *pipe; set *set; uint32_t groups; } dispatch;
+typedef struct { pipeline *pipe; set *set; UINT groups[3]; } dispatch;
 struct VkCommandBuffer_T {
     VK_LOADER_DATA loader;
     pipeline *pipe;
@@ -133,10 +133,11 @@ API void VKAPI_CALL hsw_GetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysic
     l->maxBoundDescriptorSets = 1;
     l->maxPerStageDescriptorStorageBuffers = l->maxDescriptorSetStorageBuffers = 2;
     l->maxPerStageResources = 2;
-    l->maxComputeWorkGroupCount[0] = GEN75_MAX_GROUPS;
-    l->maxComputeWorkGroupCount[1] = l->maxComputeWorkGroupCount[2] = 1;
-    l->maxComputeWorkGroupInvocations = l->maxComputeWorkGroupSize[0] = GEN75_LOCAL_SIZE;
-    l->maxComputeWorkGroupSize[1] = l->maxComputeWorkGroupSize[2] = 1;
+    for (int axis = 0; axis < 3; axis++) {
+        l->maxComputeWorkGroupCount[axis] = 0xFFFF;
+        l->maxComputeWorkGroupSize[axis] = IR_MAX_LOCAL;
+    }
+    l->maxComputeWorkGroupInvocations = IR_MAX_LOCAL;
     l->minMemoryMapAlignment = 64;
     l->minStorageBufferOffsetAlignment = 4;
     l->nonCoherentAtomSize = 64;
@@ -453,7 +454,7 @@ API void VKAPI_CALL hsw_CmdBindDescriptorSets(VkCommandBuffer c, VkPipelineBindP
 API void VKAPI_CALL hsw_CmdDispatch(VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z)
 {
     if (!x || !y || !z) return;
-    if (!c->pipe || !c->set || x > GEN75_MAX_GROUPS || y != 1 || z != 1) { c->status = VK_ERROR_FEATURE_NOT_PRESENT; return; }
+    if (!c->pipe || !c->set || x > 0xFFFF || y > 0xFFFF || z > 0xFFFF) { c->status = VK_ERROR_FEATURE_NOT_PRESENT; return; }
     if (c->count == c->capacity) {
         uint32_t capacity = c->capacity ? c->capacity * 2 : 8;
         dispatch *list = realloc(c->list, capacity * sizeof *list);
@@ -461,7 +462,7 @@ API void VKAPI_CALL hsw_CmdDispatch(VkCommandBuffer c, uint32_t x, uint32_t y, u
         c->list = list;
         c->capacity = capacity;
     }
-    const dispatch d = { c->pipe, c->set, x };
+    const dispatch d = { c->pipe, c->set, { x, y, z } };
     c->list[c->count++] = d;
 }
 

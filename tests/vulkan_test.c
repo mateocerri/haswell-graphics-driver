@@ -10,7 +10,7 @@
 #define INVOCATIONS 1024
 #define IN_BYTES    (256 * 4)
 #define OUT_BYTES   (INVOCATIONS * 4)
-#define SHORT       1000            /* an output deliberately too small */
+#define SHORT       24              /* how many results the second pass has no room for */
 
 #define FUNCTIONS(X) \
     X(CreateInstance) X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) \
@@ -53,8 +53,24 @@ static uint32_t primes(uint32_t id)
     return id > 1;
 }
 
-static const struct { const char *name; uint32_t (*reference)(uint32_t); } tests[] = {
-    { "arithmetic", arithmetic }, { "collatz", collatz }, { "primes", primes } };
+static uint32_t grid(uint32_t at)
+{
+    uint32_t x = at % 15, y = at / 15 % 6, z = at / 90;
+    uint32_t lx = x % 5, ly = y % 3, lz = z % 3;
+    return lx + 10 * ly + 100 * lz + 1000 * (x / 5) + 10000 * (y / 3) + 100000 * (z / 3) +
+           1000000 * (lx + 5 * (ly + 3 * lz));
+}
+
+static uint32_t full(uint32_t at)
+{
+    uint32_t x = at % 64, y = at / 64;
+    return ((x % 32 + 32 * y) & 255) * 0x9E3779B9u + 12345 + x / 32;
+}
+
+static const struct { const char *name; uint32_t (*reference)(uint32_t); uint32_t groups[3], values; } tests[] = {
+    { "arithmetic", arithmetic, { 128, 1, 1 }, 1024 }, { "collatz", collatz, { 128, 1, 1 }, 1024 },
+    { "primes", primes, { 128, 1, 1 }, 1024 }, { "grid", grid, { 3, 2, 2 }, 540 },
+    { "full", full, { 2, 1, 1 }, 1024 } };
 
 static int load_driver(void)
 {
@@ -163,7 +179,7 @@ int main(int argc, char **argv)
 
         /* once with room for every result, once with too little */
         for (int pass = 0; pass < 2; pass++) {
-            uint32_t room = pass ? SHORT : INVOCATIONS;
+            uint32_t values = tests[t].values, room = pass ? values - SHORT : values;
             VkDescriptorBufferInfo info[2] = { { in, 0, VK_WHOLE_SIZE }, { out, 4, room * 4 } };
             VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 2,
                                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, info };
@@ -174,7 +190,7 @@ int main(int argc, char **argv)
             CHECK(vkBeginCommandBuffer(commands, &begin));
             vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
             vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
-            vkCmdDispatch(commands, INVOCATIONS / 8, 1, 1);
+            vkCmdDispatch(commands, tests[t].groups[0], tests[t].groups[1], tests[t].groups[2]);
             CHECK(vkEndCommandBuffer(commands));
             VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
             VkFence fence;

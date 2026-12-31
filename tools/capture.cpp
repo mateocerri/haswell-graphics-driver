@@ -2,7 +2,8 @@
  * Hooks the win32u syscall stubs; runs a plain buffer copy on the official driver.
  * usage: capture.exe [buffer_bytes]     a buffer copy
  *        capture.exe compute            a small compute dispatch
- *        capture.exe compute branch     the same with an if and a loop */
+ *        capture.exe compute branch     the same with an if and a loop
+ *        capture.exe compute group      12x3x2 threads, dispatched 3x2x2 */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -246,7 +247,7 @@ static ID3D12Resource *buffer(ID3D12Device *d, D3D12_HEAP_TYPE type, UINT64 n, D
 
 /* One dispatch of 4 groups of 8 threads writing id * 3 + 7 into a buffer. */
 static int compute(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *ca,
-                   ID3D12GraphicsCommandList *cl, ID3D12Fence *f, int branch)
+                   ID3D12GraphicsCommandList *cl, ID3D12Fence *f, int branch, int group)
 {
     static const char branchy[] =
         "RWByteAddressBuffer o : register(u0);\n"
@@ -261,7 +262,13 @@ static int compute(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocato
         "{ o.Store(id.x * 4, id.x * 3 + 7); }\n";
     ID3DBlob *cs, *rsb, *err = NULL;
     ID3D12RootSignature *rs; ID3D12PipelineState *pso;
-    const char *hlsl = branch ? branchy : plain;
+    static const char grouped[] =
+        "RWByteAddressBuffer o : register(u0);\n"
+        "[numthreads(12,3,2)] void main(uint3 id : SV_DispatchThreadID, uint3 l : SV_GroupThreadID,\n"
+        "                              uint3 g : SV_GroupID)\n"
+        "{ uint i = id.x + 36 * (id.y + 6 * id.z);\n"
+        "  o.Store(i * 4, l.x + 100 * l.y + 10000 * l.z + 100000 * (g.x + 10 * g.y + 100 * g.z)); }\n";
+    const char *hlsl = group ? grouped : branch ? branchy : plain;
     CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &cs, &err));
 
     D3D12_ROOT_PARAMETER param = { D3D12_ROOT_PARAMETER_TYPE_UAV };
@@ -283,7 +290,7 @@ static int compute(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocato
     cl->SetComputeRootSignature(rs);
     cl->SetPipelineState(pso);
     cl->SetComputeRootUnorderedAccessView(0, uav->GetGPUVirtualAddress());
-    cl->Dispatch(4, 1, 1);
+    if (group) cl->Dispatch(3, 2, 2); else cl->Dispatch(4, 1, 1);
     CHECK(cl->Close());
     printf("#### ExecuteCommandLists (compute)\n");
     ID3D12CommandList *lists[] = { cl };
@@ -329,7 +336,8 @@ int main(int argc, char **argv)
     CHECK(d->CreateCommandList(0, qd.Type, ca, NULL, IID_PPV_ARGS(&cl)));
     CHECK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)));
 
-    if (is_compute) return compute(d, q, ca, cl, f, argc > 2 && !strcmp(argv[2], "branch"));
+    if (is_compute) return compute(d, q, ca, cl, f, argc > 2 && !strcmp(argv[2], "branch"),
+                                  argc > 2 && !strcmp(argv[2], "group"));
 
     ID3D12Resource *up = buffer(d, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *down = buffer(d, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST);

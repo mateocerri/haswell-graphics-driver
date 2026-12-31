@@ -18,7 +18,8 @@
 #define IR_OUTPUT_DWORDS 65536  /* size of the output buffer; a power of two */
 
 typedef enum {
-    IR_ID,          /* global invocation index */
+    IR_ID,          /* component imm % 3 of the global (imm < 3), local (< 6) or
+                     * workgroup (< 9) id */
     IR_CONST,       /* imm */
     IR_ADD, IR_AND, IR_OR, IR_XOR,
     IR_SHL, IR_SHR, /* shift by the low 5 bits of b; SHR is logical */
@@ -42,7 +43,15 @@ typedef struct { ir_op op; int a, b, c; uint32_t imm; } ir_inst;
 
 /* A program without WRITE stores its last instruction, which must then be a
  * value, at output[invocation id]. */
-typedef struct { ir_inst inst[IR_MAX]; int count; } ir_program;
+/* local is the workgroup size; all zero means 8x1x1. */
+typedef struct { ir_inst inst[IR_MAX]; int count; uint32_t local[3]; } ir_program;
+
+#define IR_MAX_LOCAL 512        /* invocations in a workgroup */
+
+static inline uint32_t ir_local(const ir_program *p, int axis)
+{
+    return p->local[axis] ? p->local[axis] : axis ? 1 : 8;
+}
 
 static inline int ir_has_value(ir_op op) { return op <= IR_VAR; }
 
@@ -108,8 +117,8 @@ static inline int ir_block_end(const ir_program *p, int from)
 
 /* Reference interpreter, used to check what the hardware computes. The program
  * must be valid (gen75_compile accepts it). */
-static inline uint32_t ir_eval(const ir_program *p, uint32_t id, const uint32_t *input,
-                               uint32_t *output)
+static inline uint32_t ir_eval_at(const ir_program *p, const uint32_t ids[9], const uint32_t *input,
+                                  uint32_t *output)
 {
     uint32_t v[IR_MAX] = { 0 };
     int loop[IR_MAX], depth = 0, iterations = 0;
@@ -119,7 +128,7 @@ static inline uint32_t ir_eval(const ir_program *p, uint32_t id, const uint32_t 
         int k = ir_operands(i->op);
         uint32_t a = k > 0 ? v[i->a] : 0, b = k > 1 ? v[i->b] : 0, c = k > 2 ? v[i->c] : 0;
         switch (i->op) {
-        case IR_ID:     v[n] = id; break;
+        case IR_ID:     v[n] = ids[i->imm]; break;
         case IR_CONST:  v[n] = i->imm; break;
         case IR_ADD:    v[n] = a + b; break;
         case IR_AND:    v[n] = a & b; break;
@@ -158,6 +167,14 @@ static inline uint32_t ir_eval(const ir_program *p, uint32_t id, const uint32_t 
         }
     }
     return p->count ? v[p->count - 1] : 0;
+}
+
+/* Invocation id along x, the others being zero: enough for one-row tests. */
+static inline uint32_t ir_eval(const ir_program *p, uint32_t id, const uint32_t *input,
+                               uint32_t *output)
+{
+    const uint32_t ids[9] = { id, 0, 0, id % ir_local(p, 0), 0, 0, id / ir_local(p, 0) };
+    return ir_eval_at(p, ids, input, output);
 }
 
 #endif

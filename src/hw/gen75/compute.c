@@ -9,9 +9,10 @@
 #define SURFACE_AREA 0x20000u
 #define OUTPUT_AREA  0x30000u       /* 1 KB aligned, as stateless access needs */
 
-#define CURBE        0x000u         /* offsets in the dynamic area */
-#define DESCRIPTOR   0x100u
-#define CURBE_BYTES  0x60u          /* 2 shared registers + local IDs */
+#define DESCRIPTOR   0x000u         /* offsets in the dynamic area */
+#define CURBE        0x400u
+#define SHARED_BYTES 64u            /* 2 registers for all threads of a group */
+#define THREAD_BYTES 96u            /* local x, y, z of 8 channels */
 
 #define OUTPUT_BYTES (IR_OUTPUT_DWORDS * 4)           /* one per invocation at most */
 #define INPUT_AREA   (OUTPUT_AREA + OUTPUT_BYTES)     /* 1 KB aligned too */
@@ -25,24 +26,41 @@ int gen75_compute_init(gen75_compute *c, hsw_device *dev)
     memset(c->bo.cpu, 0, (size_t)c->bo.size);
     c->out = (UINT32 *)((char *)c->bo.cpu + OUTPUT_AREA);
     c->in = (UINT32 *)((char *)c->bo.cpu + INPUT_AREA);
+    return 0;
+}
 
-    /* Per-thread constants: local x of each of the 8 channels. */
+/* Writes the constants and the interface descriptor for a workgroup size.
+ * Returns the number of threads per group. */
+static UINT set_up_group(gen75_compute *c, const ir_program *program, UINT *curbe_bytes, UINT *last_mask)
+{
+    UINT x = ir_local(program, 0), y = ir_local(program, 1), total = x * y * ir_local(program, 2);
+    UINT threads = (total + GEN75_SIMD - 1) / GEN75_SIMD;
     UINT32 *curbe = (UINT32 *)((char *)c->bo.cpu + DYNAMIC_AREA + CURBE);
-    for (int i = 0; i < GEN75_LOCAL_SIZE; i++) curbe[16 + i] = i;
+
+    *curbe_bytes = (SHARED_BYTES + threads * THREAD_BYTES + 63) & ~63u;
+    memset(curbe, 0, *curbe_bytes);
+    for (UINT i = 0; i < total; i++) {
+        UINT32 *thread = curbe + SHARED_BYTES / 4 + i / GEN75_SIMD * (THREAD_BYTES / 4);
+        thread[i % GEN75_SIMD] = i % x;
+        thread[GEN75_SIMD + i % GEN75_SIMD] = i / x % y;
+        thread[2 * GEN75_SIMD + i % GEN75_SIMD] = i / (x * y);
+    }
+    *last_mask = 0xFFu >> (threads * GEN75_SIMD - total);
 
     const UINT32 descriptor[8] = {
         0,              /* kernel, relative to the instruction base */
         0, 0, 0,        /* flags, samplers, binding table */
-        0x00010000,     /* one per-thread constant register */
-        1,              /* threads per group */
+        0x00030000,     /* three per-thread constant registers */
+        threads,        /* threads per group */
         2,              /* shared constant registers */
         0
     };
     memcpy((char *)c->bo.cpu + DYNAMIC_AREA + DESCRIPTOR, descriptor, sizeof descriptor);
-    return 0;
+    return threads;
 }
 
-static UINT build_batch(gen75_compute *c, UINT groups)
+static UINT build_batch(gen75_compute *c, const UINT groups[3], UINT threads, UINT curbe_bytes,
+                        UINT last_mask)
 {
     UINT32 *p = c->batch;
     memset(p, 0, HSW_BATCH_BYTES);
@@ -55,10 +73,10 @@ static UINT build_batch(gen75_compute *c, UINT groups)
     EMIT(0x11000001, 0xB024, 0x00000000);
     EMIT(0x11000001, 0x4040, 0x87FD007F);
     EMIT(0x70000006, 0, 0x008B0044, 0, 0x000003B8, 0x80000000, 0, 0);   /* MEDIA_VFE_STATE */
-    EMIT(0x70010002, 0, CURBE_BYTES, CURBE);                 /* MEDIA_CURBE_LOAD */
+    EMIT(0x70010002, 0, curbe_bytes, CURBE);                 /* MEDIA_CURBE_LOAD */
     EMIT(0x70020002, 0, 0x400, DESCRIPTOR);                  /* INTERFACE_DESCRIPTOR_LOAD */
     EMIT(0x71050009,                                         /* GPGPU_WALKER, SIMD8 */
-         0, 0, 0, groups, 0, 1, 0, 1, 0xFFFFFFFF, 0x000000FF);
+         0, (threads - 1) << 8, 0, groups[0], 0, groups[1], 0, groups[2], 0xFFFFFFFF, last_mask);
     EMIT(0x70040000, 0x80);                                  /* MEDIA_STATE_FLUSH */
     EMIT(0x02800000);                                        /* MI_ARB_CHECK */
 
@@ -70,15 +88,21 @@ static UINT build_batch(gen75_compute *c, UINT groups)
     return (UINT)(p - c->batch) * 4;
 }
 
-int gen75_run(gen75_compute *c, UINT groups, const ir_program *program, gen75_buffer in, gen75_buffer out)
+int gen75_run(gen75_compute *c, const UINT groups[3], const ir_program *program, gen75_buffer in,
+              gen75_buffer out)
 {
-    if (!groups || groups > GEN75_MAX_GROUPS) return 1;
+    UINT curbe_bytes, last_mask;
+    for (int axis = 0; axis < 3; axis++)
+        if (!groups[axis] || groups[axis] > 0xFFFF) return 1;
     if (gen75_compile(program, in, out, (UINT32 *)((char *)c->bo.cpu + SHADER_AREA))) return 1;
-    return hsw_submit(c->dev, c->batch, build_batch(c, groups));
+    UINT threads = set_up_group(c, program, &curbe_bytes, &last_mask);
+    return hsw_submit(c->dev, c->batch, build_batch(c, groups, threads, curbe_bytes, last_mask));
 }
 
 int gen75_dispatch(gen75_compute *c, UINT groups, const ir_program *program)
 {
     const gen75_buffer in = { INPUT_AREA, IR_INPUT_DWORDS }, out = { OUTPUT_AREA, IR_OUTPUT_DWORDS };
-    return gen75_run(c, groups, program, in, out);
+    const UINT grid[3] = { groups, 1, 1 };
+    if (groups > GEN75_MAX_GROUPS) return 1;
+    return gen75_run(c, grid, program, in, out);
 }
