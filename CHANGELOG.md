@@ -32,6 +32,7 @@ Not released yet.
 - Division and remainder by a constant power of two are a shift or a mask
 - Reads and writes of neighbouring buffer elements share a message, up to four
   dwords each; test dispatches run 8 to 15% faster
+- Dynamic uniform and storage buffers
 - `R8`, `RG8`, 16 bit float and sRGB images
 - Flat fragment shader inputs (float vectors)
 - Image format queries answer for the formats and uses that work

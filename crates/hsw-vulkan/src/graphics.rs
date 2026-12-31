@@ -138,7 +138,7 @@ impl Default for Bound {
                 color: ptr::null(),
                 depth: ptr::null(),
             },
-            set: [ptr::null(); ir::SETS],
+            set: NO_SETS,
             indices: (ptr::null(), 0, false),
             blend_constants: [0.0; 4],
             buffers: [(ptr::null(), 0); VERTEX_BINDINGS],
@@ -1210,7 +1210,7 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
             let mut buffers: Buffers = [codegen::Buffer::default(); ir::BUFFERS];
             for (slot, buffer) in buffers.iter_mut().enumerate().take(BINDINGS) {
                 if pipeline.uses >> slot & 1 != 0 {
-                    *buffer = resolve(bound_at(&bound.set, pipeline.sets, slot)?, base)?;
+                    *buffer = resolve(&bound_at(&bound.set, pipeline.sets, slot)?, base)?;
                 }
             }
             gpu.push.write(0, &push[..]);

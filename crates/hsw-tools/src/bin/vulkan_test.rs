@@ -1095,14 +1095,20 @@ struct Push {
 
 fn test_buffers(gpu: &Gpu, queue: *mut c_void, commands: *mut c_void) -> Result<bool, i32> {
     const BINDINGS: [u32; 4] = [0, 2, 31, 63];
+    // the two inputs are dynamic, and start this far into their buffers
+    const OFFSETS: [u32; 2] = [16, 32];
+    let kind = |i: usize| match i {
+        0 | 1 => vk::DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+        _ => vk::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    };
     let device = gpu.device;
     let mut bufs = Vec::new();
     for _ in 0..4 {
-        bufs.push(make_buffer(gpu, OUT_BYTES as u64 + 8)?);
+        bufs.push(make_buffer(gpu, OUT_BYTES as u64 + 8 + 32)?);
     }
     let words = (OUT_BYTES + 8) / 4;
-    let a = mapped(bufs[0].data, words);
-    let b = mapped(bufs[1].data, words);
+    let a = &mut mapped(bufs[0].data, words + 8)[OFFSETS[0] as usize / 4..];
+    let b = &mut mapped(bufs[1].data, words + 8)[OFFSETS[1] as usize / 4..];
     let total = mapped(bufs[2].data, words);
     let out = mapped(bufs[3].data, words);
     for i in 0..256u32 {
@@ -1120,7 +1126,7 @@ fn test_buffers(gpu: &Gpu, queue: *mut c_void, commands: *mut c_void) -> Result<
     let bindings: [vk::DescriptorSetLayoutBinding; 4] =
         std::array::from_fn(|i| vk::DescriptorSetLayoutBinding {
             binding: BINDINGS[i],
-            descriptor_type: vk::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_type: kind(i),
             descriptor_count: 1,
             stage_flags: vk::SHADER_STAGE_COMPUTE_BIT,
             immutable_samplers: null(),
@@ -1128,7 +1134,7 @@ fn test_buffers(gpu: &Gpu, queue: *mut c_void, commands: *mut c_void) -> Result<
     let infos: [vk::DescriptorBufferInfo; 4] = std::array::from_fn(|i| vk::DescriptorBufferInfo {
         buffer: bufs[i].buffer,
         offset: 0,
-        range: vk::WHOLE_SIZE,
+        range: OUT_BYTES as u64 + 8,
     });
     let set_layout_info = vk::DescriptorSetLayoutCreateInfo {
         s_type: vk::structure_type::DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -1201,7 +1207,7 @@ fn test_buffers(gpu: &Gpu, queue: *mut c_void, commands: *mut c_void) -> Result<
             dst_binding: BINDINGS[i],
             dst_array_element: 0,
             descriptor_count: 1,
-            descriptor_type: vk::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_type: kind(i),
             image_info: null(),
             buffer_info: &infos[i],
             texel_buffer_view: null(),
@@ -1240,8 +1246,8 @@ fn test_buffers(gpu: &Gpu, queue: *mut c_void, commands: *mut c_void) -> Result<
             0,
             1,
             &set,
-            0,
-            null(),
+            2,
+            OFFSETS.as_ptr(),
         );
     }
     for p in &push {
@@ -1524,7 +1530,8 @@ fn test_lifetimes(
     }
     let end = holdings();
     let (bytes, handles) = (end.0 - start.0, end.1 - start.1);
-    let leaked = bytes > MIB / 2 || handles > 8;
+    // runs differ by hundreds of KiB; 1 KiB leaked a round would be 2 MiB
+    let leaked = bytes > MIB || handles > 8;
     println!(
         "recycling    {ROUNDS} rounds, {wrong} wrong, grew {} KiB and {handles} handles",
         bytes / 1024

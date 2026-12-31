@@ -248,20 +248,45 @@ struct Binding {
 
 struct Set {
     bindings: [Binding; BINDINGS],
+    /// Which bindings take an offset when the set is bound, a bit each.
+    dynamic: u32,
 }
 
 /// The descriptor sets bound at one bind point.
-type Sets = [*const Set; ir::SETS];
+#[derive(Clone, Copy)]
+struct Sets {
+    set: [*const Set; ir::SETS],
+    /// Each set's dynamic offsets, in the order of its dynamic bindings.
+    offsets: [[u32; DYNAMIC]; ir::SETS],
+}
+
+/// Dynamic buffers in one descriptor set.
+const DYNAMIC: usize = 12;
+
+const NO_SETS: Sets = Sets {
+    set: [ptr::null(); ir::SETS],
+    offsets: [[0; DYNAMIC]; ir::SETS],
+};
+
+/// A set layout's handle: how far the bindings go, and above that a bit for
+/// each dynamic one.
+const BOUND_BITS: u32 = 32;
 
 /// What is bound at a shader's buffer or texture slot, for a pipeline whose
-/// layout has `sets` descriptor sets.
-unsafe fn bound_at<'a>(bound: &Sets, sets: usize, slot: usize) -> Option<&'a Binding> {
+/// layout has `sets` descriptor sets, with the dynamic offset added.
+unsafe fn bound_at(bound: &Sets, sets: usize, slot: usize) -> Option<Binding> {
     let (set, binding) = if sets > 1 {
         (slot / ir::SET_BINDINGS, slot % ir::SET_BINDINGS)
     } else {
         (0, slot)
     };
-    Some(&bound[set].as_ref()?.bindings[binding])
+    let descriptors = bound.set[set].as_ref()?;
+    let mut found = descriptors.bindings[binding];
+    if binding < 32 && descriptors.dynamic >> binding & 1 != 0 {
+        let ordinal = (descriptors.dynamic & ((1 << binding) - 1)).count_ones();
+        found.offset += u64::from(bound.offsets[set][ordinal as usize]);
+    }
+    Some(found)
 }
 #[derive(Default)]
 struct DescriptorPool {
@@ -311,7 +336,7 @@ impl Commands {
             bound: graphics::Bound::default(),
             pass: (ptr::null(), ptr::null(), 0),
             continues_pass: false,
-            set: [ptr::null(); ir::SETS],
+            set: NO_SETS,
             push: [0; PUSH_BYTES / 4],
             list: Vec::new(),
             status: vk::SUCCESS,
@@ -477,6 +502,8 @@ unsafe extern "system" fn get_properties(_: PhysicalHandle, out: *mut u8) {
     );
     word(at::LIMITS_MAXDESCRIPTORSETUNIFORMBUFFERS, BINDINGS as u32);
     long(at::LIMITS_MINUNIFORMBUFFEROFFSETALIGNMENT, 16);
+    word(at::LIMITS_MAXDESCRIPTORSETUNIFORMBUFFERSDYNAMIC, 8);
+    word(at::LIMITS_MAXDESCRIPTORSETSTORAGEBUFFERSDYNAMIC, 4);
     word(at::LIMITS_MAXVIEWPORTS, 1);
     for axis in 0..2 {
         word(at::LIMITS_MAXVIEWPORTDIMENSIONS + axis * 4, MAX_IMAGE);
@@ -811,24 +838,41 @@ unsafe extern "system" fn create_descriptor_set_layout(
             || b.descriptor_count != 1
             // samplers fixed in the layout are not implemented
             || sampled && !b.immutable_samplers.is_null()
-            || !matches!(
-                b.descriptor_type,
-                vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                    | vk::DESCRIPTOR_TYPE_STORAGE_BUFFER
-                    | vk::DESCRIPTOR_TYPE_UNIFORM_BUFFER
-            )
+            || dynamic(b.descriptor_type) && b.binding >= BOUND_BITS
+            || !(dynamic(b.descriptor_type)
+                || matches!(
+                    b.descriptor_type,
+                    vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                        | vk::DESCRIPTOR_TYPE_STORAGE_BUFFER
+                        | vk::DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                ))
         {
             return vk::ERROR_FEATURE_NOT_PRESENT;
         }
     }
     // the handle says how far the bindings go
     let bindings = slice((*info).bindings, (*info).binding_count);
-    *out = bindings
+    let bound = bindings
         .iter()
         .map(|b| u64::from(b.binding) + 1)
         .max()
         .unwrap_or(1);
+    let mask = bindings
+        .iter()
+        .filter(|b| dynamic(b.descriptor_type))
+        .fold(0u32, |mask, b| mask | 1 << b.binding);
+    if mask.count_ones() as usize > DYNAMIC {
+        return vk::ERROR_FEATURE_NOT_PRESENT;
+    }
+    *out = u64::from(mask) << BOUND_BITS | bound;
     vk::SUCCESS
+}
+
+fn dynamic(descriptor_type: u32) -> bool {
+    matches!(
+        descriptor_type,
+        vk::DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC | vk::DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+    )
 }
 
 unsafe extern "system" fn create_pipeline_layout(
@@ -843,7 +887,10 @@ unsafe extern "system" fn create_pipeline_layout(
         |r: &vk::PushConstantRange| u64::from(r.offset) + u64::from(r.size) > PUSH_BYTES as u64;
     // several sets share the slots out between them
     let layouts = slice(info.set_layouts, info.set_layout_count);
-    let crowded = layouts.len() > 1 && layouts.iter().any(|&l| l > ir::SET_BINDINGS as u64);
+    let crowded = layouts.len() > 1
+        && layouts
+            .iter()
+            .any(|&l| l & u64::from(u32::MAX) > ir::SET_BINDINGS as u64);
     if layouts.len() > ir::SETS || crowded || ranges.iter().any(too_far) {
         return vk::ERROR_FEATURE_NOT_PRESENT;
     }
@@ -975,8 +1022,10 @@ unsafe extern "system" fn allocate_descriptor_sets(
             view: ptr::null(),
             sampler: ptr::null(),
         };
+        let layout = *(*info).set_layouts.add(i);
         let mut set = Box::new(Set {
             bindings: [unbound; BINDINGS],
+            dynamic: (layout >> BOUND_BITS) as u32,
         });
         *out.add(i) = &raw mut *set as u64;
         pool.sets.push(set); // freed with the pool
@@ -1122,20 +1171,26 @@ unsafe extern "system" fn cmd_bind_descriptor_sets(
     first: u32,
     count: u32,
     sets: *const u64,
-    _: u32,
-    _: *const u32,
+    offset_count: u32,
+    offsets: *const u32,
 ) {
     let c = &mut (*commands).object;
     let bound = match bind_point {
         vk::PIPELINE_BIND_POINT_GRAPHICS => &mut c.bound.set,
         _ => &mut c.set,
     };
-    for (to, &set) in bound
-        .iter_mut()
-        .skip(first as usize)
-        .zip(slice(sets, count))
-    {
-        *to = set as *const Set;
+    // the offsets go to the dynamic bindings, set after set
+    let mut offsets = slice(offsets, offset_count).iter();
+    for (at, &set) in (first as usize..ir::SETS).zip(slice(sets, count)) {
+        let set = set as *const Set;
+        bound.set[at] = set;
+        let taken = set.as_ref().map_or(0, |s| s.dynamic.count_ones());
+        for (to, &from) in bound.offsets[at]
+            .iter_mut()
+            .zip(offsets.by_ref().take(taken as usize))
+        {
+            *to = from;
+        }
     }
 }
 unsafe extern "system" fn cmd_push_constants(
@@ -1236,7 +1291,7 @@ unsafe fn run(gpu: &mut Gpu, d: &Dispatch) -> vk::Result {
     for (i, slot) in buffers.iter_mut().enumerate().take(BINDINGS) {
         if pipeline.uses >> i & 1 != 0 {
             let base = gpu.compute.base();
-            match bound_at(&d.set, pipeline.sets, i).and_then(|b| resolve(b, base)) {
+            match bound_at(&d.set, pipeline.sets, i).and_then(|b| resolve(&b, base)) {
                 Some(buffer) => *slot = buffer,
                 None => return vk::ERROR_UNKNOWN,
             }

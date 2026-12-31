@@ -125,7 +125,8 @@ compiler schedules instructions.
 
 It measures the growth of the process over 2000 rounds. One run grew 768 KiB and
 failed; four others grew between -416 and 176 KiB. A real leak grows with the
-number of rounds in every run, so repeat before looking for one.
+number of rounds in every run. The limit is 1 MiB, half of what 1 KiB a round
+would make.
 
 ## A whole region of GPU addresses is refused
 
