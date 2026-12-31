@@ -69,8 +69,14 @@ fn state(width: u32, height: u32) -> Vec<(u32, Vec<u32>)> {
             DYNAMIC_AREA + SF_CLIP_VP + 0x20,
             [-1.0f32, 1.0, -1.0, 1.0].map(f32::to_bits).to_vec(),
         ),
-        (DYNAMIC_AREA + CC_VP, [0.0f32, 1.0].map(f32::to_bits).to_vec()),
-        (DYNAMIC_AREA + SAMPLER, vec![0x0000_0001, 0x000E_0001, 0, 0x0007_E000]),
+        (
+            DYNAMIC_AREA + CC_VP,
+            [0.0f32, 1.0].map(f32::to_bits).to_vec(),
+        ),
+        (
+            DYNAMIC_AREA + SAMPLER,
+            vec![0x0000_0001, 0x000E_0001, 0, 0x0007_E000],
+        ),
         (DYNAMIC_AREA + BLEND, vec![0x0010_8021, 0x0000_000B]),
         (DYNAMIC_AREA + COLOR_CALC, vec![0, 0x0000_007F]),
     ]

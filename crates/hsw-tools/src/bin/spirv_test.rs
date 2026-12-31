@@ -3,6 +3,9 @@
 //! usage: spirv_test [--submit] [name]   (the shaders come from build/shaders)
 //! Port of tests/spirv_test.c.
 
+// The references spell out what each shader does, the long way.
+#![allow(clippy::manual_clamp, clippy::manual_memcpy)]
+
 use hsw::gen75::codegen;
 use hsw::gen75::compute::Compute;
 use hsw::ir::{self, Memory, Program};
@@ -47,7 +50,7 @@ fn collatz(_input: &[u32], id: u32) -> u32 {
 fn primes(_input: &[u32], id: u32) -> u32 {
     let mut d = 2u32;
     while d.wrapping_mul(d) <= id {
-        if id % d == 0 {
+        if id.is_multiple_of(d) {
             return 0;
         }
         d += 1;
@@ -201,7 +204,8 @@ fn shared_reference(id: u32, size: u32) -> u32 {
     let mut sum = 0u32;
     for j in 0..5u32 {
         let index = first.wrapping_add((id - first + j) % size);
-        sum = sum.wrapping_add(WEIGHT[j as usize].wrapping_mul(index.wrapping_mul(3).wrapping_add(1)));
+        sum = sum
+            .wrapping_add(WEIGHT[j as usize].wrapping_mul(index.wrapping_mul(3).wrapping_add(1)));
     }
     sum
 }
@@ -310,9 +314,7 @@ fn vectors_reference(input: &[u32], at: u32, size: u32) -> u32 {
     }
     t[(id & 3) as usize] = 99;
     let next = id.wrapping_sub(l).wrapping_add((l + 1) % size);
-    let y = 1u32
-        .wrapping_add((id & 3).wrapping_mul(v[1]))
-        ^ pick[2];
+    let y = 1u32.wrapping_add((id & 3).wrapping_mul(v[1])) ^ pick[2];
 
     match at % 8 {
         0..=2 => pick[(at % 8) as usize],
@@ -384,7 +386,7 @@ fn calls(input: &[u32], id: u32) -> u32 {
     }
     let mut m = id;
     while m < id + 32 && !found {
-        if m % of == 0 {
+        if m.is_multiple_of(of) {
             multiple = m;
             found = true;
         }
@@ -453,7 +455,11 @@ fn matrices_reference(input: &[u32], at: u32, size: u32) -> u32 {
     }
     table[(id & 15) as usize] = table[(id & 15) as usize].wrapping_add(100);
     let chosen = x[1] & 3;
-    let seen = id.wrapping_add(if ((y[0] + (id & 1)) & 3) == (y[0] & 3) { 7 } else { 0 });
+    let seen = id.wrapping_add(if ((y[0] + (id & 1)) & 3) == (y[0] & 3) {
+        7
+    } else {
+        0
+    });
     let counter = 3u32
         .wrapping_add(PRIMES[(id & 7) as usize])
         .wrapping_add(PRIMES[(x[3] & 7) as usize]);
@@ -468,7 +474,9 @@ fn matrices_reference(input: &[u32], at: u32, size: u32) -> u32 {
         2 => along[0]
             .wrapping_add(along[1].wrapping_mul(256))
             .wrapping_add(along[2].wrapping_mul(65536)),
-        3 => (2u32.wrapping_mul(a[1][0])).wrapping_add(2u32.wrapping_mul(a[0][2]).wrapping_mul(256)),
+        3 => {
+            (2u32.wrapping_mul(a[1][0])).wrapping_add(2u32.wrapping_mul(a[0][2]).wrapping_mul(256))
+        }
         4 => x[0]
             .wrapping_mul(y[2])
             .wrapping_add(x[1].wrapping_mul(y[2]).wrapping_mul(256))
@@ -551,30 +559,150 @@ struct Test {
 }
 
 const TESTS: &[Test] = &[
-    Test { name: "vectors", reference: vectors, groups: [16, 1, 1], values: 8192 },
-    Test { name: "vectors_wide", reference: vectors_wide, groups: [1, 1, 1], values: 8192 },
-    Test { name: "matrices", reference: matrices, groups: [16, 1, 1], values: 16384 },
-    Test { name: "matrices_wide", reference: matrices_wide, groups: [1, 1, 1], values: 16384 },
-    Test { name: "switch", reference: switches, groups: [16, 1, 1], values: 1024 },
-    Test { name: "switch_wide", reference: switches, groups: [1, 1, 1], values: 1024 },
-    Test { name: "calls", reference: calls, groups: [16, 1, 1], values: 1024 },
-    Test { name: "calls_wide", reference: calls, groups: [1, 1, 1], values: 1024 },
-    Test { name: "shared_one", reference: shared_one, groups: [1, 1, 1], values: 8 },
-    Test { name: "shared", reference: shared_64, groups: [128, 1, 1], values: 8192 },
-    Test { name: "shared_wide", reference: shared_wide, groups: [16, 1, 1], values: 16384 },
-    Test { name: "atomics", reference: atomics, groups: [4, 1, 1], values: 65536 },
-    Test { name: "atomics_wide", reference: atomics_wide, groups: [1, 1, 1], values: 65536 },
-    Test { name: "arithmetic", reference: arithmetic, groups: [128, 1, 1], values: 1024 },
-    Test { name: "collatz", reference: collatz, groups: [128, 1, 1], values: 1024 },
-    Test { name: "primes", reference: primes, groups: [128, 1, 1], values: 1024 },
-    Test { name: "grid", reference: grid, groups: [3, 2, 2], values: 540 },
-    Test { name: "full", reference: full, groups: [2, 1, 1], values: 1024 },
-    Test { name: "math", reference: math, groups: [16, 1, 1], values: 1024 },
-    Test { name: "collatz_wide", reference: collatz, groups: [1, 1, 1], values: 1024 },
-    Test { name: "math_wide", reference: math, groups: [1, 1, 1], values: 1024 },
-    Test { name: "grid_wide", reference: grid_wide, groups: [3, 2, 2], values: 9828 },
-    Test { name: "divide", reference: divide, groups: [16, 1, 1], values: 1024 },
-    Test { name: "divide_wide", reference: divide, groups: [1, 1, 1], values: 1024 },
+    Test {
+        name: "vectors",
+        reference: vectors,
+        groups: [16, 1, 1],
+        values: 8192,
+    },
+    Test {
+        name: "vectors_wide",
+        reference: vectors_wide,
+        groups: [1, 1, 1],
+        values: 8192,
+    },
+    Test {
+        name: "matrices",
+        reference: matrices,
+        groups: [16, 1, 1],
+        values: 16384,
+    },
+    Test {
+        name: "matrices_wide",
+        reference: matrices_wide,
+        groups: [1, 1, 1],
+        values: 16384,
+    },
+    Test {
+        name: "switch",
+        reference: switches,
+        groups: [16, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "switch_wide",
+        reference: switches,
+        groups: [1, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "calls",
+        reference: calls,
+        groups: [16, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "calls_wide",
+        reference: calls,
+        groups: [1, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "shared_one",
+        reference: shared_one,
+        groups: [1, 1, 1],
+        values: 8,
+    },
+    Test {
+        name: "shared",
+        reference: shared_64,
+        groups: [128, 1, 1],
+        values: 8192,
+    },
+    Test {
+        name: "shared_wide",
+        reference: shared_wide,
+        groups: [16, 1, 1],
+        values: 16384,
+    },
+    Test {
+        name: "atomics",
+        reference: atomics,
+        groups: [4, 1, 1],
+        values: 65536,
+    },
+    Test {
+        name: "atomics_wide",
+        reference: atomics_wide,
+        groups: [1, 1, 1],
+        values: 65536,
+    },
+    Test {
+        name: "arithmetic",
+        reference: arithmetic,
+        groups: [128, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "collatz",
+        reference: collatz,
+        groups: [128, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "primes",
+        reference: primes,
+        groups: [128, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "grid",
+        reference: grid,
+        groups: [3, 2, 2],
+        values: 540,
+    },
+    Test {
+        name: "full",
+        reference: full,
+        groups: [2, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "math",
+        reference: math,
+        groups: [16, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "collatz_wide",
+        reference: collatz,
+        groups: [1, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "math_wide",
+        reference: math,
+        groups: [1, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "grid_wide",
+        reference: grid_wide,
+        groups: [3, 2, 2],
+        values: 9828,
+    },
+    Test {
+        name: "divide",
+        reference: divide,
+        groups: [16, 1, 1],
+        values: 1024,
+    },
+    Test {
+        name: "divide_wide",
+        reference: divide,
+        groups: [1, 1, 1],
+        values: 1024,
+    },
 ];
 
 /// Runs every workgroup of the grid on the interpreter.
@@ -594,7 +722,9 @@ fn load_spirv(name: &str) -> Vec<u32> {
     let path = format!("{SHADER_DIR}\\{name}.spv");
     match std::fs::read(&path) {
         Ok(bytes) => bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(MAX_WORDS)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect(),
@@ -633,8 +763,14 @@ fn main() {
     };
 
     let offline = test_buffers(
-        codegen::Buffer { offset: 0, dwords: ir::INPUT_DWORDS },
-        codegen::Buffer { offset: 0, dwords: ir::OUTPUT_DWORDS },
+        codegen::Buffer {
+            offset: 0,
+            dwords: ir::INPUT_DWORDS,
+        },
+        codegen::Buffer {
+            offset: 0,
+            dwords: ir::OUTPUT_DWORDS,
+        },
     );
     let mut output = vec![!0u32; ir::OUTPUT_DWORDS as usize];
     let mut failed = 0;
@@ -681,7 +817,10 @@ fn main() {
         for id in 0..test.values {
             let expected = (test.reference)(&input, id);
             if output[id as usize] != expected && wrong < 12 {
-                println!("  at {id}: got {}, expected {expected}", output[id as usize]);
+                println!(
+                    "  at {id}: got {}, expected {expected}",
+                    output[id as usize]
+                );
             }
             wrong += (output[id as usize] != expected) as i32;
         }

@@ -57,21 +57,17 @@ installs a driver or changes system settings.
 
 ## Build
 
-Needs Visual Studio 2022 (or Build Tools) with C++ and its CMake tools, and a
-Windows SDK. For the SPIR-V parts, first run `pwsh -File tools\fetch-deps.ps1`, which
-downloads Khronos headers and `glslang` into `third_party\`. `build.cmd` configures with CMake, builds and runs the offline tests.
+Written in Rust, with no external crates. Needs [Rust](https://rustup.rs) with the
+MSVC toolchain, and a Windows SDK. To test the SPIR-V front end, first run
+`pwsh -File tools\fetch-deps.ps1`, which downloads `glslang` and Khronos headers
+into `third_party\`.
 
 ```
 .\build.cmd
 ```
 
-With CMake 3.20 or newer on your `PATH` you can also run it directly:
-
-```
-cmake -S . -B build
-cmake --build build --config Release
-ctest --test-dir build -C Release
-```
+It builds everything and runs the offline tests. The Vulkan driver is
+`target\release\hsw_vulkan.dll`.
 
 ## Run
 
@@ -79,26 +75,26 @@ Run these from the repository root, in PowerShell 7. Without `--submit` nothing 
 sent to the GPU.
 
 ```
-pwsh -File tools\run-safe.ps1 build\probe.exe --submit
-pwsh -File tools\run-safe.ps1 build\draw.exe triangle --submit    # build\triangle.bmp
-pwsh -File tools\run-safe.ps1 build\draw.exe fill --submit
-pwsh -File tools\run-safe.ps1 build\compute.exe 128 --submit
-pwsh -File tools\run-safe.ps1 build\compiler_test.exe 300 12345 --submit
-pwsh -File tools\run-safe.ps1 build\spirv_test.exe --submit
-pwsh -File tools\run-safe.ps1 build\vulkan_test.exe --submit
+pwsh -File tools\run-safe.ps1 target\release\draw.exe triangle --submit    # build\triangle.bmp
+pwsh -File tools\run-safe.ps1 target\release\draw.exe fill --submit
+pwsh -File tools\run-safe.ps1 target\release\compute_test.exe 128 --submit
+pwsh -File tools\run-safe.ps1 target\release\compiler_test.exe 300 12345 --submit
+pwsh -File tools\run-safe.ps1 target\release\spirv_test.exe --submit
+pwsh -File tools\run-safe.ps1 target\release\vulkan_test.exe --submit
 
 tools\build-loader.cmd
-pwsh -File tools\run-safe.ps1 build\vulkan_test.exe --submit third_party\build-loader\loader\vulkan-1.dll
+pwsh -File tools\run-safe.ps1 target\release\vulkan_test.exe --submit third_party\build-loader\loader\vulkan-1.dll
 ```
 
-Research tools, which replay what Intel's driver does:
+`tools\research\` holds two C programs that observe Intel's driver, built with
+Visual Studio's compiler:
 
 ```
+tools\research\build.cmd
 New-Item -ItemType Directory -Force captures
 .\build\capture.exe 4096 > captures\run.txt
-pwsh -File tools\run-safe.ps1 build\replay.exe --submit
+pwsh -File tools\run-safe.ps1 build\probe.exe --submit
 ```
-
 `run-safe.ps1` adds a time limit, checks for display resets and blocks further runs
 after a failure.
 
@@ -107,11 +103,9 @@ your user name and environment variables.
 
 ## Layout
 
-- `src/kmt/` kernel interface layer and test programs
-- `src/compiler/` intermediate representation and SPIR-V front end
-- `src/vulkan/` Vulkan driver
-- `src/hw/gen75/` Haswell commands, instruction encoding, code generation,
-  renderer and compute
-- `tests/` `eu_test` and `compiler_test`; `ctest` runs their offline parts
-- `tools/capture.cpp` logs what Intel's driver sends to the kernel
-- `tools/run-safe.ps1` guarded test runner
+- `crates/hsw/` the core: `ir`, the `spirv` front end, the `kmt` kernel interface,
+  and `gen75` (instruction encoding, code generation, compute, renderer)
+- `crates/hsw-vulkan/` Vulkan driver
+- `crates/hsw-tools/` test programs
+- `tests/shaders/` GLSL compute shaders the tests run
+- `tools/research/` logs what Intel's driver sends to the kernel- `tools/run-safe.ps1` guarded test runner

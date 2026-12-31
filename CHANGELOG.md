@@ -4,6 +4,12 @@ Not released yet.
 
 ## Unreleased
 
+### Port to Rust
+- The driver, its tools and tests are Rust, built with Cargo, without external
+  crates. Kernels match the C compiler's byte for byte on 80,000 random programs.
+- Compiling shaders from several threads is now safe.
+- The replay tool, which the renderer replaced, is gone.
+
 ### Shader compiler
 - SPIR-V compute shaders: integer and float maths, division and built-ins
 - Control flow with `continue`, early return and inlined functions

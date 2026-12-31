@@ -152,10 +152,10 @@ impl<'w> Translator<'w> {
 
     /// Scalar c of a value; a scalar stands for all of them.
     fn comp(&self, id: u32, c: usize) -> Result<u32> {
-        if let Kind::Value(v) = &self.id(id)?.kind {
-            if let Some(&v) = v.get(if v.len() == 1 { 0 } else { c }) {
-                return Ok(v);
-            }
+        if let Kind::Value(v) = &self.id(id)?.kind
+            && let Some(&v) = v.get(if v.len() == 1 { 0 } else { c })
+        {
+            return Ok(v);
         }
         unsupported("operand is not a supported value", id)
     }

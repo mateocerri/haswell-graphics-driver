@@ -46,7 +46,7 @@ fn bmp(px: &[u32]) -> Vec<u8> {
     f.extend_from_slice(&(W * 3 * H).to_le_bytes());
     f.extend_from_slice(&[0; 16]); // resolution, colours used and important
     // W * 3 is a multiple of 4: no row padding
-    for t in px.chunks_exact(4) {
+    for t in px.as_chunks::<4>().0 {
         f.extend_from_slice(&[t[2] as u8, t[1] as u8, t[0] as u8]);
     }
     f

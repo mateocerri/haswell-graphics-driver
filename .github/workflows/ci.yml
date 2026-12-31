@@ -28,6 +28,9 @@ jobs:
       - name: Fetch dependencies
         shell: pwsh
         run: ./tools/fetch-deps.ps1
+      - name: Formatting and lints
+        shell: cmd
+        run: cargo fmt --check && cargo clippy --release --all-targets -- -D warnings
       - name: Build and test
         shell: cmd
         run: .\build.cmd

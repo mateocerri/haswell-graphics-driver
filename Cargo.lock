@@ -11,6 +11,7 @@ name = "hsw-tools"
 version = "0.0.0"
 dependencies = [
  "hsw",
+ "hsw-vulkan",
 ]
 
 [[package]]

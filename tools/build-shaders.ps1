@@ -1,0 +1,29 @@
+# Compile the test shaders to SPIR-V in build\shaders, with the glslang that
+# tools\fetch-deps.ps1 downloads. Does nothing, and says so, without it.
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot
+$glslang = Join-Path $root 'third_party\glslang\bin\glslang.exe'
+if (-not (Test-Path $glslang)) {
+    Write-Host 'shaders skipped: run tools\fetch-deps.ps1 to test the SPIR-V front end'
+    exit 3
+}
+$source = Join-Path $root 'tests\shaders'
+$out = Join-Path $root 'build\shaders'
+New-Item -ItemType Directory -Force $out | Out-Null
+
+function Invoke-Glslang($name, $output, $defines) {
+    $target = Join-Path $out "$output.spv"
+    & $glslang -V --quiet @defines (Join-Path $source "$name.comp") -o $target
+    if ($LASTEXITCODE) { throw "glslang failed on $output" }
+}
+
+foreach ($name in 'arithmetic', 'collatz', 'primes', 'grid', 'full', 'math', 'buffers', 'divide',
+                  'shared', 'atomics', 'vectors', 'calls', 'matrices', 'switch') {
+    Invoke-Glslang $name $name @()
+}
+# the same shaders with workgroups large enough to need SIMD16
+foreach ($name in 'switch', 'matrices', 'calls', 'vectors', 'shared', 'atomics', 'divide', 'math', 'collatz') {
+    Invoke-Glslang $name "${name}_wide" @('-DSIZE=1024')
+}
+Invoke-Glslang 'shared' 'shared_one' @('-DSIZE=8')
+Invoke-Glslang 'grid' 'grid_wide' @('-DLX=13u', '-DLY=9u', '-DLZ=7u')

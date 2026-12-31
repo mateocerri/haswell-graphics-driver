@@ -246,7 +246,7 @@ impl Emitter<'_> {
 fn analyse(p: &Program) -> Option<Vec<usize>> {
     let count = p.inst.len();
     let writes = p.has_writes();
-    if count < 1 || count > ir::MAX {
+    if !(1..=ir::MAX).contains(&count) {
         return None;
     }
     if (0..3).any(|axis| p.local(axis) > ir::MAX_LOCAL)
@@ -399,7 +399,13 @@ fn attempt(
     // global id = group * size + local
     for axis in 0..3 {
         let id = r.id + axis * w;
-        e.op(eu::MOV, 0, r.tmp, Src::Imm(p.local(axis as usize)), Src::None);
+        e.op(
+            eu::MOV,
+            0,
+            r.tmp,
+            Src::Imm(p.local(axis as usize)),
+            Src::None,
+        );
         let group = Src::Scalar(0, GROUP_DWORD[axis as usize]);
         e.op(eu::MUL, 0, id, group, Src::Grf(r.tmp));
         e.op(eu::ADD, 0, id, Src::Grf(id), Src::Grf(LOCAL + axis * w));
@@ -430,10 +436,10 @@ fn attempt(
                 // spill whichever is needed again last, and start over
                 let mut victim = n;
                 for q in (r.first..=r.last).step_by(w as usize) {
-                    if let Some(v) = owner[q as usize] {
-                        if last_use[v] > last_use[victim] {
-                            victim = v;
-                        }
+                    if let Some(v) = owner[q as usize]
+                        && last_use[v] > last_use[victim]
+                    {
+                        victim = v;
                     }
                 }
                 new_victim = Some(victim);
@@ -526,14 +532,7 @@ fn attempt(
             Op::Trunc => e.typed(eu::RNDZ, 0, (eu::F, eu::F), dst, a, Src::None),
             Op::Round => e.typed(eu::RNDE, 0, (eu::F, eu::F), dst, a, Src::None),
             Op::Fract => e.typed(eu::FRC, 0, (eu::F, eu::F), dst, a, Src::None),
-            Op::Sqrt
-            | Op::Rsq
-            | Op::Inv
-            | Op::Log2
-            | Op::Exp2
-            | Op::Sin
-            | Op::Cos
-            | Op::Pow => {
+            Op::Sqrt | Op::Rsq | Op::Inv | Op::Log2 | Op::Exp2 | Op::Sin | Op::Cos | Op::Pow => {
                 let function = match i.op {
                     Op::Sqrt => math_function::SQRT,
                     Op::Rsq => math_function::RSQ,
@@ -544,8 +543,7 @@ fn attempt(
                     Op::Cos => math_function::COS,
                     _ => math_function::POW,
                 };
-                e.code
-                    .push(eu::math(function, exec, 0, eu::F, dst, a, b));
+                e.code.push(eu::math(function, exec, 0, eu::F, dst, a, b));
             }
             Op::Load | Op::Write | Op::Atomic | Op::Cmpxchg => {
                 let atomic = matches!(i.op, Op::Atomic | Op::Cmpxchg);
@@ -611,10 +609,10 @@ fn attempt(
             Op::Loop => {}
             Op::Const => unreachable!(),
         }
-        if i.op.has_value() {
-            if let Some(slot) = e.slot[n] {
-                e.spill(slot);
-            }
+        if i.op.has_value()
+            && let Some(slot) = e.slot[n]
+        {
+            e.spill(slot);
         }
     }
 
@@ -652,7 +650,11 @@ fn attempt(
             Op::BreakIf => {
                 let end = loop_end(p, enclosing_loop(p, n) + 1);
                 let block = p.block_end(n + 1).expect("open block");
-                let jip = if block == end { start[end] } else { start[block] };
+                let jip = if block == end {
+                    start[end]
+                } else {
+                    start[block]
+                };
                 eu::break_(to(jip), to(start[end]))
             }
             _ => eu::while_(to(start[enclosing_loop(p, n)])),

@@ -6,16 +6,16 @@ OpenGL 4.6, Vulkan 1.2 and DirectX 12. Public and educational; MIT.
 
 Where things stand and what is next: `docs/ROADMAP.md`. How it fits together:
 `docs/ARCHITECTURE.md`. Read `docs/HARDWARE_NOTES.md` before touching
-`src/hw/gen75/`.
+`crates/hsw/src/gen75/`.
 
 ## Commands
 
 ```
-.\build.cmd                                   # configure, build, offline tests
+.\build.cmd                                   # cargo build, offline tests
 pwsh -File tools\fetch-deps.ps1               # headers and glslang, once
 pwsh -File tools\setup-hooks.ps1              # git hooks, once
 pwsh -File tools\progress.ps1                 # after ticking a roadmap item
-pwsh -File tools\run-safe.ps1 build\spirv_test.exe --submit [name]
+pwsh -File tools\run-safe.ps1 target\release\spirv_test.exe --submit [name]
 ```
 
 GPU tests and when to run them: `docs/TESTING.md`.
@@ -37,11 +37,13 @@ GPU tests and when to run them: `docs/TESTING.md`.
 
 ## Conventions
 
-- C11 with MSVC, `/W3` without warnings. Comments say why, not what.
+- Rust 2024, no external crates. `cargo fmt` and `cargo clippy` clean; no
+  warnings. `unsafe` only in `kmt` and the Vulkan driver, with its reason.
+  Comments say why, not what.
 - A hardware encoding is taken from a capture of Intel's driver, and checked in
-  `tests/eu_test.c` against the captured words. Do not guess encodings.
+  the tests of `gen75/eu.rs` against the captured words. Do not guess encodings.
 - Every GPU feature has a test that compares with a CPU result: the interpreter
-  in `src/compiler/ir.h`, or reference code in the test.
+  in `crates/hsw/src/ir.rs`, or reference code in the test.
 - Commits: `feat|fix|refactor|test|chore: subject`, at most 70 characters.
 - A finished item is ticked in `docs/ROADMAP.md` and noted in `CHANGELOG.md`, in
   the same commit.
@@ -49,5 +51,5 @@ GPU tests and when to run them: `docs/TESTING.md`.
 ## Gotchas
 
 - The Vulkan loader ignores `VK_DRIVER_FILES` in elevated processes.
-- `ir_eval.inc` holds the interpreter's instruction cases: a new IR operation
-  needs a case there and one in `codegen.c`.
+- A new IR operation needs a case in the interpreter (`ir.rs`) and one in
+  `gen75/codegen.rs`.

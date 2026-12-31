@@ -2,7 +2,7 @@
 
 Things that cost time to find out, on an HD 4600. Each comes from captures of
 Intel's driver or from tests on this GPU. The exact words are in
-`src/hw/gen75/eu.h` and `tests/eu_test.c`.
+`crates/hsw/src/gen75/eu.rs`, whose tests hold the captured words.
 
 ## Threads and dispatch
 
@@ -35,7 +35,7 @@ Intel's driver or from tests on this GPU. The exact words are in
 
 ## Capturing
 
-`build\capture.exe [mode] > captures\name.txt` runs a small Direct3D 12 program
+After `tools\research\build.cmd`, `build\capture.exe [mode] > captures\name.txt` runs a small Direct3D 12 program
 under Intel's driver and dumps what reaches the kernel into `captures\bin`. To
 learn a feature, write a mode whose HLSL needs it, then read the batch and the
 kernel.

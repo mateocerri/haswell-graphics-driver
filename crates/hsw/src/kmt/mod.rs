@@ -110,7 +110,7 @@ impl Buffer {
 
     fn check(&self, offset: usize, bytes: usize) {
         assert!(
-            offset % 4 == 0 && offset <= self.size && bytes <= self.size - offset,
+            offset.is_multiple_of(4) && offset <= self.size && bytes <= self.size - offset,
             "outside the buffer"
         );
     }
@@ -391,7 +391,10 @@ impl Device {
         // SAFETY: the page holds these two quadwords and only this writes it.
         unsafe {
             self.descriptor.as_ptr().write(commands);
-            self.descriptor.as_ptr().add(1).write((used as u64 + 63) & !63);
+            self.descriptor
+                .as_ptr()
+                .add(1)
+                .write((used as u64 + 63) & !63);
         }
         let mut private = [0u32; 20];
         private[0] = 0x0017_11B3;
@@ -441,9 +444,14 @@ impl Device {
             ExecutionState: 0,
             Rest: [0; 11],
         };
-        check("GetDeviceState", unsafe { D3DKMTGetDeviceState(&mut state) })?;
+        check("GetDeviceState", unsafe {
+            D3DKMTGetDeviceState(&mut state)
+        })?;
         if state.ExecutionState != DEVICEEXECUTION_ACTIVE {
-            return Err(format!("device lost, execution state {}", state.ExecutionState));
+            return Err(format!(
+                "device lost, execution state {}",
+                state.ExecutionState
+            ));
         }
         Ok(())
     }

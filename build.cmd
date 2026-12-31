@@ -1,25 +1,21 @@
 @echo off
-rem Configure, build and run the offline tests with the CMake and Ninja that come
-rem with Visual Studio or its Build Tools.
+rem Build everything and run the offline tests. Needs Rust with the MSVC toolchain.
 setlocal
-set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-if not exist "%VSWHERE%" (
-    echo Visual Studio 2022 or its Build Tools with C++ is required.
-    exit /b 1
-)
-for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
-if not defined VSDIR (
-    echo No Visual C++ x64 toolset found.
-    exit /b 1
-)
-set "PATH=%PATH%;%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
-call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
-where cmake >nul 2>nul
-if errorlevel 1 (
-    echo CMake not found: add the "C++ CMake tools" component.
-    exit /b 1
-)
 cd /d "%~dp0"
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
-cmake --build build || exit /b 1
-ctest --test-dir build --output-on-failure || exit /b 1
+where cargo >nul 2>nul
+if errorlevel 1 (
+    echo Rust is required: https://rustup.rs
+    exit /b 1
+)
+cargo build --release || exit /b 1
+cargo test --release --quiet || exit /b 1
+
+rem The Vulkan loader finds the driver through this file.
+> target\release\hsw_vulkan.json echo { "file_format_version": "1.0.0", "ICD": { "library_path": ".\\hsw_vulkan.dll", "api_version": "1.0.0" } }
+
+target\release\compiler_test.exe 2000 || exit /b 1
+
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-shaders.ps1
+if errorlevel 3 exit /b 0
+if errorlevel 1 exit /b 1
+target\release\spirv_test.exe || exit /b 1

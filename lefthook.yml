@@ -7,6 +7,8 @@ pre-commit:
       run: pwsh -NoProfile -File tools/check-files.ps1
     - name: roadmap-progress
       run: pwsh -NoProfile -File tools/progress.ps1 -Check
+    - name: rust-format
+      run: cargo fmt --check
 
 commit-msg:
   jobs:

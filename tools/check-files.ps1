@@ -8,7 +8,7 @@ $files = @(if ($All) { git ls-files } else { git diff --cached --name-only --dif
 $problems = @()
 
 foreach ($f in $files) {
-    if ($f -match '^(captures|third_party|build)/' -or $f -match '\.(bin|exe|dll|pdb|obj)$' -or
+    if ($f -match '^(captures|third_party|build|target)/' -or $f -match '\.(bin|exe|dll|pdb|obj)$' -or
         $f -match '(^|/)\.env' -or $f -eq 'docs/process.md') {
         $problems += "${f}: this kind of file is never committed"
     } elseif ((Test-Path $f) -and (Get-Item $f -Force).Length -gt 512KB) {

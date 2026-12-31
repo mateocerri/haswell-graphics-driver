@@ -3,6 +3,9 @@
 //! usage: math_test --submit
 //! Port of tests/math_test.c. Without --submit it only prints the usage.
 
+// The inputs are those of the recorded results, down to their rounded pi.
+#![allow(clippy::approx_constant)]
+
 use hsw::gen75::compute::Compute;
 use hsw::ir::{Op, Program};
 use hsw_tools::random::test_buffers;
@@ -80,7 +83,7 @@ fn sample(rand: &mut CRand, op: Op, which: bool) -> f32 {
     let unit = rand.rand() as f32 / RAND_MAX;
     match op {
         Op::Exp2 => unit * 60.0 - 30.0,
-        Op::Sin | Op::Cos => (unit * 2.0 - 1.0) * 3.14159265f32,
+        Op::Sin | Op::Cos => (unit * 2.0 - 1.0) * 3.141_592_7_f32,
         Op::Pow => {
             if which {
                 unit * 8.0 - 4.0
@@ -138,14 +141,54 @@ struct Test {
 }
 
 const TESTS: &[Test] = &[
-    Test { op: Op::Inv, name: "1/x", allowed: 2.5, absolute: false },
-    Test { op: Op::Sqrt, name: "sqrt", allowed: 3.0, absolute: false },
-    Test { op: Op::Rsq, name: "inversesqrt", allowed: 2.0, absolute: false },
-    Test { op: Op::Log2, name: "log2", allowed: 3.0, absolute: false },
-    Test { op: Op::Exp2, name: "exp2", allowed: 3.0, absolute: false },
-    Test { op: Op::Sin, name: "sin", allowed: 1.0 / 2048.0, absolute: true },
-    Test { op: Op::Cos, name: "cos", allowed: 1.0 / 2048.0, absolute: true },
-    Test { op: Op::Pow, name: "pow", allowed: 64.0, absolute: false },
+    Test {
+        op: Op::Inv,
+        name: "1/x",
+        allowed: 2.5,
+        absolute: false,
+    },
+    Test {
+        op: Op::Sqrt,
+        name: "sqrt",
+        allowed: 3.0,
+        absolute: false,
+    },
+    Test {
+        op: Op::Rsq,
+        name: "inversesqrt",
+        allowed: 2.0,
+        absolute: false,
+    },
+    Test {
+        op: Op::Log2,
+        name: "log2",
+        allowed: 3.0,
+        absolute: false,
+    },
+    Test {
+        op: Op::Exp2,
+        name: "exp2",
+        allowed: 3.0,
+        absolute: false,
+    },
+    Test {
+        op: Op::Sin,
+        name: "sin",
+        allowed: 1.0 / 2048.0,
+        absolute: true,
+    },
+    Test {
+        op: Op::Cos,
+        name: "cos",
+        allowed: 1.0 / 2048.0,
+        absolute: true,
+    },
+    Test {
+        op: Op::Pow,
+        name: "pow",
+        allowed: 64.0,
+        absolute: false,
+    },
 ];
 
 fn main() {

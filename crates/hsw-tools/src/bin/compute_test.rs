@@ -54,7 +54,11 @@ fn main() {
     let mut wrong = 0u32;
     for (i, &value) in out.iter().enumerate() {
         let i = i as u32;
-        let want = if i < n { i.wrapping_mul(3).wrapping_add(7) } else { 0 };
+        let want = if i < n {
+            i.wrapping_mul(3).wrapping_add(7)
+        } else {
+            0
+        };
         wrong += (value != want) as u32;
     }
     println!(

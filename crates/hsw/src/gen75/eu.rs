@@ -81,7 +81,7 @@ impl Src {
     fn region(self) -> u32 {
         match self {
             Src::Grf(reg) => (reg << 5) | (4 << 21) | (3 << 18) | (1 << 16),
-            Src::Scalar(reg, dword) => dword * 4 | (reg << 5),
+            Src::Scalar(reg, dword) => (dword * 4) | (reg << 5),
             _ => 0,
         }
     }
@@ -195,14 +195,7 @@ pub const UNTYPED_WRITE: u32 = 9;
 
 /// Descriptor of a data port message for one dword per channel. `mlen` and
 /// `rlen` count registers; `aop` is the atomic operation.
-pub fn untyped_descriptor(
-    kind: u32,
-    simd: u32,
-    bti: u32,
-    mlen: u32,
-    rlen: u32,
-    aop: u32,
-) -> u32 {
+pub fn untyped_descriptor(kind: u32, simd: u32, bti: u32, mlen: u32, rlen: u32, aop: u32) -> u32 {
     let control = if kind == UNTYPED_ATOMIC {
         (if simd == 8 { 0x1000 } else { 0 }) | (if rlen != 0 { 0x2000 } else { 0 }) | aop << 8
     } else {
@@ -313,18 +306,39 @@ mod tests {
     #[test]
     fn captured_encodings() {
         assert_eq!(
-            alu(AND, SIMD8, ALL_CHANNELS, (10, 0), Src::Scalar(1, 0), Src::Imm(0xFFFF_FC00)),
+            alu(
+                AND,
+                SIMD8,
+                ALL_CHANNELS,
+                (10, 0),
+                Src::Scalar(1, 0),
+                Src::Imm(0xFFFF_FC00)
+            ),
             [0x00600205, 0x21400C21, 0x00000020, 0xFFFFFC00]
         );
-        assert_eq!(stateless_write(8, 4), [0x0C600031, 0x20000C20, 0x008D0080, 0x060A6EFF]);
-        assert_eq!(stateless_read(8, 7, 4), [0x0C600031, 0x20E00C21, 0x008D0080, 0x04186EFF]);
-        assert_eq!(stateless_write(16, 9), [0x0C800031, 0x20000D28, 0x008D0120, 0x0A0A5EFF]);
+        assert_eq!(
+            stateless_write(8, 4),
+            [0x0C600031, 0x20000C20, 0x008D0080, 0x060A6EFF]
+        );
+        assert_eq!(
+            stateless_read(8, 7, 4),
+            [0x0C600031, 0x20E00C21, 0x008D0080, 0x04186EFF]
+        );
+        assert_eq!(
+            stateless_write(16, 9),
+            [0x0C800031, 0x20000D28, 0x008D0120, 0x0A0A5EFF]
+        );
     }
 
     #[test]
     fn data_port_messages() {
         let port = |simd, dst, src, kind, bti, mlen, rlen, aop| {
-            data_port(simd, dst, src, untyped_descriptor(kind, simd, bti, mlen, rlen, aop))
+            data_port(
+                simd,
+                dst,
+                src,
+                untyped_descriptor(kind, simd, bti, mlen, rlen, aop),
+            )
         };
         assert_eq!(
             port(16, 0, 9, UNTYPED_WRITE, BTI_STATELESS, 5, 0, 0),
@@ -350,19 +364,40 @@ mod tests {
             port(16, 0, 33, UNTYPED_ATOMIC, BTI_STATELESS, 5, 0, 7),
             [0x0C800031, 0x20000D28, 0x008D0420, 0x0A0887FF]
         );
-        assert_eq!(untyped_descriptor(UNTYPED_ATOMIC, 8, BTI_SHARED, 2, 0, 7), 0x040097FE);
+        assert_eq!(
+            untyped_descriptor(UNTYPED_ATOMIC, 8, BTI_SHARED, 2, 0, 7),
+            0x040097FE
+        );
     }
 
     #[test]
     fn threads_and_memory() {
-        assert_eq!(barrier(39), [0x03600231, 0x20000C3C, 0x008D04E0, 0x02008004]);
+        assert_eq!(
+            barrier(39),
+            [0x03600231, 0x20000C3C, 0x008D04E0, 0x02008004]
+        );
         assert_eq!(wait(), [0x00000230, 0x32000000, 0x00001200, 0]);
-        assert_eq!(memory_fence(39), [0x0A600231, 0x20000C20, 0x008D04E0, 0x0209C000]);
-        assert_eq!(scratch_write(8, 61, 0x7E), [0x0A600031, 0x20000C20, 0x008D07A0, 0x040F007E]);
-        assert_eq!(scratch_read(8, 1, 0x82), [0x0A600231, 0x20200C21, 0x008D0000, 0x021D0082]);
+        assert_eq!(
+            memory_fence(39),
+            [0x0A600231, 0x20000C20, 0x008D04E0, 0x0209C000]
+        );
+        assert_eq!(
+            scratch_write(8, 61, 0x7E),
+            [0x0A600031, 0x20000C20, 0x008D07A0, 0x040F007E]
+        );
+        assert_eq!(
+            scratch_read(8, 1, 0x82),
+            [0x0A600231, 0x20200C21, 0x008D0000, 0x021D0082]
+        );
         assert_eq!(load_shared_index(), [0x00008201, 0x2E040128, 0x00000002, 0]);
-        assert_eq!(thread_end(127), [0x07600031, 0x20000C20, 0x008D0FE0, 0x82000010]);
-        assert_eq!(rt_write8_eot(), [0x05600032, 0x20000C20, 0x008D0F80, 0x88031401]);
+        assert_eq!(
+            thread_end(127),
+            [0x07600031, 0x20000C20, 0x008D0FE0, 0x82000010]
+        );
+        assert_eq!(
+            rt_write8_eot(),
+            [0x05600032, 0x20000C20, 0x008D0F80, 0x88031401]
+        );
     }
 
     #[test]
@@ -370,7 +405,10 @@ mod tests {
         assert_eq!(if_(16, 17), [0x00610022, 0, 0, 0x00110010]);
         assert_eq!(else_(3), [0x00600024, 0, 0, 0x00000003]);
         assert_eq!(endif(), [0x00600025, 0, 0, 0x00000002]);
-        assert_eq!(break_(7, 7), [0x00610028, 0x00001C00, 0x00001400, 0x00070007]);
+        assert_eq!(
+            break_(7, 7),
+            [0x00610028, 0x00001C00, 0x00001400, 0x00070007]
+        );
         assert_eq!(while_(-9), [0x00600027, 0, 0, 0x0000FFF7]);
     }
 }

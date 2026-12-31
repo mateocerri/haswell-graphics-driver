@@ -55,7 +55,7 @@ impl Translator<'_> {
     fn feed_phis(&mut self, label: u32) -> Result {
         for i in 0..self.phis.len() {
             let w = self.instruction_at(self.phis[i].at)?;
-            for pair in w[3..].chunks_exact(2) {
+            for pair in w[3..].as_chunks::<2>().0 {
                 if pair[1] == label {
                     let vars = self.phis[i].vars.clone();
                     for (c, var) in vars.into_iter().enumerate() {
@@ -182,7 +182,12 @@ impl Translator<'_> {
     fn switch_region(&mut self, w: &[u32], merge: u32) -> Result {
         let selector = self.scalar(w[1])?;
         let otherwise = w[2];
-        let pairs: Vec<(u32, u32)> = w[3..].chunks_exact(2).map(|p| (p[0], p[1])).collect();
+        let pairs: Vec<(u32, u32)> = w[3..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| (p[0], p[1]))
+            .collect();
 
         let mut cases = Vec::new(); // (block offset, label)
         for label in std::iter::once(otherwise).chain(pairs.iter().map(|p| p.1)) {
@@ -370,12 +375,12 @@ impl Translator<'_> {
                             | op::MEMORY_BARRIER
                             | op::LINE
                     );
-                    if has_result && w.len() >= 3 {
-                        if let Ok(id) = self.id_mut(w[2]) {
-                            if matches!(id.kind, Kind::Value(_)) {
-                                id.ty = w[1];
-                            }
-                        }
+                    if has_result
+                        && w.len() >= 3
+                        && let Ok(id) = self.id_mut(w[2])
+                        && matches!(id.kind, Kind::Value(_))
+                    {
+                        id.ty = w[1];
                     }
                 }
             }

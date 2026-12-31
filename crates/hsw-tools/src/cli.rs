@@ -18,10 +18,11 @@ pub fn atoi(s: &str) -> i32 {
 /// `strtoul` with base 0: a `0x` prefix is hex, a leading `0` is octal.
 pub fn strtoul(s: &str) -> u64 {
     let t = s.trim_start();
-    let (radix, digits) = if let Some(rest) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+    let (radix, digits) = if let Some(rest) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))
+    {
         (16, rest)
-    } else if t.starts_with('0') {
-        (8, &t[1..])
+    } else if let Some(rest) = t.strip_prefix('0') {
+        (8, rest)
     } else {
         (10, t)
     };

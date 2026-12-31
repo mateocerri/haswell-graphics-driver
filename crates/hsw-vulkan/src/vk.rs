@@ -19,7 +19,15 @@ pub const ERROR_FORMAT_NOT_SUPPORTED: Result = -11;
 pub const ERROR_UNKNOWN: Result = -13;
 
 pub const API_VERSION_1_0: u32 = 1 << 22;
+/// VK_API_VERSION_MAJOR and VK_API_VERSION_MINOR.
+pub const fn api_version_major(version: u32) -> u32 {
+    (version >> 22) & 0x7F
+}
+pub const fn api_version_minor(version: u32) -> u32 {
+    (version >> 12) & 0x3FF
+}
 pub const PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
+pub const MAX_PHYSICAL_DEVICE_NAME_SIZE: usize = 256;
 pub const DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 pub const QUEUE_COMPUTE_BIT: u32 = 2;
 pub const QUEUE_TRANSFER_BIT: u32 = 4;
@@ -27,7 +35,13 @@ pub const QUEUE_TRANSFER_BIT: u32 = 4;
 pub const MEMORY_PROPERTY_ALL: u32 = 0xF;
 pub const MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 1;
 pub const FENCE_CREATE_SIGNALED_BIT: u32 = 1;
+pub const BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x20;
+pub const SHADER_STAGE_COMPUTE_BIT: u32 = 0x20;
+pub const PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
+pub const COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
+pub const TRUE: u32 = 1;
 pub const WHOLE_SIZE: u64 = !0;
+pub const NULL_HANDLE: u64 = 0;
 /// What the loader expects at the start of a dispatchable object.
 pub const LOADER_MAGIC: usize = 0x01CD_C0DE;
 
@@ -397,3 +411,112 @@ const _: () = {
     assert!(size_of::<FenceCreateInfo>() == 24);
     assert!(offset_of!(FenceCreateInfo, flags) == 16);
 };
+
+/// Entry point types, as in vulkan_core.h. Dispatchable handles are pointers
+/// (`*mut c_void`), the others 64-bit integers; `VkBool32` is `u32`.
+pub type PfnGetInstanceProcAddr =
+    unsafe extern "system" fn(*mut c_void, *const c_char) -> *const c_void;
+pub type PfnCreateInstance =
+    unsafe extern "system" fn(*const InstanceCreateInfo, *const c_void, *mut *mut c_void) -> Result;
+pub type PfnDestroyInstance = unsafe extern "system" fn(*mut c_void, *const c_void);
+pub type PfnEnumeratePhysicalDevices =
+    unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut c_void) -> Result;
+pub type PfnGetPhysicalDeviceProperties = unsafe extern "system" fn(*mut c_void, *mut c_void);
+pub type PfnCreateDevice = unsafe extern "system" fn(
+    *mut c_void,
+    *const DeviceCreateInfo,
+    *const c_void,
+    *mut *mut c_void,
+) -> Result;
+pub type PfnDestroyDevice = unsafe extern "system" fn(*mut c_void, *const c_void);
+pub type PfnGetDeviceQueue = unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void);
+pub type PfnAllocateMemory = unsafe extern "system" fn(
+    *mut c_void,
+    *const MemoryAllocateInfo,
+    *const c_void,
+    *mut u64,
+) -> Result;
+pub type PfnFreeMemory = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+pub type PfnMapMemory =
+    unsafe extern "system" fn(*mut c_void, u64, u64, u64, u32, *mut *mut c_void) -> Result;
+pub type PfnCreateBuffer = unsafe extern "system" fn(
+    *mut c_void,
+    *const BufferCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> Result;
+pub type PfnDestroyBuffer = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+pub type PfnGetBufferMemoryRequirements =
+    unsafe extern "system" fn(*mut c_void, u64, *mut MemoryRequirements);
+pub type PfnBindBufferMemory = unsafe extern "system" fn(*mut c_void, u64, u64, u64) -> Result;
+pub type PfnCreateShaderModule = unsafe extern "system" fn(
+    *mut c_void,
+    *const ShaderModuleCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> Result;
+pub type PfnDestroyShaderModule = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+pub type PfnCreateDescriptorSetLayout = unsafe extern "system" fn(
+    *mut c_void,
+    *const DescriptorSetLayoutCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> Result;
+pub type PfnCreatePipelineLayout = unsafe extern "system" fn(
+    *mut c_void,
+    *const PipelineLayoutCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> Result;
+pub type PfnCreateComputePipelines = unsafe extern "system" fn(
+    *mut c_void,
+    u64,
+    u32,
+    *const ComputePipelineCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> Result;
+pub type PfnDestroyPipeline = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+pub type PfnCreateDescriptorPool = unsafe extern "system" fn(
+    *mut c_void,
+    *const DescriptorPoolCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> Result;
+pub type PfnDestroyDescriptorPool = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+pub type PfnAllocateDescriptorSets =
+    unsafe extern "system" fn(*mut c_void, *const DescriptorSetAllocateInfo, *mut u64) -> Result;
+pub type PfnUpdateDescriptorSets =
+    unsafe extern "system" fn(*mut c_void, u32, *const WriteDescriptorSet, u32, *const c_void);
+pub type PfnCreateCommandPool = unsafe extern "system" fn(
+    *mut c_void,
+    *const CommandPoolCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> Result;
+pub type PfnDestroyCommandPool = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+pub type PfnAllocateCommandBuffers = unsafe extern "system" fn(
+    *mut c_void,
+    *const CommandBufferAllocateInfo,
+    *mut *mut c_void,
+) -> Result;
+pub type PfnBeginCommandBuffer =
+    unsafe extern "system" fn(*mut c_void, *const CommandBufferBeginInfo) -> Result;
+pub type PfnEndCommandBuffer = unsafe extern "system" fn(*mut c_void) -> Result;
+pub type PfnCmdBindPipeline = unsafe extern "system" fn(*mut c_void, u32, u64);
+pub type PfnCmdBindDescriptorSets =
+    unsafe extern "system" fn(*mut c_void, u32, u64, u32, u32, *const u64, u32, *const u32);
+pub type PfnCmdPushConstants =
+    unsafe extern "system" fn(*mut c_void, u64, u32, u32, u32, *const c_void);
+pub type PfnCmdDispatch = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
+pub type PfnCreateFence = unsafe extern "system" fn(
+    *mut c_void,
+    *const FenceCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> Result;
+pub type PfnDestroyFence = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+pub type PfnQueueSubmit =
+    unsafe extern "system" fn(*mut c_void, u32, *const SubmitInfo, u64) -> Result;
+pub type PfnWaitForFences =
+    unsafe extern "system" fn(*mut c_void, u32, *const u64, u32, u64) -> Result;

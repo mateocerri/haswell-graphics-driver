@@ -325,9 +325,7 @@ impl Invocation {
                 Op::Sin => Some(from_float(x.sin())),
                 Op::Cos => Some(from_float(x.cos())),
                 Op::Pow => Some(from_float(x.powf(y))),
-                Op::Load => {
-                    Some(element(memory, shared, i.imm as usize, a).map_or(0, |e| *e))
-                }
+                Op::Load => Some(element(memory, shared, i.imm as usize, a).map_or(0, |e| *e)),
                 Op::Atomic | Op::Cmpxchg => {
                     let slot = (i.imm & 0xFF) as usize;
                     Some(element(memory, shared, slot, a).map_or(0, |e| {

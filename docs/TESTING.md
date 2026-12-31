@@ -6,7 +6,7 @@
 
 | Test | Checks |
 |---|---|
-| `eu_test` | instruction encodings against words captured from Intel's driver |
+| `cargo test` | instruction encodings against words captured from Intel's driver |
 | `compiler_test N` | random programs compile |
 | `spirv_test` | shaders translate, compile, and the interpreter matches reference code |
 
@@ -16,7 +16,7 @@ Only on tested hardware, and only through the guard. The whole regression is
 `pwsh -File tools\test-gpu.ps1`; one program at a time:
 
 ```
-pwsh -File tools\run-safe.ps1 build\spirv_test.exe --submit
+pwsh -File tools\run-safe.ps1 target\release\spirv_test.exe --submit
 ```
 
 | Command | Checks | Run after changes to |
@@ -27,11 +27,11 @@ pwsh -File tools\run-safe.ps1 build\spirv_test.exe --submit
 | the same with `--spill` | scratch memory | code generator |
 | `vulkan_test.exe --submit third_party\build-loader\loader\vulkan-1.dll` | the driver through the loader, with out-of-bounds checks | driver |
 | `math_test.exe --submit` | float precision | maths |
-| `compute.exe 8192 --submit` | a large dispatch | compute |
+| `compute_test.exe 8192 --submit` | a large dispatch | compute |
 | `draw.exe triangle --submit` | pixel-exact coverage | renderer |
 
-`tools\build-loader.cmd` builds the Khronos loader once.
-
+The programs are in `target\release\`. `tools\build-loader.cmd` builds the Khronos
+loader once.
 ## The guard
 
 `run-safe.ps1` leaves a marker in `captures\` while a program runs. A failure, a

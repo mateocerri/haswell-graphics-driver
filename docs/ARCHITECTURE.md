@@ -2,42 +2,49 @@
 
 ```
 application
-    |  Vulkan API                       src/vulkan/       (compute only so far)
+    |  Vulkan API                       hsw-vulkan        (compute only so far)
     v
-SPIR-V  --->  IR  ----------------->  CPU interpreter     src/compiler/
+SPIR-V  --->  IR  ----------------->  CPU interpreter     spirv/, ir.rs
                |                      (the reference for tests)
                v
-        Gen7.5 machine code                               src/hw/gen75/codegen.c, eu.h
+        Gen7.5 machine code                               gen75/codegen.rs, eu.rs
                |
-        command buffer (compute or 3D)                    src/hw/gen75/compute.c, render.c
+        command buffer (compute or 3D)                    gen75/compute.rs, render.rs
                |
-        D3DKMT: allocate, map, submit, wait               src/kmt/hsw_kmt.c
+        D3DKMT: allocate, map, submit, wait               kmt/
                |
 Intel's kernel driver (unchanged)  --->  GPU
 ```
 
+Paths are under `crates/hsw/src/`; `hsw-vulkan` is its own crate.
 ## Pieces
 
-**Kernel interface** (`src/kmt/`). Opens the adapter, creates a context, allocates
+**Kernel interface** (`kmt/`). Opens the adapter, creates a context, allocates
 buffers at chosen GPU addresses and submits batches. The private data Intel's
 kernel driver expects was learned by logging what its own user-mode driver sends
-(`tools/capture.cpp`).
+(`tools/research/capture.cpp`).
 
-**IR** (`src/compiler/ir.h`). A flat list of 32-bit scalar instructions with
+**IR** (`ir.rs`). A flat list of 32-bit scalar instructions with
 structured control flow. Vectors are split into scalars and functions are inlined
 before this point. Its interpreter runs a workgroup on the CPU, barrier by
 barrier.
 
-**SPIR-V front end** (`spirv_ir.c`). Translates one compute entry point. Anything
+**SPIR-V front end** (`spirv/`). Translates one compute entry point. Anything
 it does not support is an error, never ignored.
 
-**Code generator** (`codegen.c`). One IR instruction becomes a few hardware
+**Code generator** (`gen75/codegen.rs`). One IR instruction becomes a few hardware
 instructions on 8 or 16 invocations at a time. Values that do not fit the
 registers are moved to scratch memory and the program is generated again.
 
-**Compute** (`compute.c`). Thread constants, interface descriptor, `GPGPU_WALKER`.
+**Compute** (`gen75/compute.rs`). Thread constants, interface descriptor, `GPGPU_WALKER`.
 
-**Renderer** (`render.c`). The first piece of the 3D pipeline: flat triangles.
+**Renderer** (`gen75/render.rs`). The first piece of the 3D pipeline: flat triangles.
 
-**Vulkan driver** (`hsw_vulkan.c`). An ICD that the Khronos loader can load for a
+**Vulkan driver** (`hsw-vulkan`). An ICD that the Khronos loader can load for a
 single process. Submits synchronously.
+
+## Unsafe code
+
+The compiler, from SPIR-V to kernel words, has none. It is confined to the kernel
+interface (`kmt/`), whose structure layouts are asserted at compile time against
+the Windows SDK, and to the Vulkan driver, whose callers hand it raw pointers.

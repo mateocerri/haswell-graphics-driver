@@ -64,8 +64,14 @@ fn main() {
     }
 
     let offline = test_buffers(
-        codegen::Buffer { offset: 0, dwords: ir::INPUT_DWORDS },
-        codegen::Buffer { offset: 0, dwords: ir::OUTPUT_DWORDS },
+        codegen::Buffer {
+            offset: 0,
+            dwords: ir::INPUT_DWORDS,
+        },
+        codegen::Buffer {
+            offset: 0,
+            dwords: ir::OUTPUT_DWORDS,
+        },
     );
     let (mut reads, mut failed, mut ifs, mut elses, mut loops, mut breaks, mut nested) =
         (0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32);
@@ -75,7 +81,11 @@ fn main() {
         if wide {
             p.local = [1000, 1, 1]; // partial last thread
         }
-        let invocations: u32 = if wide { 1000 } else { GROUPS * compute::LOCAL_SIZE };
+        let invocations: u32 = if wide {
+            1000
+        } else {
+            GROUPS * compute::LOCAL_SIZE
+        };
         let mut depth = 0;
         for i in &p.inst {
             // what got covered
@@ -114,17 +124,7 @@ fn main() {
 
         let mut memory = Memory::new().with(0, &mut input);
         for id in 0..invocations {
-            let ids = [
-                id,
-                0,
-                0,
-                id % p.local(0),
-                0,
-                0,
-                id / p.local(0),
-                0,
-                0,
-            ];
+            let ids = [id, 0, 0, id % p.local(0), 0, 0, id / p.local(0), 0, 0];
             let want = ir::eval_at(&p, &ids, &mut memory);
             let got = out[id as usize];
             if got != want && !(is_nan(got) && is_nan(want)) {
@@ -139,10 +139,16 @@ fn main() {
             }
         }
     }
-    println!("covered: {ifs} if, {elses} else, {loops} loops, {breaks} breaks, {nested} nested blocks, {reads} reads");
+    println!(
+        "covered: {ifs} if, {elses} else, {loops} loops, {breaks} breaks, {nested} nested blocks, {reads} reads"
+    );
     println!(
         "{programs} programs {}, {failed} failed",
-        if submit { "run on the GPU" } else { "compiled only" }
+        if submit {
+            "run on the GPU"
+        } else {
+            "compiled only"
+        }
     );
     std::process::exit((failed != 0) as i32);
 }

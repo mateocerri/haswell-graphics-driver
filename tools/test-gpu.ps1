@@ -1,8 +1,10 @@
 # The whole GPU regression, each program under the guard. Stops at the first
-# failure. Build first; tools\build-loader.cmd adds the run through the loader.
+# failure. Run .\build.cmd first; tools\build-loader.cmd adds the run through the
+# Khronos loader.
 param([int]$Seed = 1)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
+$bin = 'target\release'
 $loader = 'third_party\build-loader\loader\vulkan-1.dll'
 
 function Invoke-Guarded {
@@ -15,15 +17,15 @@ function Invoke-Guarded {
     "ok  $name"
 }
 
-Invoke-Guarded build\spirv_test.exe --submit
+Invoke-Guarded $bin\compute_test.exe 8192 --submit
+Invoke-Guarded $bin\spirv_test.exe --submit
+Invoke-Guarded $bin\vulkan_test.exe --submit
 if (Test-Path $loader) {
-    Invoke-Guarded build\vulkan_test.exe --submit $loader
-} else {
-    Invoke-Guarded build\vulkan_test.exe --submit
+    Invoke-Guarded $bin\vulkan_test.exe --submit $loader
 }
-Invoke-Guarded build\compiler_test.exe 1000 $Seed --submit
-Invoke-Guarded build\compiler_test.exe 1000 ($Seed + 1) --wide --submit
-Invoke-Guarded build\compiler_test.exe 1000 ($Seed + 2) --spill --submit
-Invoke-Guarded build\compute.exe 8192 --submit
-Invoke-Guarded build\draw.exe triangle --submit
-Invoke-Guarded build\math_test.exe --submit
+Invoke-Guarded $bin\compiler_test.exe 1000 $Seed --submit
+Invoke-Guarded $bin\compiler_test.exe 1000 ($Seed + 1) --wide --submit
+Invoke-Guarded $bin\compiler_test.exe 1000 ($Seed + 2) --spill --submit
+Invoke-Guarded $bin\draw.exe fill --submit
+Invoke-Guarded $bin\draw.exe triangle --submit
+Invoke-Guarded $bin\math_test.exe --submit

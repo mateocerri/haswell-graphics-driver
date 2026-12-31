@@ -31,7 +31,9 @@ size, so this shows movement, not how much work is left.
 | Phase 7: OpenGL | 0 / 8 | `..........` |
 | Phase 8: DirectX 12, levels 11_0 and 11_1 | 0 / 6 | `..........` |
 | Phase 9: feature levels 12_0 to 12_2 | 0 / 2 | `..........` |
-| **All** | 15 / 89 | `#.........` |
+| Phase 10: performance, compiler | 0 / 10 | `..........` |
+| Phase 11: performance, driver and 3D | 0 / 6 | `..........` |
+| **All** | 15 / 105 | `#.........` |
 <!-- progress:end -->
 
 ## Overview
@@ -48,8 +50,10 @@ size, so this shows movement, not how much work is left.
 | 7 | OpenGL 3.3 to 4.6 | Each version passes its tests in turn |
 | 8 | DirectX 12 11_0 and 11_1 | D3D12 samples run on our driver |
 | 9 | Feature levels 12_0 to 12_2 | Each emulated feature passes its tests |
+| 10 | Performance: compiler | Kernels run about as fast as Intel's on the same work |
+| 11 | Performance: driver and 3D | Frame times measured against Intel's driver, and close |
 
-Phases 1 to 4 are shared by all three APIs. Phases 7 and 8 can start once 5 is
+Phase 10 can start now. Phases 1 to 4 are shared by all three APIs. Phases 7 and 8 can start once 5 is
 stable, in either order.
 
 ---
@@ -209,6 +213,40 @@ of these to be slow.
 
 ---
 
+## Phase 10: performance, compiler
+
+The goal is to match Intel's driver, and beat it where we can. Nothing has been
+measured yet, so nothing is claimed. Intel has no Vulkan driver for Haswell on
+Windows: the comparison is its Direct3D 12 and OpenGL drivers running the same
+algorithms.
+
+### M10.1 Measure first
+
+- [ ] M: benchmark programs run on our driver and on Intel's Direct3D 12 driver, with GPU timestamps
+- [ ] S: record instructions, registers, spills and time per kernel, to notice regressions
+- [ ] M: read Intel's kernels for the same shaders from captures, and list what it does that we do not
+
+### M10.2 Better code
+
+- [ ] M: constant folding, dead code and common subexpression removal on the IR
+- [ ] M: immediate operands instead of loading each constant into a register
+- [ ] S: remove the copies the front end makes, and multiply 16-bit values in one instruction
+- [ ] L: register allocation by live ranges, spilling only across the range that needs it
+- [ ] M: SIMD16 whenever the registers allow, not only for large workgroups
+- [ ] M: read and write up to four dwords per message
+- [ ] L: instruction scheduling around the latency of messages and maths
+
+## Phase 11: performance, driver and 3D
+
+- [ ] M: compile each pipeline once; today every dispatch compiles its kernel again
+- [ ] M: submit without waiting, and put several dispatches in one batch
+- [ ] S: send state only when it changes
+- [ ] M: cache configuration and flushes matched to what a batch does
+- [ ] L: 3D: dispatch width, early depth, colour and depth compression, tiled surfaces
+- [ ] M: frame times of the 3D samples against Intel's driver
+
+---
+
 ## Across all phases
 
 - [ ] Every GPU feature has a test that compares against a CPU result
@@ -230,6 +268,8 @@ of these to be slow.
 ## Suggested order for the next steps
 
 1. Finish M1.1: specialization constants and the remaining built-ins.
+   Alongside it, M10.1 and the cached pipeline of phase 11: cheap, and they show
+   where the time goes.
 2. The phase 8 spike on loading a D3D12 driver, since its answer may change the goal.
 3. M2: on-demand memory and asynchronous submission.
 4. M3.3 surfaces and sampling together with M3.1 vertex shaders.

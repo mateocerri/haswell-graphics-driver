@@ -21,7 +21,7 @@ impl Rng {
         self.0
     }
 
-    pub fn next(&mut self) -> u32 {
+    pub fn next_u32(&mut self) -> u32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
@@ -29,13 +29,13 @@ impl Rng {
     }
 
     pub fn below(&mut self, n: u32) -> u32 {
-        self.next() % n
+        self.next_u32() % n
     }
 
     /// A float constant: usually a modest number, sometimes any bit pattern.
     pub fn float_bits(&mut self) -> u32 {
         if self.below(8) == 0 {
-            return self.next();
+            return self.next_u32();
         }
         ir::from_float((self.below(2001) as i32 - 1000) as f32 / 16.0)
     }
@@ -106,7 +106,7 @@ impl Generator<'_> {
                 imm = if float {
                     self.rng.float_bits()
                 } else if self.rng.below(2) != 0 {
-                    self.rng.next()
+                    self.rng.next_u32()
                 } else {
                     self.rng.below(64)
                 };
@@ -285,7 +285,7 @@ pub fn generate(rng: &mut Rng) -> Program {
         locked: Vec::new(),
     };
     g.op(Op::Id, 0, 0);
-    let value = g.rng.next();
+    let value = g.rng.next_u32();
     let seed = g.constant(value);
     g.emit(Op::U2f, 0, 0, 0, 0, true);
     let vars = [g.op(Op::Var, 0, 0), g.op(Op::Var, seed, 0)];

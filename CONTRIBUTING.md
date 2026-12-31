@@ -11,7 +11,7 @@ pwsh -File tools\setup-hooks.ps1
 ```
 
 The hooks refuse private files and secrets, check the commit subject and the
-roadmap table, and run the offline tests before a push. `setup-hooks.ps1`
+roadmap table, check the formatting, and run the offline tests before a push. `setup-hooks.ps1`
 downloads [Lefthook](https://github.com/evilmartians/lefthook) into `third_party\`
 and checks it against a pinned checksum.
 

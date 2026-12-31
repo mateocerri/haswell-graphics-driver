@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 hsw = { path = "../hsw" }
+hsw-vulkan = { path = "../hsw-vulkan" }

@@ -347,9 +347,9 @@ impl Translator<'_> {
             return unsupported("unsupported extended instruction", what);
         }
         let mut x = [[0; 4]; 3];
-        for (i, &operand) in w[5..].iter().enumerate() {
-            for c in 0..m {
-                x[i][c] = self.comp(operand, c)?;
+        for (values, &operand) in x.iter_mut().zip(&w[5..]) {
+            for (c, value) in values.iter_mut().enumerate().take(m) {
+                *value = self.comp(operand, c)?;
             }
         }
         let (a, b) = (&x[0][..m], &x[1][..m]);
@@ -554,7 +554,7 @@ impl Translator<'_> {
             None => Vec::new(),
         };
         let (na, nb) = (a.len(), b.len());
-        if n < 1 || n > 16 || na > 16 || nb > 16 || (nb == 0 && opcode != op::TRANSPOSE) {
+        if !(1..=16).contains(&n) || na > 16 || nb > 16 || (nb == 0 && opcode != op::TRANSPOSE) {
             return Err(failed());
         }
         let mut r = vec![0; n];
@@ -597,10 +597,7 @@ impl Translator<'_> {
                     return Err(failed());
                 }
                 let (inner, columns) = (na / rows, n / rows);
-                if inner == 0
-                    || inner * rows != na
-                    || columns * inner != nb
-                    || columns * rows != n
+                if inner == 0 || inner * rows != na || columns * inner != nb || columns * rows != n
                 {
                     return Err(failed());
                 }

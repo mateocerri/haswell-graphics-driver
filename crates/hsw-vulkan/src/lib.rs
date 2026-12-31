@@ -590,7 +590,8 @@ fn build(words: &[u32]) -> Result<Pipeline, String> {
         offset: 0,
         dwords: 1,
     }; ir::BUFFERS];
-    codegen::compile(&program, &anywhere).map_err(|e| format!("shader could not be compiled: {e:?}"))?;
+    codegen::compile(&program, &anywhere)
+        .map_err(|e| format!("shader could not be compiled: {e:?}"))?;
     let mut uses = 0;
     for i in &program.inst {
         let slot = match i.op {
@@ -884,7 +885,9 @@ unsafe extern "system" fn queue_submit(
         }
     }
     if fence != 0 {
-        object::<Fence>(fence).signalled.store(true, Ordering::Release);
+        object::<Fence>(fence)
+            .signalled
+            .store(true, Ordering::Release);
     }
     vk::SUCCESS
 }
@@ -924,7 +927,9 @@ unsafe extern "system" fn reset_fences(
     fences: *const u64,
 ) -> vk::Result {
     for &fence in slice(fences, count) {
-        object::<Fence>(fence).signalled.store(false, Ordering::Release);
+        object::<Fence>(fence)
+            .signalled
+            .store(false, Ordering::Release);
     }
     vk::SUCCESS
 }
