@@ -18,8 +18,8 @@ today:
   on the GPU
 - the start of a Vulkan driver: ordinary compute programs run on it, with up to
   64 storage buffers, push constants, workgroups of up to 512 invocations and 3D
-  dispatches. It is not conformant, reports Vulkan 1.0, and has only been loaded
-  directly by the test, not yet through the Khronos loader
+  dispatches. It is not conformant and reports Vulkan 1.0. It works both loaded directly and
+  through the Khronos loader
 
 Not supported in shaders yet: division, most math functions, vectors, shared
 memory, barriers, atomics, images and function calls.
@@ -85,6 +85,9 @@ pwsh -File tools\run-safe.ps1 build\compute.exe 128 --submit
 pwsh -File tools\run-safe.ps1 build\compiler_test.exe 300 12345 --submit
 pwsh -File tools\run-safe.ps1 build\spirv_test.exe --submit
 pwsh -File tools\run-safe.ps1 build\vulkan_test.exe --submit
+
+tools\build-loader.cmd
+pwsh -File tools\run-safe.ps1 build\vulkan_test.exe --submit third_party\build-loader\loader\vulkan-1.dll
 ```
 
 Research tools, which replay what Intel's driver does:

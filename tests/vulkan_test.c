@@ -1,6 +1,7 @@
-/* A plain Vulkan compute program run on our driver. It loads the driver DLL
- * directly, the way the Vulkan loader would, so no loader is needed.
- * usage: vulkan_test.exe --submit */
+/* A plain Vulkan compute program run on our driver. By default it loads the
+ * driver DLL directly, so no Vulkan loader is needed. Given the path of the
+ * Khronos loader it goes through that instead, like any application.
+ * usage: vulkan_test.exe --submit [path\to\vulkan-1.dll] */
 #define VK_NO_PROTOTYPES
 #include <stdio.h>
 #include <string.h>
@@ -13,7 +14,7 @@
 #define SHORT       24              /* how many results the second pass has no room for */
 
 #define FUNCTIONS(X) \
-    X(CreateInstance) X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) \
+    X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) \
     X(CreateDevice) X(DestroyDevice) X(GetDeviceQueue) X(AllocateMemory) X(FreeMemory) X(MapMemory) \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) \
     X(CreateShaderModule) X(DestroyShaderModule) X(CreateDescriptorSetLayout) X(CreatePipelineLayout) \
@@ -23,6 +24,7 @@
     X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) X(CreateFence) X(DestroyFence) X(QueueSubmit) X(WaitForFences)
 
 #define DECLARE(name) static PFN_vk##name vk##name;
+static PFN_vkCreateInstance vkCreateInstance;
 FUNCTIONS(DECLARE)
 
 #define CHECK(call) do { VkResult r_ = (call); if (r_) { printf("FAILED %s: %d\n", #call, r_); return 1; } } while (0)
@@ -92,13 +94,51 @@ static const struct { const char *name; uint32_t (*reference)(uint32_t); uint32_
     { "primes", primes, { 128, 1, 1 }, 1024 }, { "grid", grid, { 3, 2, 2 }, 540 },
     { "full", full, { 2, 1, 1 }, 1024 }, { "math", math, { 16, 1, 1 }, 1024 } };
 
-static int load_driver(void)
+static PFN_vkGetInstanceProcAddr get;
+
+/* The loader ignores VK_DRIVER_FILES in an elevated process. If this one is,
+ * give up that privilege: a test has no use for it. */
+static void drop_elevation(void)
 {
-    HMODULE dll = LoadLibraryA("hsw_vulkan.dll");           /* next to this exe */
-    if (!dll) { printf("cannot load hsw_vulkan.dll\n"); return 1; }
-    PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)GetProcAddress(dll, "vk_icdGetInstanceProcAddr");
-    if (!get) return 1;
-#define LOAD(name) if (!(vk##name = (PFN_vk##name)get(NULL, "vk" #name))) { printf("missing vk" #name "\n"); return 1; }
+    HANDLE token;
+    SID_IDENTIFIER_AUTHORITY authority = SECURITY_MANDATORY_LABEL_AUTHORITY;
+    TOKEN_MANDATORY_LABEL label = { { NULL, SE_GROUP_INTEGRITY } };
+    union { TOKEN_MANDATORY_LABEL l; BYTE space[128]; } now;
+    DWORD size;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT | TOKEN_QUERY, &token)) return;
+    if (GetTokenInformation(token, TokenIntegrityLevel, &now, sizeof now, &size) &&
+        *GetSidSubAuthority(now.l.Label.Sid, 0) > SECURITY_MANDATORY_MEDIUM_RID &&
+        AllocateAndInitializeSid(&authority, 1, SECURITY_MANDATORY_MEDIUM_RID, 0, 0, 0, 0, 0, 0, 0, &label.Label.Sid)) {
+        if (SetTokenInformation(token, TokenIntegrityLevel, &label, sizeof label + GetLengthSid(label.Label.Sid)))
+            printf("lowered this elevated process to normal integrity\n");
+        FreeSid(label.Label.Sid);
+    }
+    CloseHandle(token);
+}
+
+/* Points the loader at the driver built next to this program, for this process
+ * only, and keeps other software's layers out. */
+static int load_driver(const char *loader)
+{
+    char path[MAX_PATH];
+    if (loader) {
+        drop_elevation();
+        DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
+        while (n && path[n - 1] != '\\') n--;
+        snprintf(path + n, sizeof path - n, "hsw_vulkan.json");
+        SetEnvironmentVariableA("VK_DRIVER_FILES", path);
+        SetEnvironmentVariableA("VK_LOADER_LAYERS_DISABLE", "~implicit~");
+    }
+    HMODULE dll = LoadLibraryA(loader ? loader : "hsw_vulkan.dll");
+    if (!dll) { printf("cannot load %s\n", loader ? loader : "hsw_vulkan.dll"); return 1; }
+    get = (PFN_vkGetInstanceProcAddr)GetProcAddress(dll, loader ? "vkGetInstanceProcAddr" : "vk_icdGetInstanceProcAddr");
+    if (!get || !(vkCreateInstance = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance"))) return 1;
+    return 0;
+}
+
+static int load_functions(VkInstance instance)
+{
+#define LOAD(name) if (!(vk##name = (PFN_vk##name)get(instance, "vk" #name))) { printf("missing vk" #name "\n"); return 1; }
     FUNCTIONS(LOAD)
     return 0;
 }
@@ -217,11 +257,13 @@ static int test_buffers(VkQueue queue, VkCommandBuffer commands)
 int main(int argc, char **argv)
 {
     if (argc < 2 || strcmp(argv[1], "--submit")) { printf("usage: vulkan_test.exe --submit\n"); return 0; }
-    if (load_driver()) return 1;
+    if (load_driver(argc > 2 ? argv[2] : NULL)) return 1;
+    printf("through: %s\n", argc > 2 ? "the Khronos loader" : "the driver directly");
 
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     VkInstance instance;
     CHECK(vkCreateInstance(&ici, NULL, &instance));
+    if (load_functions(instance)) return 1;
     uint32_t count = 1;
     VkPhysicalDevice physical;
     CHECK(vkEnumeratePhysicalDevices(instance, &count, &physical));
