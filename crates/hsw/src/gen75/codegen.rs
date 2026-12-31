@@ -131,25 +131,52 @@ struct Member {
     of: u32,
 }
 
-/// The value an element index is counted from, if it is not constant, and how
-/// far from it.
-fn base_and_offset(p: &Program, v: u32) -> (Option<u32>, u32) {
+/// The value an element index is counted from, if it is not constant, how far
+/// from it, and the instruction that reads it: `at`, unless an addition did.
+fn base_and_offset(p: &Program, v: u32, at: usize) -> (Option<u32>, u32, usize) {
     let i = p.inst[v as usize];
     let constant = |v: u32| {
         let i = p.inst[v as usize];
         (i.op == Op::Const).then_some(i.imm)
     };
-    match (i.op, constant(i.a), constant(i.b)) {
-        (Op::Const, ..) => (None, i.imm),
-        (Op::Add, _, Some(c)) => {
-            let (base, offset) = base_and_offset(p, i.a);
-            (base, offset.wrapping_add(c))
-        }
-        (Op::Add, Some(c), _) => {
-            let (base, offset) = base_and_offset(p, i.b);
-            (base, offset.wrapping_add(c))
-        }
-        _ => (Some(v), 0),
+    let (from, c) = match (i.op, constant(i.a), constant(i.b)) {
+        (Op::Const, ..) => return (None, i.imm, at),
+        (Op::Add, _, Some(c)) => (i.a, c),
+        (Op::Add, Some(c), _) => (i.b, c),
+        _ => return (Some(v), 0, at),
+    };
+    let (base, offset, read) = base_and_offset(p, from, v as usize);
+    (base, offset.wrapping_add(c), read)
+}
+
+/// Whether variable `var`, as read by instruction `read`, still holds the same at
+/// instruction `at`: no store in between, nor anywhere in a loop around `at`
+/// that `read` is outside of.
+fn unchanged(p: &Program, var: u32, read: usize, at: usize) -> bool {
+    let stores = |from: usize, to: usize| {
+        let mut range = p.inst[from..to].iter();
+        range.any(|i| i.op == Op::Store && i.a == var)
+    };
+    if p.inst[var as usize].op != Op::Var || read == at {
+        return true;
+    }
+    // a loop entered after the read may come round again with a new value
+    !stores(read, at)
+        && (read + 1..at).all(|n| {
+            if p.inst[n].op != Op::Loop {
+                return true;
+            }
+            let end = loop_end(p, n + 1);
+            end < at || !stores(at, end)
+        })
+}
+
+/// An access's index as a base and an offset, both as of the access itself.
+fn index_at(p: &Program, at: usize) -> (Option<u32>, u32) {
+    let v = p.inst[at].a;
+    match base_and_offset(p, v, at) {
+        (Some(base), _, read) if !unchanged(p, base, read, at) => (Some(v), 0),
+        (base, offset, _) => (base, offset),
     }
 }
 
@@ -188,14 +215,14 @@ fn groups(p: &Program, buffers: &Buffers) -> Vec<Option<Member>> {
         } else {
             buffers[slot].dwords
         };
-        let (base, offset) = base_and_offset(p, first.a);
+        let (base, offset) = index_at(p, n);
         let mut members = vec![n];
         for (m, i) in p.inst.iter().enumerate().skip(n + 1) {
             if members.len() as u32 == dwords.min(4) {
                 break;
             }
             let next = offset.wrapping_add(members.len() as u32);
-            if i.op == first.op && i.imm == first.imm && base_and_offset(p, i.a) == (base, next) {
+            if i.op == first.op && i.imm == first.imm && index_at(p, m) == (base, next) {
                 members.push(m);
             } else if !harmless(i.op) {
                 break;
@@ -1074,6 +1101,44 @@ pub fn compile_limited(
 mod merge_tests {
     use super::*;
 
+    /// A saved `i + 1` is not the neighbour of `i` once `i` has changed.
+    #[test]
+    fn a_changed_variable_breaks_the_merge() {
+        for in_loop in [false, true] {
+            let mut p = Program::default();
+            let zero = p.emit(Op::Const, 0, 0, 0, 0);
+            let one = p.emit(Op::Const, 0, 0, 0, 1);
+            let i = p.emit(Op::Var, zero, 0, 0, 0);
+            let next = p.emit(Op::Add, i, one, 0, 0);
+            if in_loop {
+                // the variable changes on a later turn, after both reads
+                p.emit(Op::Loop, 0, 0, 0, 0);
+            } else {
+                p.emit(Op::Store, i, next, 0, 0);
+            }
+            let a = p.emit(Op::Load, i, 0, 0, 0);
+            let b = p.emit(Op::Load, next, 0, 0, 0);
+            let sum = p.emit(Op::Add, a, b, 0, 0);
+            p.emit(Op::Write, zero, sum, 0, 1);
+            if in_loop {
+                p.emit(Op::Store, i, next, 0, 0);
+                p.emit(Op::BreakIf, one, 0, 0, 0);
+                p.emit(Op::Endloop, 0, 0, 0, 0);
+            }
+            // two reads, one write and the end of the thread
+            assert_eq!(count_sends(&p), 4, "in a loop: {in_loop}");
+        }
+    }
+
+    fn count_sends(p: &Program) -> usize {
+        let buffers = [Buffer {
+            offset: 0,
+            dwords: 64,
+        }; ir::BUFFERS];
+        let kernel = compile(p, &buffers).expect("compiles");
+        kernel.chunks(4).filter(|i| i[0] & 0x7F == 0x31).count()
+    }
+
     /// How many messages a program that copies `n` dwords takes.
     fn sends(n: u32, stride: u32) -> usize {
         let mut p = Program::default();
@@ -1086,12 +1151,7 @@ mod merge_tests {
             let at = p.emit(Op::Const, 0, 0, 0, k as u32 * stride);
             p.emit(Op::Write, at, value, 0, 1);
         }
-        let buffers = [Buffer {
-            offset: 0,
-            dwords: 64,
-        }; ir::BUFFERS];
-        let kernel = compile(&p, &buffers).expect("compiles");
-        kernel.chunks(4).filter(|i| i[0] & 0x7F == 0x31).count()
+        count_sends(&p)
     }
 
     #[test]

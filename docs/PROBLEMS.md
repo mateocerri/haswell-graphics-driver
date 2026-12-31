@@ -150,3 +150,11 @@ The CPU cleared a colour image with a copy call for every pixel: a 1280x720
 window with one triangle ran at 171 fps, 4.9 ms of each frame inside
 `vkQueueSubmit`. Copying a row at a time gives 410 fps and 1.4 ms. About 1 ms is
 still the GDI copy to the window. The GPU should do both.
+
+## Two reads of one element merged as neighbours
+
+A random program failed: `next = i + 1; i = next;` then reads at `i` and at
+`next`. The merge took `next` to mean "i + 1" although `i` had changed since, so
+it read two consecutive elements where both reads wanted the same one. An index
+built from a variable now counts only while the variable is unchanged, loops
+included. The merge had passed the regression until a run with seed 1.

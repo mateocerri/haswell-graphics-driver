@@ -32,6 +32,8 @@ Not released yet.
 - Division and remainder by a constant power of two are a shift or a mask
 - Reads and writes of neighbouring buffer elements share a message, up to four
   dwords each; test dispatches run 8 to 15% faster
+- Fixed: two reads or writes could be merged as neighbours after the variable in
+  their index had changed
 - Windows: `VK_KHR_surface`, `VK_KHR_win32_surface` and `VK_KHR_swapchain`,
   presenting through GDI
 - Sascha Willems' `triangle` example runs in a window
