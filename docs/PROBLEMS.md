@@ -88,3 +88,10 @@ The Vulkan bindings are written by hand, and the depth and stencil state was
 declared without its stencil and depth bounds fields. The layout assertions,
 whose numbers a C program prints from the Khronos headers, stopped the build.
 Declare no structure without them.
+
+## Bases that read as zero
+
+`gl_VertexIndex` came out without the first vertex. The vertex element stored the
+hardware's numbers in its first two components and copied the bases into the
+last two, which silently gives 0. Copies go first. The test now starts every draw
+at vertex 1 and instance 1.

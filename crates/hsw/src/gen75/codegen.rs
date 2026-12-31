@@ -785,9 +785,10 @@ pub fn compile_limited(
         Stage::Vertex => 4 * ir::MAX_SLOTS as u32,
         _ => 4,
     };
+    // a vertex shader has one location more, for the vertex's and instance's numbers
+    let inputs = 4 * (ir::MAX_LOCATIONS + u32::from(p.stage == Stage::Vertex));
     let beyond = p.inst.iter().any(|i| {
-        (i.op == Op::Output && i.imm >= outputs)
-            || (i.op == Op::Input && i.imm >= 4 * ir::MAX_LOCATIONS)
+        (i.op == Op::Output && i.imm >= outputs) || (i.op == Op::Input && i.imm >= inputs)
     });
     if foreign || beyond {
         return Err(Error::Invalid);

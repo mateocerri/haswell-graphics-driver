@@ -13,6 +13,10 @@ pub const MAX: usize = 4096;
 pub const MAX_LOCATIONS: u32 = 6;
 /// Output slots: the position and the locations.
 pub const MAX_SLOTS: usize = 1 + MAX_LOCATIONS as usize;
+/// The location after the program's own, in a vertex shader, where the numbers
+/// of the vertex and the instance come: the base of each in components 0 and 1,
+/// and what the hardware counts from them in 2 and 3.
+pub const SYSTEM_LOCATION: u32 = MAX_LOCATIONS;
 /// The most invocations in a workgroup.
 pub const MAX_LOCAL: u32 = 1024;
 /// Buffers are addressed by dword. An index outside one is wrapped if its length

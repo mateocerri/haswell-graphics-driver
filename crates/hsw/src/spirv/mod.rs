@@ -262,6 +262,25 @@ impl<'w> Translator<'w> {
         self.too_long()
     }
 
+    /// `gl_VertexIndex` or `gl_InstanceIndex`: what the hardware counts, plus
+    /// where the draw started.
+    fn index_input(&mut self, at: usize, which: u32) -> Result {
+        let w = self.instruction_at(at)?;
+        let ty = self.id(w[1])?.pointee;
+        if self.flat(ty) != 1 {
+            return unsupported("unsupported built-in", w[2]);
+        }
+        let first = ir::SYSTEM_LOCATION * 4 + which;
+        let base = self.emit(Op::Input, 0, 0, 0, first);
+        let counted = self.emit(Op::Input, 0, 0, 0, first + 2);
+        let index = self.op2(Op::Add, counted, base);
+        let var = self.op1(Op::Var, index);
+        let id = self.id_mut(w[2])?;
+        id.kind = Kind::Variable(vec![var]);
+        id.ty = ty;
+        self.too_long()
+    }
+
     /// An input or output of a graphics stage: a float scalar or vector, or a
     /// vertex shader's built-in block, held in variables like a local one.
     fn interface(&mut self, at: usize, input: bool) -> Result {
@@ -315,6 +334,7 @@ impl<'w> Translator<'w> {
         let mut constants = Vec::new();
         let mut privates = Vec::new();
         let mut inputs = Vec::new();
+        let mut indices = Vec::new();
         let mut outputs = Vec::new();
         let mut in_function = false;
         let mut workgroup_size = None;
@@ -432,6 +452,13 @@ impl<'w> Translator<'w> {
                     let per_vertex = self.members.get(&(pointee, 0)).and_then(|m| m.builtin)
                         == Some(BUILT_IN_POSITION);
                     let kind = match (storage, builtin) {
+                        (
+                            STORAGE_CLASS_INPUT,
+                            Some(b @ (BUILT_IN_VERTEX_INDEX | BUILT_IN_INSTANCE_INDEX)),
+                        ) if vertex => {
+                            indices.push((at, u32::from(b == BUILT_IN_INSTANCE_INDEX)));
+                            None
+                        }
                         (STORAGE_CLASS_INPUT, None)
                             if (fragment || vertex) && location.is_some() =>
                         {
@@ -541,6 +568,9 @@ impl<'w> Translator<'w> {
         }
         for at in inputs {
             self.interface(at, true)?;
+        }
+        for (at, which) in indices {
+            self.index_input(at, which)?;
         }
         for at in outputs {
             self.interface(at, false)?;

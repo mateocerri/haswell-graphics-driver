@@ -84,6 +84,8 @@ pub(super) struct GraphicsPipeline {
     vertex: Vec<u32>,
     pixel: Vec<u32>,
     locations: u32,
+    /// The vertex shader reads `gl_VertexIndex` or `gl_InstanceIndex`.
+    numbered: bool,
     /// By location: the binding's number, and where in a vertex.
     attributes: Vec<Attribute>,
     strides: [u32; VERTEX_BINDINGS],
@@ -494,10 +496,16 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
     }
     let (vertex_program, vertex) = stage(stages, vk::SHADER_STAGE_VERTEX_BIT, Stage::Vertex)?;
     let (pixel_program, pixel) = stage(stages, vk::SHADER_STAGE_FRAGMENT_BIT, Stage::Fragment)?;
+    // the program's own locations; the one after them carries no attribute
     let inputs = |p: &Program| {
         let used = p.inst.iter().filter(|i| i.op == Op::Input);
-        used.map(|i| i.imm / 4 + 1).max().unwrap_or(0)
+        let own = used.map(|i| i.imm / 4 + 1);
+        own.filter(|&n| n <= ir::MAX_LOCATIONS).max().unwrap_or(0)
     };
+    let numbered = vertex_program
+        .inst
+        .iter()
+        .any(|i| i.op == Op::Input && i.imm >= 4 * ir::SYSTEM_LOCATION);
 
     let assembly = i.input_assembly.as_ref().ok_or("no input assembly")?;
     let topology = match assembly.topology {
@@ -599,6 +607,7 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
         vertex,
         pixel,
         locations: inputs(&pixel_program),
+        numbered,
         attributes,
         strides,
         topology,
@@ -957,6 +966,7 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                     }
                     None => None,
                 },
+                numbered: pipeline.numbered,
                 state: State {
                     cull: pipeline.cull,
                     front_ccw: pipeline.front_ccw,

@@ -367,6 +367,7 @@ fn direct_test(dev: &mut Device, vertex: &Program, pixel: &Program) -> Result<i3
             instances: 1,
             first_instance: 0,
             indices: None,
+            numbered: false,
             state: State::default(),
         },
     )?;

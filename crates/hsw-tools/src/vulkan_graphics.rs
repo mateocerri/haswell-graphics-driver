@@ -121,7 +121,7 @@ fn expected(variant: Variant, x: u32, y: u32) -> [f32; 4] {
     let mut stored = variant.depth.map_or(1.0, |(_, clear)| clear);
     // the plain variants draw the first triangle only
     let triangles = 1 + usize::from(variant.instances > 1);
-    for &(moved, depth, tint) in &INSTANCES[..variant.instances] {
+    for (instance, &(moved, depth, tint)) in INSTANCES[..variant.instances].iter().enumerate() {
         for corners in 0..triangles {
             let at = |i: usize| {
                 let c = CORNERS[corners * 3 + i % 3];
@@ -152,17 +152,17 @@ fn expected(variant: Variant, x: u32, y: u32) -> [f32; 4] {
                 }
                 stored = depth;
             }
-            let mix = |c: usize| {
-                (0..3)
-                    .map(|i| weights[i] * COLORS[corners * 3 + i][c])
-                    .sum::<f32>()
+            // what the vertex shader adds: both numbers start at 1
+            let color = |i: usize, c: usize| {
+                let tinted = COLORS[corners * 3 + i][c] * tint[c];
+                match c {
+                    1 => tinted * (1.0 - (instance + 1) as f32 / 8.0),
+                    2 => tinted + (corners * 3 + i + 1) as f32 / 32.0,
+                    _ => tinted,
+                }
             };
-            let source = [
-                mix(0) * tint[0],
-                mix(1) * tint[1],
-                mix(2) * tint[2],
-                tint[3],
-            ];
+            let mix = |c: usize| (0..3).map(|i| weights[i] * color(i, c)).sum::<f32>();
+            let source = [mix(0), mix(1), mix(2), tint[3]];
             let mut result = source;
             if variant.blend {
                 let a = source[3];
@@ -265,9 +265,9 @@ pub fn round(
     let device = gpu.device;
 
     // Positions in one buffer, colours in another after a skipped word, and one
-    // entry per instance in a third. Indexed draws skip a first index and a
-    // first vertex.
-    let skip = usize::from(variant.index_bytes != 0);
+    // entry per instance in a third. Every draw starts at vertex 1 and instance
+    // 1, and indexed ones at index 1 too.
+    let skip = 1;
     let clip = |pixels: f32| pixels / SIZE as f32 * 2.0;
     let mut positions = vec![0; 2 * skip];
     positions.extend(
@@ -277,8 +277,9 @@ pub fn round(
     );
     let mut colors = vec![0; 1 + 3 * skip];
     colors.extend(COLORS.iter().flat_map(|c| c.map(f32::to_bits)));
-    let places: Vec<u32> = INSTANCES
+    let places: Vec<u32> = [([0.0, 0.0], 0.0, [0.0; 4])]
         .iter()
+        .chain(&INSTANCES)
         .flat_map(|&(moved, depth, tint)| {
             let [r, g, b, a] = tint;
             [clip(moved[0]), clip(moved[1]), depth, r, g, b, a].map(f32::to_bits)
@@ -627,11 +628,11 @@ pub fn round(
         let instances = variant.instances as u32;
         let count = if instances > 1 { 6 } else { 3 };
         match variant.index_bytes {
-            0 => (f.cmd_draw)(commands, count, instances, 0, 0),
+            0 => (f.cmd_draw)(commands, count, instances, 1, 1),
             bytes => {
                 let kind = u32::from(bytes == 4);
                 (f.cmd_bind_index_buffer)(commands, indices.buffer, 0, kind);
-                (f.cmd_draw_indexed)(commands, count, instances, 1, 1, 0);
+                (f.cmd_draw_indexed)(commands, count, instances, 1, 1, 1);
             }
         }
         (f.cmd_end_render_pass)(commands);

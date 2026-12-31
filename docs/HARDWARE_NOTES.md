@@ -151,4 +151,8 @@ setting so that each field shows; checked on the GPU by `vulkan_test`.
 - A per-instance vertex buffer has bit 20 of its first dword set and the step rate
   in its fourth.
 - A vertex element can store the vertex number (component control 5) or the
-  instance number (6). Seen in Intel's commands, not used by us yet.
+  instance number (6). Both count from 0: the first vertex, base vertex and
+  first instance are not included, so shaders that need them must be given them.
+  We read them from a buffer of pitch 0.
+- In one element, components copied from the buffer must come before generated
+  ones: a copy after a vertex number reads as 0.

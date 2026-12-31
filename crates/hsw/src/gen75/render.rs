@@ -37,6 +37,12 @@ pub const MAX_TEXTURE: u32 = 64;
 /// SURFACE_STATE dword 0: a linear 2D image of R8G8B8A8_UNORM, to be sampled.
 const RGBA8_SURFACE: u32 = 0x231D_0000;
 const VERTEX_BYTES: u32 = 32;
+/// The base vertex and base instance of a draw, in the vertex area.
+const BASES_AREA: u32 = VERTEX_AREA;
+/// The vertex buffer number they are read through, after the caller's.
+const BASE_BINDING: u32 = ir::MAX_LOCATIONS;
+/// The surface format R32G32B32A32_UINT.
+const UINT4: u32 = 0x002;
 /// The vertex kernel, after the pixel kernel in the shader area.
 const VERTEX_KERNEL: u32 = 0xF000;
 /// Room for the pixel kernel, before it.
@@ -878,6 +884,9 @@ pub struct Draw<'a> {
     pub instances: u32,
     pub first_instance: u32,
     pub indices: Option<Indices>,
+    /// The vertex shader takes the vertex's and instance's numbers, at
+    /// `ir::SYSTEM_LOCATION`.
+    pub numbered: bool,
     pub state: State,
 }
 
@@ -994,6 +1003,16 @@ impl Pipeline3d {
                 [first, a.format.controls()]
             })
             .collect();
+        if d.numbered {
+            // zeros up to the location the numbers are at
+            while elements.len() < 2 * ir::SYSTEM_LOCATION as usize {
+                elements.extend([0x0200_0000, 0x2222_0000]);
+            }
+            // the two bases from a buffer of their own, then the numbers as
+            // the hardware counts them: copied components must come first
+            let numbers = (BASE_BINDING << 26) | (1 << 25) | (UINT4 << 16);
+            elements.extend([numbers, 0x1156_0000]);
+        }
         if elements.is_empty() {
             elements = vec![0x0200_0000, 0x2222_0000]; // there must be one
         }
@@ -1028,7 +1047,7 @@ impl Pipeline3d {
             instances: d.instances,
             first_instance: d.first_instance,
         };
-        let buffers: Vec<u32> = d
+        let mut buffers: Vec<u32> = d
             .bindings
             .iter()
             .enumerate()
@@ -1039,6 +1058,20 @@ impl Pipeline3d {
                 [first, b.address, b.address + (b.bytes - 1), b.instance_rate]
             })
             .collect();
+        if d.numbered {
+            // what the hardware leaves out of its counts
+            let base = d.indices.map_or(d.first, |i| i.base_vertex as u32);
+            self.bo
+                .write(BASES_AREA as usize, &[base, d.first_instance, 0, 0]);
+            // pitch 0: every vertex reads the same
+            let first = (BASE_BINDING << 26) | 0x0005_4000;
+            buffers.extend([first, BASE + BASES_AREA, BASE + BASES_AREA + 15, 0]);
+        }
+        let attributes = if d.numbered {
+            ir::SYSTEM_LOCATION + 1
+        } else {
+            d.attributes.len() as u32
+        };
         let batch = build_batch(&Job {
             topology: d.topology,
             count: d.count,
@@ -1048,7 +1081,7 @@ impl Pipeline3d {
                 count: d.locations.max(1),
                 first_is_flat: false,
             },
-            input_pairs: (d.attributes.len() as u32).div_ceil(2).max(1),
+            input_pairs: attributes.div_ceil(2).max(1),
             first_pixel: (s.y << 16) | s.x,
             last_pixel: ((bottom - 1) << 16) | (right - 1),
             elements: &elements,
