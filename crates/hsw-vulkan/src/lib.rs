@@ -14,6 +14,7 @@
 // the linker announces the import library it writes
 #![allow(linker_messages)]
 
+mod graphics;
 pub mod vk;
 
 use std::ffi::{CStr, c_char, c_void};
@@ -21,8 +22,10 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use graphics::*;
 use hsw::gen75::codegen::{self, Buffers};
 use hsw::gen75::compute::Compute;
+use hsw::gen75::render::{Draw, Pipeline3d};
 use hsw::ir::{self, Op, Program, Stage};
 use hsw::kmt;
 
@@ -36,12 +39,16 @@ const PAGE_BYTES: u64 = 4096;
 const BUFFER_ALIGN: u64 = 1024;
 const BINDINGS: usize = ir::PUSH_BUFFER;
 const PUSH_BYTES: usize = 128;
+/// The widest and tallest image.
+const MAX_IMAGE: u32 = 4096;
 
 /* ---- the GPU: one per process, as the addresses are fixed ---- */
 
 struct Gpu {
     compute: Compute,
     push: kmt::Buffer,
+    /// Made at the first draw.
+    three_d: Option<Pipeline3d>,
     /// Address ranges taken by application memory, sorted.
     taken: Vec<std::ops::Range<u64>>,
 }
@@ -54,8 +61,17 @@ impl Gpu {
         Ok(Gpu {
             compute,
             push,
+            three_d: None,
             taken: vec![first],
         })
+    }
+
+    fn draw(&mut self, draw: &Draw) -> kmt::Result {
+        if self.three_d.is_none() {
+            self.three_d = Some(Pipeline3d::new(self.compute.device_mut())?);
+        }
+        let three_d = self.three_d.as_mut().expect("just made");
+        three_d.draw(self.compute.device_mut(), draw)
     }
 
     /// Memory of its own for one allocation, at the first gap it fits in.
@@ -171,7 +187,12 @@ struct Shader {
     words: Vec<u32>,
 }
 
-struct Pipeline {
+enum Pipeline {
+    Compute(ComputePipeline),
+    Graphics(graphics::GraphicsPipeline),
+}
+
+struct ComputePipeline {
     program: Program,
     /// A bit per binding the shader touches.
     uses: u64,
@@ -200,19 +221,25 @@ struct DescriptorPool {
     sets: Vec<Box<Set>>,
 }
 
+enum Command {
+    Dispatch(Dispatch),
+    Graphics(graphics::Work),
+}
+
 #[derive(Clone, Copy)]
 struct Dispatch {
-    pipeline: *const Pipeline,
+    pipeline: *const ComputePipeline,
     set: *const Set,
     groups: [u32; 3],
     push: [u32; PUSH_BYTES / 4],
 }
 
 pub struct Commands {
-    pipeline: *const Pipeline,
+    pipeline: *const ComputePipeline,
+    bound: graphics::Bound,
     set: *const Set,
     push: [u32; PUSH_BYTES / 4],
-    list: Vec<Dispatch>,
+    list: Vec<Command>,
     status: vk::Result,
 }
 
@@ -220,6 +247,7 @@ impl Commands {
     fn new() -> Commands {
         Commands {
             pipeline: ptr::null(),
+            bound: graphics::Bound::default(),
             set: ptr::null(),
             push: [0; PUSH_BYTES / 4],
             list: Vec::new(),
@@ -370,6 +398,35 @@ unsafe extern "system" fn get_properties(_: PhysicalHandle, out: *mut u8) {
     word(at::LIMITS_MAXCOMPUTEWORKGROUPINVOCATIONS, ir::MAX_LOCAL);
     word(at::LIMITS_MAXCOMPUTESHAREDMEMORYSIZE, ir::MAX_SHARED * 4);
     long(at::LIMITS_MINMEMORYMAPALIGNMENT, 64); // size_t
+    word(at::LIMITS_MAXIMAGEDIMENSION1D, MAX_IMAGE);
+    word(at::LIMITS_MAXIMAGEDIMENSION2D, MAX_IMAGE);
+    word(at::LIMITS_MAXFRAMEBUFFERWIDTH, MAX_IMAGE);
+    word(at::LIMITS_MAXFRAMEBUFFERHEIGHT, MAX_IMAGE);
+    word(at::LIMITS_MAXFRAMEBUFFERLAYERS, 1);
+    word(at::LIMITS_FRAMEBUFFERCOLORSAMPLECOUNTS, 1);
+    word(at::LIMITS_MAXCOLORATTACHMENTS, 1);
+    word(at::LIMITS_MAXVIEWPORTS, 1);
+    for axis in 0..2 {
+        word(at::LIMITS_MAXVIEWPORTDIMENSIONS + axis * 4, MAX_IMAGE);
+    }
+    let range = |offset: usize, low: f32, high: f32| {
+        word(offset, low.to_bits());
+        word(offset + 4, high.to_bits());
+    };
+    range(at::LIMITS_VIEWPORTBOUNDSRANGE, -8192.0, 8191.0);
+    range(at::LIMITS_LINEWIDTHRANGE, 1.0, 1.0);
+    range(at::LIMITS_POINTSIZERANGE, 1.0, 1.0);
+    let attributes = ir::MAX_LOCATIONS;
+    word(at::LIMITS_MAXVERTEXINPUTATTRIBUTES, attributes);
+    word(
+        at::LIMITS_MAXVERTEXINPUTBINDINGS,
+        graphics::VERTEX_BINDINGS as u32,
+    );
+    word(at::LIMITS_MAXVERTEXINPUTATTRIBUTEOFFSET, 2047);
+    word(at::LIMITS_MAXVERTEXINPUTBINDINGSTRIDE, 2048);
+    word(at::LIMITS_MAXVERTEXOUTPUTCOMPONENTS, 4 * attributes);
+    word(at::LIMITS_MAXFRAGMENTINPUTCOMPONENTS, 4 * attributes);
+    word(at::LIMITS_MAXFRAGMENTOUTPUTATTACHMENTS, 1);
     long(at::LIMITS_MINSTORAGEBUFFEROFFSETALIGNMENT, 4);
     long(at::LIMITS_NONCOHERENTATOMSIZE, 64);
 }
@@ -402,7 +459,7 @@ unsafe extern "system" fn get_queue_family_properties(
     out: *mut vk::QueueFamilyProperties,
 ) {
     let family = vk::QueueFamilyProperties {
-        queue_flags: vk::QUEUE_COMPUTE_BIT | vk::QUEUE_TRANSFER_BIT,
+        queue_flags: vk::QUEUE_GRAPHICS_BIT | vk::QUEUE_COMPUTE_BIT | vk::QUEUE_TRANSFER_BIT,
         queue_count: 1,
         timestamp_valid_bits: 0,
         min_image_transfer_granularity: [1; 3],
@@ -410,8 +467,24 @@ unsafe extern "system" fn get_queue_family_properties(
     enumerate(&[family], count, out);
 }
 
-unsafe extern "system" fn get_format_properties(_: PhysicalHandle, _: u32, out: *mut [u32; 3]) {
-    out.write([0; 3]);
+unsafe extern "system" fn get_format_properties(
+    _: PhysicalHandle,
+    format: u32,
+    out: *mut [u32; 3],
+) {
+    // linear tiling, optimal tiling, buffers
+    let attachment = vk::FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    let vertex = vk::FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+    out.write(match format {
+        vk::FORMAT_R8G8B8A8_UNORM | vk::FORMAT_R32G32B32A32_SFLOAT => {
+            [attachment, attachment, vertex]
+        }
+        vk::FORMAT_B8G8R8A8_UNORM => [attachment, attachment, 0],
+        vk::FORMAT_R32_SFLOAT | vk::FORMAT_R32G32_SFLOAT | vk::FORMAT_R32G32B32_SFLOAT => {
+            [0, 0, vertex]
+        }
+        _ => [0; 3],
+    });
 }
 
 unsafe extern "system" fn get_image_format_properties(
@@ -645,7 +718,7 @@ unsafe extern "system" fn create_pipeline_layout(
 unsafe extern "system" fn destroy_nothing(_: DeviceHandle, _: u64, _: Allocator) {}
 
 /// The program of a pipeline, checked to compile.
-fn build(words: &[u32], specialization: &[(u32, u32)]) -> Result<Pipeline, String> {
+fn build(words: &[u32], specialization: &[(u32, u32)]) -> Result<ComputePipeline, String> {
     let program = hsw::spirv::translate_specialized(words, specialization)?;
     if program.stage != Stage::Compute {
         return Err("not a compute shader".into());
@@ -672,7 +745,7 @@ fn build(words: &[u32], specialization: &[(u32, u32)]) -> Result<Pipeline, Strin
         }
     }
     let kernels = Mutex::new(Vec::new());
-    Ok(Pipeline {
+    Ok(ComputePipeline {
         program,
         uses,
         kernels,
@@ -715,7 +788,7 @@ unsafe extern "system" fn create_compute_pipelines(
                 .unwrap_or_else(|_| Err("internal compiler error".into()))
         });
         *out.add(i) = match built {
-            Ok(pipeline) => handle(pipeline),
+            Ok(pipeline) => handle(Pipeline::Compute(pipeline)),
             Err(error) => {
                 eprintln!("hsw-umd: cannot build pipeline: {error}");
                 result = vk::ERROR_INITIALIZATION_FAILED;
@@ -883,7 +956,11 @@ unsafe extern "system" fn end_command_buffer(commands: CommandsHandle) -> vk::Re
 }
 
 unsafe extern "system" fn cmd_bind_pipeline(commands: CommandsHandle, _: u32, pipeline: u64) {
-    (*commands).object.pipeline = pipeline as *const Pipeline;
+    let c = &mut (*commands).object;
+    match object::<Pipeline>(pipeline) {
+        Pipeline::Compute(compute) => c.pipeline = compute,
+        Pipeline::Graphics(graphics) => c.bound.pipeline = graphics,
+    }
 }
 
 unsafe extern "system" fn cmd_bind_descriptor_sets(
@@ -928,12 +1005,12 @@ unsafe extern "system" fn cmd_dispatch(commands: CommandsHandle, x: u32, y: u32,
         c.status = vk::ERROR_FEATURE_NOT_PRESENT;
         return;
     }
-    c.list.push(Dispatch {
+    c.list.push(Command::Dispatch(Dispatch {
         pipeline: c.pipeline,
         set: c.set,
         groups,
         push: c.push,
-    });
+    }));
 }
 
 /// Every dispatch completes before the next starts.
@@ -1034,8 +1111,14 @@ unsafe extern "system" fn queue_submit(
     };
     for submit in slice(submits, count) {
         for &commands in slice(submit.command_buffers, submit.command_buffer_count) {
-            for dispatch in &(*commands.cast::<Dispatchable<Commands>>()).object.list {
-                let result = run(&mut gpu, dispatch);
+            for command in &(*commands.cast::<Dispatchable<Commands>>()).object.list {
+                let result = match command {
+                    Command::Dispatch(dispatch) => run(&mut gpu, dispatch),
+                    Command::Graphics(work) => match graphics::execute(&mut gpu, work) {
+                        Some(()) => vk::SUCCESS,
+                        None => vk::ERROR_DEVICE_LOST,
+                    },
+                };
                 if result != vk::SUCCESS {
                     return result;
                 }
@@ -1176,6 +1259,26 @@ fn find(name: &[u8]) -> *const c_void {
         b"vkCmdBindDescriptorSets" => cmd_bind_descriptor_sets,
         b"vkCmdPushConstants" => cmd_push_constants,
         b"vkCmdDispatch" => cmd_dispatch,
+        b"vkCreateImage" => create_image,
+        b"vkDestroyImage" => destroy_image,
+        b"vkGetImageMemoryRequirements" => get_image_memory_requirements,
+        b"vkBindImageMemory" => bind_image_memory,
+        b"vkGetImageSubresourceLayout" => get_image_subresource_layout,
+        b"vkCreateImageView" => create_image_view,
+        b"vkDestroyImageView" => destroy_image_view,
+        b"vkCreateRenderPass" => create_render_pass,
+        b"vkDestroyRenderPass" => destroy_render_pass,
+        b"vkCreateFramebuffer" => create_framebuffer,
+        b"vkDestroyFramebuffer" => destroy_framebuffer,
+        b"vkCreateGraphicsPipelines" => create_graphics_pipelines,
+        b"vkCmdBeginRenderPass" => cmd_begin_render_pass,
+        b"vkCmdEndRenderPass" => cmd_end_render_pass,
+        b"vkCmdBindVertexBuffers" => cmd_bind_vertex_buffers,
+        b"vkCmdDraw" => cmd_draw,
+        b"vkCmdSetViewport" => cmd_set_viewport,
+        b"vkCmdSetScissor" => cmd_set_scissor,
+        b"vkCmdCopyImageToBuffer" => cmd_copy_image_to_buffer,
+        b"vkCmdCopyBuffer" => cmd_copy_buffer,
         b"vkCmdPipelineBarrier" => cmd_pipeline_barrier,
         b"vkCreateFence" => create_fence,
         b"vkDestroyFence" => destroy_fence,

@@ -24,6 +24,8 @@ Not released yet.
 - Pipelines keep their compiled kernels instead of compiling on every dispatch
 - Vertex and fragment shaders compiled from SPIR-V: inputs, outputs, control flow
   and math
+- Vulkan graphics, offscreen: images, render passes, framebuffers, graphics
+  pipelines, vertex buffers, draws and copies
 - Textures: nearest and linear sampling with wrapping, in the draw test
 - A third-party Vulkan compute program runs unmodified; `tools/run-app.ps1` runs
   a program on the driver without installing it

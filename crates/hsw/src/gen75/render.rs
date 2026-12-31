@@ -256,7 +256,8 @@ struct Job<'a> {
     varyings: Varyings,
     /// Pairs of attributes the vertex shader reads.
     input_pairs: u32,
-    /// The drawing rectangle's last pixel, `y << 16 | x`.
+    /// The drawing rectangle's first and last pixel, `y << 16 | x`.
+    first_pixel: u32,
     last_pixel: u32,
     /// The bodies of 3DSTATE_VERTEX_ELEMENTS and 3DSTATE_VERTEX_BUFFERS.
     elements: &'a [u32],
@@ -295,7 +296,7 @@ fn build_batch(job: &Job) -> Vec<u32> {
     emit(&[0x7811_0005, 0, 0, 0, 0x20000, 8, 0]); // GS
     emit(&[0x7816_0005, 0, 0, 5, 0, 0, 0]); // CONSTANT_GS
     emit(&[0x781E_0001, 0, 0]); // STREAMOUT
-    emit(&[0x7900_0002, 0, job.last_pixel, 0]); // DRAWING_RECTANGLE
+    emit(&[0x7900_0002, job.first_pixel, job.last_pixel, 0]); // DRAWING_RECTANGLE
 
     emit(&[0x780F_0000, SCISSOR]); // state pointers
     emit(&[0x7821_0000, SF_CLIP_VP]);
@@ -460,6 +461,7 @@ impl<'a> Renderer<'a> {
             vertex_stage: false,
             varyings: none,
             input_pairs: 0,
+            first_pixel: 0,
             last_pixel: 0x3FFF_3FFF,
             elements: &elements,
             buffers: &vertex_area(count),
@@ -586,6 +588,7 @@ impl<'a> Renderer<'a> {
             vertex_stage: true,
             varyings,
             input_pairs: 2,
+            first_pixel: 0,
             last_pixel: 0x3FFF_3FFF,
             elements: &elements,
             buffers: &vertex_area(count),
@@ -683,6 +686,15 @@ pub struct Attribute {
     pub format: AttributeFormat,
 }
 
+/// The pixels a draw may change.
+#[derive(Clone, Copy, Debug)]
+pub struct Scissor {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Clip space to the target: y points down.
 #[derive(Clone, Copy, Debug)]
 pub struct Viewport {
@@ -706,6 +718,7 @@ pub struct Draw<'a> {
     /// Locations the pixel shader takes from the vertex shader.
     pub locations: u32,
     pub viewport: Viewport,
+    pub scissor: Scissor,
     pub topology: Topology,
     pub count: u32,
     pub first: u32,
@@ -749,7 +762,11 @@ impl Pipeline3d {
         if d.vertex.len() > PIXEL_KERNEL_DWORDS || d.pixel.len() > PIXEL_KERNEL_DWORDS {
             return Err("shader too long".into());
         }
-        if d.count == 0 {
+        // the drawing rectangle: the scissor within the target
+        let s = d.scissor;
+        let right = s.x.saturating_add(s.width).min(t.width);
+        let bottom = s.y.saturating_add(s.height).min(t.height);
+        if d.count == 0 || s.x >= right || s.y >= bottom {
             return Ok(());
         }
 
@@ -811,7 +828,8 @@ impl Pipeline3d {
                 first_is_flat: false,
             },
             input_pairs: (d.attributes.len() as u32).div_ceil(2).max(1),
-            last_pixel: ((t.height - 1) << 16) | (t.width - 1),
+            first_pixel: (s.y << 16) | s.x,
+            last_pixel: ((bottom - 1) << 16) | (right - 1),
             elements: &elements,
             buffers: &buffers,
         });

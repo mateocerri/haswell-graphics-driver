@@ -20,6 +20,9 @@ today:
   buffers, push constants, workgroups of up to 1024 invocations and 3D dispatches.
   It is not conformant and reports Vulkan 1.0. It works both loaded directly and
   through the Khronos loader
+- the first Vulkan graphics: offscreen triangles with vertex and fragment shaders
+  into a colour image, with vertex buffers, viewport and scissor, copied back and
+  compared pixel by pixel. No depth, blending, textures or window yet
 
 ## Run a program on it
 

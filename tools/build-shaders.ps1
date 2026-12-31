@@ -23,6 +23,8 @@ foreach ($name in 'arithmetic', 'collatz', 'primes', 'grid', 'full', 'math', 'bu
 }
 Invoke-Glslang 'pixel' 'pixel' @() 'frag'
 Invoke-Glslang 'vertex' 'vertex' @() 'vert'
+Invoke-Glslang 'triangle' 'triangle_vert' @() 'vert'
+Invoke-Glslang 'triangle' 'triangle_frag' @() 'frag'
 # the same shaders with workgroups large enough to need SIMD16
 foreach ($name in 'bits', 'functions', 'switch', 'matrices', 'calls', 'vectors', 'shared', 'atomics', 'divide', 'math', 'collatz') {
     Invoke-Glslang $name "${name}_wide" @('-DSIZE=1024')

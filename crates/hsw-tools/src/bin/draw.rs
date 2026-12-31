@@ -8,8 +8,8 @@
 
 use hsw::gen75::codegen::{self, Buffer, Buffers};
 use hsw::gen75::render::{
-    Attribute, AttributeFormat, Draw, Filter, Format, Pipeline3d, Renderer, Target, Texture,
-    Topology, Vertex, VertexBinding, Viewport,
+    Attribute, AttributeFormat, Draw, Filter, Format, Pipeline3d, Renderer, Scissor, Target,
+    Texture, Topology, Vertex, VertexBinding, Viewport,
 };
 use hsw::ir::{self, Program, Stage};
 use hsw::kmt::Device;
@@ -354,6 +354,12 @@ fn direct_test(dev: &mut Device, vertex: &Program, pixel: &Program) -> Result<i3
             pixel: &build(pixel)?,
             locations: 3,
             viewport,
+            scissor: Scissor {
+                x: 0,
+                y: 0,
+                width: W,
+                height: H,
+            },
             topology: Topology::Triangles,
             count: 3,
             first: 1,

@@ -267,6 +267,25 @@ functions! {
     free_descriptor_sets = c"vkFreeDescriptorSets" : PfnFreeDescriptorSets,
     reset_descriptor_pool = c"vkResetDescriptorPool" : PfnResetDescriptorPool,
     wait_for_fences = c"vkWaitForFences" : PfnWaitForFences,
+    create_image = c"vkCreateImage" : PfnCreateImage,
+    destroy_image = c"vkDestroyImage" : PfnDestroyImage,
+    get_image_memory_requirements = c"vkGetImageMemoryRequirements" : PfnGetImageMemoryRequirements,
+    bind_image_memory = c"vkBindImageMemory" : PfnBindImageMemory,
+    create_image_view = c"vkCreateImageView" : PfnCreateImageView,
+    destroy_image_view = c"vkDestroyImageView" : PfnDestroyImageView,
+    create_render_pass = c"vkCreateRenderPass" : PfnCreateRenderPass,
+    destroy_render_pass = c"vkDestroyRenderPass" : PfnDestroyRenderPass,
+    create_framebuffer = c"vkCreateFramebuffer" : PfnCreateFramebuffer,
+    destroy_framebuffer = c"vkDestroyFramebuffer" : PfnDestroyFramebuffer,
+    create_graphics_pipelines = c"vkCreateGraphicsPipelines" : PfnCreateGraphicsPipelines,
+    cmd_begin_render_pass = c"vkCmdBeginRenderPass" : PfnCmdBeginRenderPass,
+    cmd_end_render_pass = c"vkCmdEndRenderPass" : PfnCmdEndRenderPass,
+    cmd_bind_vertex_buffers = c"vkCmdBindVertexBuffers" : PfnCmdBindVertexBuffers,
+    cmd_draw = c"vkCmdDraw" : PfnCmdDraw,
+    cmd_set_viewport = c"vkCmdSetViewport" : PfnCmdSetViewport,
+    cmd_set_scissor = c"vkCmdSetScissor" : PfnCmdSetScissor,
+    cmd_copy_image_to_buffer = c"vkCmdCopyImageToBuffer" : PfnCmdCopyImageToBuffer,
+    destroy_pipeline_layout = c"vkDestroyPipelineLayout" : PfnDestroyPipelineLayout,
 }
 
 /// The device and its entry points. The C test kept these in file-level statics.
@@ -285,6 +304,9 @@ macro_rules! check {
         }
     }};
 }
+
+#[path = "../vulkan_graphics.rs"]
+mod graphics;
 
 /// The mapping of a buffer this test made and uses alone.
 fn mapped<'a>(data: *mut u32, words: usize) -> &'a mut [u32] {
@@ -1468,6 +1490,10 @@ fn test_lifetimes(
         }
         destroy_buffer(&gpu, &input);
         destroy_buffer(&gpu, &output);
+
+        // images, render passes and graphics pipelines, a draw each
+        let variant = graphics::VARIANTS[round as usize % 2];
+        wrong += i32::from(graphics::round(&gpu, queue, command_pool, variant, 997)? != 0);
     }
     let end = holdings();
     let (bytes, handles) = (end.0 - start.0, end.1 - start.1);
@@ -1497,6 +1523,26 @@ fn test_lifetimes(
         let gpu = Gpu { f: gpu.f, device };
         let buffer = make_buffer(&gpu, MIB as u64)?;
         destroy_buffer(&gpu, &buffer);
+        // a draw, for what the device makes only when first asked to
+        let pool_info = vk::CommandPoolCreateInfo {
+            s_type: vk::structure_type::COMMAND_POOL_CREATE_INFO,
+            next: null(),
+            flags: 0,
+            queue_family_index: 0,
+        };
+        let mut pool = 0u64;
+        check!((gpu.f.create_command_pool)(
+            device,
+            &pool_info,
+            null(),
+            &mut pool
+        ));
+        let mut queue: *mut c_void = null_mut();
+        unsafe { (gpu.f.get_device_queue)(device, 0, 0, &mut queue) };
+        if graphics::round(&gpu, queue, pool, graphics::VARIANTS[0], 997)? != 0 {
+            return Ok(true);
+        }
+        unsafe { (gpu.f.destroy_command_pool)(device, pool, null()) };
         unsafe { (gpu.f.destroy_device)(device, null()) };
     }
     let end = holdings();
@@ -1839,6 +1885,12 @@ fn run(args: &[String]) -> Result<i32, i32> {
             (gpu.f.destroy_pipeline)(device, pipeline, null());
             (gpu.f.destroy_shader_module)(device, module, null());
         }
+    }
+
+    for variant in graphics::VARIANTS {
+        let wrong = graphics::round(&gpu, queue, command_pool, variant, 1)?;
+        println!("{:<12} {wrong} pixels wrong", variant.name);
+        failed |= i32::from(wrong != 0);
     }
 
     failed |= match test_buffers(&gpu, queue, commands) {

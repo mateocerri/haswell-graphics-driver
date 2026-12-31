@@ -112,3 +112,15 @@ as SIMD8, with three of every four channels wasted. Outputs are moved dword by
 dword into the URB message. The vertex entry is: header, position, then
 locations; the pixel shader reads from the second 256-bit unit, so its attribute
 n is location n.
+
+## Render targets, vertex input and the drawing rectangle
+
+- A linear 2D render target is surface state dword 0 `0x2001_0000 | format << 18`,
+  dword 3 the pitch minus one. Formats checked on the GPU: `R32G32B32A32_FLOAT`
+  0x000, `B8G8R8A8_UNORM` 0x0C0, `R8G8B8A8_UNORM` 0x0C7.
+- `3DSTATE_VERTEX_ELEMENTS`, per element: `binding << 26 | 1 << 25 (valid) |
+  format << 16 | offset`, then four 3-bit controls from bit 28 down: 1 copies the
+  source, 2 stores 0, 3 stores 1.0. Formats checked: `R32G32B32_FLOAT` 0x040,
+  `R32G32_FLOAT` 0x085, `R8G8B8A8_UNORM` 0x0C7.
+- `3DSTATE_DRAWING_RECTANGLE` clips every write, so it is where the scissor and
+  the edge of the target are enforced.

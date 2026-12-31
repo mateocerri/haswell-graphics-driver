@@ -81,3 +81,10 @@ built by a loop, and only where neighbouring pixels needed different counts. The
 compute tests run the same loops correctly, so the difference was in the pixel
 shader state: a bit copied from Intel, whose shader had no loops. See
 HARDWARE_NOTES.
+
+## A structure with fields missing
+
+The Vulkan bindings are written by hand, and the depth and stencil state was
+declared without its stencil and depth bounds fields. The layout assertions,
+whose numbers a C program prints from the Khronos headers, stopped the build.
+Declare no structure without them.

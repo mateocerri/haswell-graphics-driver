@@ -189,6 +189,11 @@ impl Compute {
         BASE.into()
     }
 
+    /// The device, for the 3D pipeline to share.
+    pub fn device_mut(&mut self) -> &mut Device {
+        &mut self.device
+    }
+
     /// Another buffer on the same device, for kernels to reach.
     pub fn alloc(&mut self, va: u64, size: usize) -> kmt::Result<kmt::Buffer> {
         self.device.alloc(va, size)
