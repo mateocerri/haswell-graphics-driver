@@ -3,7 +3,9 @@
  * usage: capture.exe [buffer_bytes]     a buffer copy
  *        capture.exe compute            a small compute dispatch
  *        capture.exe compute branch     the same with an if and a loop
- *        capture.exe compute group      12x3x2 threads, dispatched 3x2x2 */
+ *        capture.exe compute group      12x3x2 threads, dispatched 3x2x2
+ *        capture.exe compute math       divisions and math functions, 8 wide
+ *        capture.exe compute mathwide   the same in a group large enough for 16 */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -247,7 +249,7 @@ static ID3D12Resource *buffer(ID3D12Device *d, D3D12_HEAP_TYPE type, UINT64 n, D
 
 /* One dispatch of 4 groups of 8 threads writing id * 3 + 7 into a buffer. */
 static int compute(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *ca,
-                   ID3D12GraphicsCommandList *cl, ID3D12Fence *f, int branch, int group)
+                   ID3D12GraphicsCommandList *cl, ID3D12Fence *f, int branch, int group, int math)
 {
     static const char branchy[] =
         "RWByteAddressBuffer o : register(u0);\n"
@@ -268,7 +270,18 @@ static int compute(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocato
         "                              uint3 g : SV_GroupID)\n"
         "{ uint i = id.x + 36 * (id.y + 6 * id.z);\n"
         "  o.Store(i * 4, l.x + 100 * l.y + 10000 * l.z + 100000 * (g.x + 10 * g.y + 100 * g.z)); }\n";
-    const char *hlsl = group ? grouped : branch ? branchy : plain;
+    /* math: the workgroup size, or 0 */
+    char mathy[1024];
+    snprintf(mathy, sizeof mathy,
+        "RWByteAddressBuffer o : register(u0);\n"
+        "[numthreads(%d,1,1)] void main(uint3 id : SV_DispatchThreadID)\n"
+        "{ uint at = (id.x & 63) * 64, a = o.Load(at) + id.x * 7, b = o.Load(at + 4) | 1;\n"
+        "  float f = a, g = b;\n"
+        "  o.Store4(at, uint4(a / b, a %% b, (int)a / (int)b, (int)a %% (int)b));\n"
+        "  o.Store4(at + 16, asuint(float4(f / g, sqrt(f), rsqrt(g), pow(f, g))));\n"
+        "  o.Store4(at + 32, asuint(float4(sin(f), cos(g), log2(f), exp2(g))));\n"
+        "  o.Store4(at + 48, asuint(float4(floor(f * 0.3), frac(g * 0.7), round(f * 0.9), mad(f, g, 2)))); }\n", math);
+    const char *hlsl = math ? mathy : group ? grouped : branch ? branchy : plain;
     CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &cs, &err));
 
     D3D12_ROOT_PARAMETER param = { D3D12_ROOT_PARAMETER_TYPE_UAV };
@@ -337,7 +350,9 @@ int main(int argc, char **argv)
     CHECK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)));
 
     if (is_compute) return compute(d, q, ca, cl, f, argc > 2 && !strcmp(argv[2], "branch"),
-                                  argc > 2 && !strcmp(argv[2], "group"));
+                                  argc > 2 && !strcmp(argv[2], "group"),
+                                  argc > 2 && !strcmp(argv[2], "math") ? 8 :
+                                  argc > 2 && !strcmp(argv[2], "mathwide") ? 1024 : 0);
 
     ID3D12Resource *up = buffer(d, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *down = buffer(d, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST);

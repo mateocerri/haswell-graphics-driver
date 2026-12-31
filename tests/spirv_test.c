@@ -1,6 +1,7 @@
 /* Compile GLSL compute shaders (through SPIR-V) and compare what they compute
  * with the same function written in C.
  * usage: spirv_test.exe [--submit]   (run from the build directory or root) */
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "../src/compiler/spirv_ir.h"
@@ -73,13 +74,37 @@ static uint32_t math_reference(uint32_t id, uint32_t v)
 
 static uint32_t math(uint32_t at) { return math_reference(at, input[at & 255]); }
 
+static uint32_t divide_reference(uint32_t id, uint32_t v)
+{
+    int32_t s = (int32_t)v, d = (int32_t)(id & 31) - 16;
+    if (!d) d = 7;
+    float a = (float)((int)(v >> 16) - 32768) * 0.25f, n = (float)id;
+    /* 64 bits, so that INT_MIN / -1 is defined; SPIR-V % takes the sign of d */
+    int64_t q = (int64_t)s / d, m = (int64_t)s % d;
+    if (m && ((m < 0) != (d < 0))) m += d;
+    uint32_t r = v / (id + 1) + v % (id + 3);
+    r = r * 31 + v / (v >> 20 | 1);
+    r = r * 31 + (uint32_t)q;
+    r = r * 31 + (uint32_t)m;
+    r = r * 31 + (uint32_t)(int32_t)floorf(a) + (uint32_t)(int32_t)ceilf(a) * 3;
+    r = r * 31 + (uint32_t)(int32_t)truncf(a) + (uint32_t)(int32_t)rintf(a) * 3;
+    r = r * 31 + (uint32_t)((a - floorf(a)) * 4) + (uint32_t)(int32_t)(a / 8) * 5 +
+        (uint32_t)((a - 4 * floorf(a / 4)) * 4);
+    r = r * 31 + (uint32_t)(sqrtf(n * n) + 0.5f);
+    r = r * 31 + (uint32_t)(int32_t)(a + (16 - a) * 0.25f) + (a >= 0) + (uint32_t)((a > 0) - (a < 0)) * 7;
+    r = r * 31 + (uint32_t)((s > 0) - (s < 0)) + (uint32_t)(int32_t)(a * 4 + n);
+    return r;
+}
+static uint32_t divide(uint32_t at) { return divide_reference(at, input[at & 255]); }
+
 /* groups: the dispatch; values: how many results the shader writes */
 static const struct { const char *name; uint32_t (*reference)(uint32_t); UINT groups[3], values; } tests[] = {
     { "arithmetic", arithmetic, { 128, 1, 1 }, 1024 }, { "collatz", collatz, { 128, 1, 1 }, 1024 },
     { "primes", primes, { 128, 1, 1 }, 1024 }, { "grid", grid, { 3, 2, 2 }, 540 },
     { "full", full, { 2, 1, 1 }, 1024 }, { "math", math, { 16, 1, 1 }, 1024 },
     { "collatz_wide", collatz, { 1, 1, 1 }, 1024 }, { "math_wide", math, { 1, 1, 1 }, 1024 },
-    { "grid_wide", grid_wide, { 3, 2, 2 }, 9828 } };
+    { "grid_wide", grid_wide, { 3, 2, 2 }, 9828 },
+    { "divide", divide, { 16, 1, 1 }, 1024 }, { "divide_wide", divide, { 1, 1, 1 }, 1024 } };
 
 static void interpret(const ir_program *p, const UINT groups[3], uint32_t *output)
 {

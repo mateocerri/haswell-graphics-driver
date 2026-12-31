@@ -229,6 +229,27 @@ int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
         case IR_F2I:   TYPED(EU_MOV, 0, EU_D, EU_F, a, none); break;
         case IR_FLT:   TYPED(EU_CMP, EU_COND(EU_LESS), EU_F, EU_F, a, b); break;
         case IR_FEQ:   TYPED(EU_CMP, EU_COND(EU_EQUAL), EU_F, EU_F, a, b); break;
+        case IR_UDIV:
+        case IR_UREM: {
+            unsigned function = i->op == IR_UDIV ? EU_QUOTIENT : EU_REMAINDER;
+            for (unsigned half = 0; half < w; half++) {
+                eu_math(k, function, EU_SIMD8, half ? EU_SECOND_HALF : 0, EU_UD, dst + half,
+                        eu_grf(a.reg + half), eu_grf(b.reg + half));
+                NEXT;
+            }
+            break;
+        }
+        case IR_FLOOR: TYPED(EU_RNDD, 0, EU_F, EU_F, a, none); break;
+        case IR_TRUNC: TYPED(EU_RNDZ, 0, EU_F, EU_F, a, none); break;
+        case IR_ROUND: TYPED(EU_RNDE, 0, EU_F, EU_F, a, none); break;
+        case IR_FRACT: TYPED(EU_FRC, 0, EU_F, EU_F, a, none); break;
+        case IR_SQRT: case IR_RSQ: case IR_INV: case IR_LOG2: case IR_EXP2: case IR_SIN:
+        case IR_COS: case IR_POW: {
+            static const unsigned function[] = { EU_SQRT, EU_RSQ, EU_INV, EU_LOG, EU_EXP, EU_SIN,
+                                                 EU_COS, EU_POW };
+            eu_math(k, function[i->op - IR_SQRT], exec, 0, EU_F, dst, a, b); NEXT;
+            break;
+        }
         case IR_LOAD:
             eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, r.load_header, 0, eu_grf(r.header), none); NEXT;
             eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, r.load_header, 5,

@@ -4,10 +4,10 @@
 #include "common.h"
 
 #define BASE         0x00800000u
-#define SHADER_AREA  0x00000u
-#define DYNAMIC_AREA 0x10000u
-#define SURFACE_AREA 0x20000u
-#define OUTPUT_AREA  0x30000u       /* 1 KB aligned, as stateless access needs */
+#define SHADER_AREA  0x00000u       /* room for the largest kernel */
+#define DYNAMIC_AREA 0x40000u
+#define SURFACE_AREA 0x50000u
+#define OUTPUT_AREA  0x60000u       /* 1 KB aligned, as stateless access needs */
 
 #define DESCRIPTOR   0x000u         /* offsets in the dynamic area */
 #define CURBE        0x400u
@@ -15,6 +15,8 @@
 
 #define OUTPUT_BYTES (IR_OUTPUT_DWORDS * 4)           /* one per invocation at most */
 #define INPUT_AREA   (OUTPUT_AREA + OUTPUT_BYTES)     /* 1 KB aligned too */
+
+C_ASSERT(GEN75_KERNEL_DWORDS * 4 <= DYNAMIC_AREA - SHADER_AREA);
 
 int gen75_compute_init(gen75_compute *c, hsw_device *dev)
 {

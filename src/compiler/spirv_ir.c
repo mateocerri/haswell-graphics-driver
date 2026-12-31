@@ -145,6 +145,32 @@ static int arithmetic_shift(parser *s, int a, int b)
     return emit(s, IR_XOR, emit(s, IR_SHR, flipped, b, 0, 0), negative, 0, 0);
 }
 
+static int op1(parser *s, ir_op op, int a) { return emit(s, op, a, 0, 0, 0); }
+static int op2(parser *s, ir_op op, int a, int b) { return emit(s, op, a, b, 0, 0); }
+static int select_if(parser *s, int condition, int a, int b) { return emit(s, IR_SELECT, a, b, condition, 0); }
+static int float_constant(parser *s, float f) { return constant(s, ir_from_float(f)); }
+
+/* As Intel does it: a reciprocal and a multiply, within the 2.5 ULP allowed. */
+static int divide(parser *s, int a, int b) { return op2(s, IR_FMUL, a, op1(s, IR_INV, b)); }
+
+/* Signed division through the unsigned one, on the magnitudes. SPIR-V has two
+ * remainders: SRem takes the sign of a, SMod the sign of b. */
+static int signed_divide(parser *s, int a, int b, unsigned spirv_op)
+{
+    int zero = constant(s, 0);
+    int a_negative = less_than(s, a, zero, 1), b_negative = less_than(s, b, zero, 1);
+    int x = select_if(s, a_negative, negate(s, a), a), y = select_if(s, b_negative, negate(s, b), b);
+    if (spirv_op == SpvOpSDiv) {
+        int q = op2(s, IR_UDIV, x, y);
+        return select_if(s, op2(s, IR_XOR, a_negative, b_negative), negate(s, q), q);
+    }
+    int r = op2(s, IR_UREM, x, y);
+    r = select_if(s, a_negative, negate(s, r), r);
+    if (spirv_op == SpvOpSRem) return r;
+    int differs = op2(s, IR_AND, invert(s, op2(s, IR_IEQ, r, zero)), op2(s, IR_XOR, a_negative, b_negative));
+    return select_if(s, differs, op2(s, IR_ADD, r, b), r);
+}
+
 /* The GLSL.std.450 instructions supported. w: the OpExtInst words. */
 static void extended(parser *s, const uint32_t *w, unsigned len)
 {
@@ -173,6 +199,43 @@ static void extended(parser *s, const uint32_t *w, unsigned len)
     case GLSLstd450FClamp: {
         int low = PICK(emit(s, IR_FLT, a, b, 0, 0), b, a);
         r = PICK(emit(s, IR_FLT, c, low, 0, 0), c, low);
+        break;
+    }
+    case GLSLstd450Floor:       r = op1(s, IR_FLOOR, a); break;
+    case GLSLstd450Ceil:        r = flip_sign(s, op1(s, IR_FLOOR, flip_sign(s, a))); break;
+    case GLSLstd450Trunc:       r = op1(s, IR_TRUNC, a); break;
+    case GLSLstd450Round:
+    case GLSLstd450RoundEven:   r = op1(s, IR_ROUND, a); break;
+    case GLSLstd450Fract:       r = op1(s, IR_FRACT, a); break;
+    case GLSLstd450Sqrt:        r = op1(s, IR_SQRT, a); break;
+    case GLSLstd450InverseSqrt: r = op1(s, IR_RSQ, a); break;
+    case GLSLstd450Sin:         r = op1(s, IR_SIN, a); break;
+    case GLSLstd450Cos:         r = op1(s, IR_COS, a); break;
+    case GLSLstd450Tan:         r = divide(s, op1(s, IR_SIN, a), op1(s, IR_COS, a)); break;
+    case GLSLstd450Pow:         r = op2(s, IR_POW, a, b); break;
+    case GLSLstd450Exp2:        r = op1(s, IR_EXP2, a); break;
+    case GLSLstd450Log2:        r = op1(s, IR_LOG2, a); break;
+    case GLSLstd450Exp:         r = op1(s, IR_EXP2, op2(s, IR_FMUL, a, float_constant(s, 1.44269504f))); break;
+    case GLSLstd450Log:         r = op2(s, IR_FMUL, op1(s, IR_LOG2, a), float_constant(s, 0.69314718f)); break;
+    case GLSLstd450Radians:     r = op2(s, IR_FMUL, a, float_constant(s, 0.01745329252f)); break;
+    case GLSLstd450Degrees:     r = op2(s, IR_FMUL, a, float_constant(s, 57.29577951f)); break;
+    case GLSLstd450Fma:         r = op2(s, IR_FADD, op2(s, IR_FMUL, a, b), c); break;
+    case GLSLstd450FMix:
+        r = op2(s, IR_FADD, a, op2(s, IR_FMUL, op2(s, IR_FADD, b, flip_sign(s, a)), c));
+        break;
+    case GLSLstd450Step:        /* b < a ? 0 : 1 */
+        r = select_if(s, op2(s, IR_FLT, b, a), constant(s, 0), float_constant(s, 1));
+        break;
+    case GLSLstd450FSign: {
+        int zero = constant(s, 0);
+        r = select_if(s, op2(s, IR_FLT, a, zero), float_constant(s, -1), zero);
+        r = select_if(s, op2(s, IR_FLT, zero, a), float_constant(s, 1), r);
+        break;
+    }
+    case GLSLstd450SSign: {
+        int zero = constant(s, 0);
+        r = select_if(s, less_than(s, a, zero, 1), constant(s, ~0u), zero);
+        r = select_if(s, less_than(s, zero, a, 1), constant(s, 1), r);
         break;
     }
     default: fail(s, "unsupported extended instruction", w[4]); return;
@@ -270,6 +333,15 @@ static void instruction(parser *s, unsigned op, const uint32_t *w, unsigned len)
     case SpvOpSGreaterThanEqual:    r = invert(s, less_than(s, a, b, 1)); break;
     case SpvOpFAdd:                 r = emit(s, IR_FADD, a, b, 0, 0); break;
     case SpvOpFMul:                 r = emit(s, IR_FMUL, a, b, 0, 0); break;
+    case SpvOpUDiv:                 r = op2(s, IR_UDIV, a, b); break;
+    case SpvOpUMod:                 r = op2(s, IR_UREM, a, b); break;
+    case SpvOpSDiv:
+    case SpvOpSRem:
+    case SpvOpSMod:                 r = signed_divide(s, a, b, op); break;
+    case SpvOpFDiv:                 r = divide(s, a, b); break;
+    case SpvOpFMod:                 /* a - b * floor(a / b) */
+        r = op2(s, IR_FADD, a, flip_sign(s, op2(s, IR_FMUL, b, op1(s, IR_FLOOR, divide(s, a, b)))));
+        break;
     case SpvOpFSub:                 r = emit(s, IR_FADD, a, flip_sign(s, b), 0, 0); break;
     case SpvOpShiftRightArithmetic: r = arithmetic_shift(s, a, b); break;
     case SpvOpFOrdEqual:            r = emit(s, IR_FEQ, a, b, 0, 0); break;

@@ -37,6 +37,8 @@ target_link_libraries(replay PRIVATE hsw)
 add_executable(eu_test tests/eu_test.c)
 add_executable(compiler_test tests/compiler_test.c)
 target_link_libraries(compiler_test PRIVATE hsw)
+add_executable(math_test tests/math_test.c)
+target_link_libraries(math_test PRIVATE hsw)
 
 # SPIR-V front end. Its headers and glslang come from tools\fetch-deps.ps1.
 set(DEPS ${CMAKE_SOURCE_DIR}/third_party)
@@ -45,7 +47,7 @@ if(EXISTS ${DEPS}/SPIRV-Headers/include AND EXISTS ${DEPS}/glslang/bin/glslang.e
     set(SHADER_DIR ${CMAKE_BINARY_DIR}/shaders)
     file(MAKE_DIRECTORY ${SHADER_DIR})
     set(SPIRV_FILES)
-    foreach(name arithmetic collatz primes grid full math buffers)
+    foreach(name arithmetic collatz primes grid full math buffers divide)
         set(src ${CMAKE_SOURCE_DIR}/tests/shaders/${name}.comp)
         add_custom_command(OUTPUT ${SHADER_DIR}/${name}.spv
             COMMAND ${DEPS}/glslang/bin/glslang.exe -V --quiet ${src} -o ${SHADER_DIR}/${name}.spv
@@ -53,7 +55,7 @@ if(EXISTS ${DEPS}/SPIRV-Headers/include AND EXISTS ${DEPS}/glslang/bin/glslang.e
         list(APPEND SPIRV_FILES ${SHADER_DIR}/${name}.spv)
     endforeach()
     # the same shaders with workgroups large enough to need SIMD16
-    foreach(variant "math|-DSIZE=1024" "collatz|-DSIZE=1024" "grid|-DLX=13u -DLY=9u -DLZ=7u")
+    foreach(variant "divide|-DSIZE=1024" "math|-DSIZE=1024" "collatz|-DSIZE=1024" "grid|-DLX=13u -DLY=9u -DLZ=7u")
         string(REGEX REPLACE "\\|.*" "" name "${variant}")
         string(REGEX REPLACE "^[^|]*\\|" "" defines "${variant}")
         separate_arguments(defines)

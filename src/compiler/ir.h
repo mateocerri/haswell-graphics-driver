@@ -11,8 +11,9 @@
 
 #include <stdint.h>
 #include <string.h>
+#include <math.h>
 
-#define IR_MAX 256
+#define IR_MAX 1024
 #define IR_LOOP_LIMIT 100000    /* interpreter only */
 /* Buffers are addressed by dword. An index outside one is wrapped if its length
  * is a power of two and otherwise clamped to the last element. */
@@ -38,6 +39,9 @@ typedef enum {
     IR_I2F,         /* signed integer a to float */
     IR_F2U, IR_F2I, /* float a to integer: towards zero, saturating, NaN gives 0 */
     IR_FLT, IR_FEQ, /* float a < b, a == b: all ones or zero; false with a NaN */
+    IR_UDIV, IR_UREM, /* unsigned; dividing by zero gives an unspecified value */
+    IR_FLOOR, IR_TRUNC, IR_ROUND, IR_FRACT,  /* float; ROUND goes to even */
+    IR_SQRT, IR_RSQ, IR_INV, IR_LOG2, IR_EXP2, IR_SIN, IR_COS, IR_POW,  /* float, approximate */
     IR_LOAD,        /* buffer imm, element a */
     IR_VAR,         /* a variable, initialised with a */
     IR_STORE,       /* variable a = b; no value */
@@ -69,6 +73,8 @@ static inline int ir_operands(ir_op op)
 {
     switch (op) {
     case IR_ID: case IR_CONST: case IR_ELSE: case IR_ENDIF: case IR_LOOP: case IR_ENDLOOP: return 0;
+    case IR_FLOOR: case IR_TRUNC: case IR_ROUND: case IR_FRACT: case IR_SQRT: case IR_RSQ:
+    case IR_INV: case IR_LOG2: case IR_EXP2: case IR_SIN: case IR_COS:
     case IR_U2F: case IR_I2F: case IR_F2U: case IR_F2I: case IR_LOAD: case IR_VAR: case IR_IF: case IR_BREAK_IF: return 1;
     case IR_SELECT: return 3;
     default: return 2;
@@ -179,6 +185,22 @@ static inline uint32_t ir_eval_at(const ir_program *p, const uint32_t ids[9], co
         case IR_F2I:    v[n] = ir_float_to_int(ir_to_float(a)); break;
         case IR_FLT:    v[n] = ir_to_float(a) < ir_to_float(b) ? ~0u : 0; break;
         case IR_FEQ:    v[n] = ir_to_float(a) == ir_to_float(b) ? ~0u : 0; break;
+        case IR_UDIV:   v[n] = b ? a / b : ~0u; break;
+        case IR_UREM:   v[n] = b ? a % b : ~0u; break;
+#define F(x) ir_from_float(x)
+        case IR_FLOOR:  v[n] = F(floorf(ir_to_float(a))); break;
+        case IR_TRUNC:  v[n] = F(truncf(ir_to_float(a))); break;
+        case IR_ROUND:  v[n] = F(rintf(ir_to_float(a))); break;
+        case IR_FRACT:  v[n] = F(ir_to_float(a) - floorf(ir_to_float(a))); break;
+        case IR_SQRT:   v[n] = F(sqrtf(ir_to_float(a))); break;
+        case IR_RSQ:    v[n] = F(1.0f / sqrtf(ir_to_float(a))); break;
+        case IR_INV:    v[n] = F(1.0f / ir_to_float(a)); break;
+        case IR_LOG2:   v[n] = F(log2f(ir_to_float(a))); break;
+        case IR_EXP2:   v[n] = F(exp2f(ir_to_float(a))); break;
+        case IR_SIN:    v[n] = F(sinf(ir_to_float(a))); break;
+        case IR_COS:    v[n] = F(cosf(ir_to_float(a))); break;
+        case IR_POW:    v[n] = F(powf(ir_to_float(a), ir_to_float(b))); break;
+#undef F
         case IR_LOAD:
             element = ir_element(memory, i->imm, a);
             v[n] = element ? *element : 0;

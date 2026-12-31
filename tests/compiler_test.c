@@ -64,6 +64,17 @@ static void operation(gen *g)
         a = pick(g, 0); result = 1;
     } else if (op == IR_F2U || op == IR_F2I) {
         a = pick(g, 1);
+    } else if (op == IR_UDIV || op == IR_UREM) {
+        a = pick(g, 0);                 /* never divide by zero: the result is unspecified */
+        int one = emit(g, IR_CONST, 0, 0, 0, 1, 0);
+        int divisor = pick(g, 0);
+        if (rnd() % 2) divisor = emit(g, IR_SHR, divisor, emit(g, IR_CONST, 0, 0, 0, rnd() % 32, 0), 0, 0, 0);
+        b = emit(g, IR_OR, divisor, one, 0, 0, 0);
+    } else if (op >= IR_FLOOR && op <= IR_FRACT) {
+        a = pick(g, 1); result = 1;
+    } else if (op >= IR_SQRT && op <= IR_POW) {
+        op = IR_ADD;                    /* approximate: math_test checks those */
+        a = pick(g, 0); b = pick(g, 0);
     } else if (op == IR_FLT || op == IR_FEQ) {
         a = pick(g, 1); b = rnd() % 8 ? pick(g, 1) : a;
     } else if (op == IR_LOAD) {

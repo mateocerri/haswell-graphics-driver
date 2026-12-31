@@ -1,0 +1,32 @@
+#version 450
+#ifndef SIZE
+#define SIZE 64
+#endif
+layout(local_size_x = SIZE) in;
+layout(set = 0, binding = 0) readonly buffer In { uint i[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+
+/* Divisions and the math built-ins whose results are exact here: floats are
+ * small multiples of 0.25 and are divided only by powers of two. */
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    uint v = i[id & 255u];
+    int s = int(v);
+    int d = int(id & 31u) - 16;
+    d = d == 0 ? 7 : d;
+    float a = float(int(v >> 16u) - 32768) * 0.25;
+    float n = float(id);
+
+    uint r = v / (id + 1u) + v % (id + 3u);
+    r = r * 31u + v / (v >> 20u | 1u);
+    r = r * 31u + uint(s / d);
+    r = r * 31u + uint(s % d);
+    r = r * 31u + uint(int(floor(a))) + uint(int(ceil(a))) * 3u;
+    r = r * 31u + uint(int(trunc(a))) + uint(int(roundEven(a))) * 3u;
+    r = r * 31u + uint(fract(a) * 4.0) + uint(int(a / 8.0)) * 5u + uint(mod(a, 4.0) * 4.0);
+    r = r * 31u + uint(sqrt(n * n) + 0.5);
+    r = r * 31u + uint(int(mix(a, 16.0, 0.25))) + uint(step(0.0, a)) + uint(int(sign(a))) * 7u;
+    r = r * 31u + uint(sign(s)) + uint(int(fma(a, 4.0, n)));
+    o[id] = r;
+}

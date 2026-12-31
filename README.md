@@ -24,7 +24,11 @@ today:
 Above 512 invocations the compiler runs 16 per thread, which leaves room for about
 half as many live values, so a large shader may fail to build.
 
-Not supported in shaders yet: division, most math functions, vectors, shared
+Shaders have integer and float division and the common math built-ins; the float
+functions were measured within Vulkan's precision limits on this GPU
+(`build\math_test.exe`).
+
+Not supported in shaders yet: vectors, shared
 memory, barriers, atomics, images and function calls.
 
 ## Goal

@@ -10,6 +10,11 @@ enum { EU_EQUAL = 1, EU_NOT_EQUAL = 2, EU_LESS = 5 };   /* comparisons */
 #define EU_COND(c) ((uint32_t)(c) << 24)                /* sets flag f0.0 */
 #define EU_PREDICATED (1u << 16)                        /* uses flag f0.0 */
 enum { EU_SEL = 0x02, EU_CMP = 0x10, EU_MUL = 0x41 };
+enum { EU_FRC = 0x43, EU_RNDD = 0x45, EU_RNDE = 0x46, EU_RNDZ = 0x47, EU_MATH = 0x38 };
+/* functions of EU_MATH, held where comparisons hold their condition */
+enum { EU_INV = 1, EU_LOG = 2, EU_EXP = 3, EU_SQRT = 4, EU_RSQ = 5, EU_SIN = 6, EU_COS = 7,
+       EU_POW = 10, EU_QUOTIENT = 12, EU_REMAINDER = 13 };
+#define EU_SECOND_HALF (1u << 12)                       /* a SIMD8 instruction for channels 8..15 */
 enum { EU_MOV = 0x01, EU_AND = 0x05, EU_OR = 0x06, EU_XOR = 0x07, EU_SHR = 0x08, EU_SHL = 0x09, EU_ADD = 0x40 };
 enum { EU_SIMD1 = 0, EU_SIMD8 = 3, EU_SIMD16 = 4 };     /* log2 of the width */
 #define EU_ALL_CHANNELS 0x200u                          /* ignore the dispatch mask */
@@ -49,6 +54,17 @@ static inline void eu_alu(uint32_t o[4], unsigned op, unsigned width, uint32_t f
                           unsigned dst, unsigned dst_dword, eu_src a, eu_src b)
 {
     eu_alu_typed(o, op, width, flags, EU_UD, EU_UD, dst, dst_dword, a, b);
+}
+
+/* Float math takes b only for EU_POW; the integer divisions are SIMD8 only. */
+static inline void eu_math(uint32_t o[4], unsigned function, unsigned width, uint32_t flags, unsigned type,
+                           unsigned dst, eu_src a, eu_src b)
+{
+    eu_alu_typed(o, EU_MATH, width, flags | EU_COND(function), type, type, dst, 0, a, b);
+    if (!b.file) {                      /* the unused source: null, same type and region */
+        o[1] |= type << 12;
+        o[3] = 0x008D0000;
+    }
 }
 
 /* The message instructions below are copied from what Intel's compiler emits;
