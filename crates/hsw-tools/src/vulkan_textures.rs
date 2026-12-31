@@ -117,27 +117,30 @@ fn round(
         check!((f.create_sampler)(device, &info, null(), sampler));
     }
 
-    let bindings = BINDINGS.map(|binding| vk::DescriptorSetLayoutBinding {
-        binding,
-        descriptor_type: vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        descriptor_count: 1,
-        stage_flags: vk::SHADER_STAGE_FRAGMENT_BIT,
-        immutable_samplers: null(),
-    });
-    let set_layout_info = vk::DescriptorSetLayoutCreateInfo {
-        s_type: vk::structure_type::DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        next: null(),
-        flags: 0,
-        binding_count: 2,
-        bindings: bindings.as_ptr(),
-    };
-    let mut set_layout = 0u64;
-    check!((f.create_descriptor_set_layout)(
-        device,
-        &set_layout_info,
-        null(),
-        &mut set_layout
-    ));
+    // each texture in a set of its own
+    let mut set_layouts = [0u64; 2];
+    for (set_layout, binding) in set_layouts.iter_mut().zip(BINDINGS) {
+        let binding = vk::DescriptorSetLayoutBinding {
+            binding,
+            descriptor_type: vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+            stage_flags: vk::SHADER_STAGE_FRAGMENT_BIT,
+            immutable_samplers: null(),
+        };
+        let set_layout_info = vk::DescriptorSetLayoutCreateInfo {
+            s_type: vk::structure_type::DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            next: null(),
+            flags: 0,
+            binding_count: 1,
+            bindings: &binding,
+        };
+        check!((f.create_descriptor_set_layout)(
+            device,
+            &set_layout_info,
+            null(),
+            set_layout
+        ));
+    }
     let size = vk::DescriptorPoolSize {
         descriptor_type: vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         descriptor_count: 2,
@@ -146,7 +149,7 @@ fn round(
         s_type: vk::structure_type::DESCRIPTOR_POOL_CREATE_INFO,
         next: null(),
         flags: 0,
-        max_sets: 1,
+        max_sets: 2,
         pool_size_count: 1,
         pool_sizes: &size,
     };
@@ -161,11 +164,15 @@ fn round(
         s_type: vk::structure_type::DESCRIPTOR_SET_ALLOCATE_INFO,
         next: null(),
         descriptor_pool: pool,
-        descriptor_set_count: 1,
-        set_layouts: &set_layout,
+        descriptor_set_count: 2,
+        set_layouts: set_layouts.as_ptr(),
     };
-    let mut set = 0u64;
-    check!((f.allocate_descriptor_sets)(device, &set_info, &mut set));
+    let mut sets = [0u64; 2];
+    check!((f.allocate_descriptor_sets)(
+        device,
+        &set_info,
+        sets.as_mut_ptr()
+    ));
     for i in 0..2 {
         let info = vk::DescriptorImageInfo {
             sampler: samplers[i],
@@ -175,7 +182,7 @@ fn round(
         let write = vk::WriteDescriptorSet {
             s_type: vk::structure_type::WRITE_DESCRIPTOR_SET,
             next: null(),
-            dst_set: set,
+            dst_set: sets[i],
             dst_binding: BINDINGS[i],
             dst_array_element: 0,
             descriptor_count: 1,
@@ -255,8 +262,8 @@ fn round(
         s_type: vk::structure_type::PIPELINE_LAYOUT_CREATE_INFO,
         next: null(),
         flags: 0,
-        set_layout_count: 1,
-        set_layouts: &set_layout,
+        set_layout_count: 2,
+        set_layouts: set_layouts.as_ptr(),
         push_constant_range_count: 0,
         push_constant_ranges: null(),
     };
@@ -451,8 +458,8 @@ fn round(
             vk::PIPELINE_BIND_POINT_GRAPHICS,
             layout,
             0,
-            1,
-            &set,
+            2,
+            sets.as_ptr(),
             0,
             null(),
         );
@@ -503,7 +510,9 @@ fn round(
         }
         (f.destroy_pipeline_layout)(device, layout, null());
         (f.destroy_descriptor_pool)(device, pool, null());
-        (f.destroy_descriptor_set_layout)(device, set_layout, null());
+        for set_layout in set_layouts {
+            (f.destroy_descriptor_set_layout)(device, set_layout, null());
+        }
         (f.destroy_framebuffer)(device, framebuffer, null());
         (f.destroy_render_pass)(device, pass, null());
         for sampler in samplers {

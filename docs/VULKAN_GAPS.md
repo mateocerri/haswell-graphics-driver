@@ -5,7 +5,7 @@ suite, and not every line has been checked. Roughly in the order programs would
 hit them.
 
 1. Window surfaces and `VK_KHR_swapchain`: nothing can present.
-2. More than one descriptor set (`maxBoundDescriptorSets` must be 4).
+2. With several descriptor sets, binding numbers above 15; dynamic offsets.
 3. Descriptor arrays; separate sampled images and samplers, storage images,
    dynamic buffers; immutable samplers.
 4. Images: mip levels, array layers, multisampling, 1D, 3D and cube; views in

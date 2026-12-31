@@ -3,7 +3,7 @@
 //! Function calls are inlined. Specialization constants take the values given.
 //! Supported: workgroups of up to 1024 invocations;
 //! 32-bit int, uint, float and bool scalars, vectors, matrices, structs and
-//! arrays; local variables; storage buffers at bindings 0..63 of set 0 and push
+//! arrays; local variables; storage buffers at bindings 0..63 of set 0, or 0..15 of sets 0..3, and push
 //! constants; the invocation and workgroup ids; if, switch, loops, break,
 //! continue, return and functions; shared variables, barriers and atomics.
 //! Anything else is reported as an error.
@@ -78,6 +78,8 @@ struct Id {
     /// Of scalar constants.
     constant: Option<u32>,
     binding: Option<u32>,
+    /// The descriptor set, 0 if not said.
+    set: u32,
     builtin: Option<u32>,
     location: Option<u32>,
     /// The number an application overrides a specialization constant by.
@@ -359,9 +361,7 @@ impl<'w> Translator<'w> {
                 }
                 op::DECORATE => match w[2] {
                     DECORATION_BINDING => self.id_mut(w[1])?.binding = Some(w[3]),
-                    DECORATION_DESCRIPTOR_SET if w[3] != 0 => {
-                        return unsupported("only descriptor set 0", w[3]);
-                    }
+                    DECORATION_DESCRIPTOR_SET => self.id_mut(w[1])?.set = w[3],
                     DECORATION_ARRAY_STRIDE => {
                         if w[3] % 4 != 0 {
                             return unsupported("unsupported array stride", w[3]);
@@ -448,7 +448,16 @@ impl<'w> Translator<'w> {
                     let storage = w[3];
                     let pointee = self.id(w[1])?.pointee;
                     let builtin = self.id(w[2])?.builtin;
-                    let binding = self.id(w[2])?.binding;
+                    // the set and the binding make one number
+                    let set = self.id(w[2])?.set as usize;
+                    let binding = match self.id(w[2])?.binding {
+                        Some(b) if set == 0 && (b as usize) < ir::PUSH_BUFFER => Some(b),
+                        Some(b) if set < ir::SETS && (b as usize) < ir::SET_BINDINGS => {
+                            Some((set * ir::SET_BINDINGS) as u32 + b)
+                        }
+                        Some(b) => return unsupported("descriptor set or binding too high", b),
+                        None => None,
+                    };
                     let location = self.id(w[2])?.location;
                     let fragment = self.p.stage == Stage::Fragment;
                     let vertex = self.p.stage == Stage::Vertex;

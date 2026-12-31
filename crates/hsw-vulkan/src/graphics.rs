@@ -86,6 +86,7 @@ pub(super) struct Attachments {
 type Kernels = (Buffers, Vec<u32>, Vec<u32>);
 
 pub(super) struct GraphicsPipeline {
+    sets: usize,
     /// The two programs, and which bindings of the set they read.
     vertex: Program,
     pixel: Program,
@@ -120,7 +121,7 @@ pub(super) struct Bound {
     /// Null outside a render pass.
     pub attachments: Attachments,
     /// The descriptor set of the graphics bind point.
-    pub set: *const Set,
+    pub set: Sets,
     /// The index buffer, its offset, and whether it holds 32-bit indices.
     indices: (*const Buffer, u64, bool),
     blend_constants: [f32; 4],
@@ -137,7 +138,7 @@ impl Default for Bound {
                 color: ptr::null(),
                 depth: ptr::null(),
             },
-            set: ptr::null(),
+            set: [ptr::null(); ir::SETS],
             indices: (ptr::null(), 0, false),
             blend_constants: [0.0; 4],
             buffers: [(ptr::null(), 0); VERTEX_BINDINGS],
@@ -654,6 +655,7 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
     Ok(GraphicsPipeline {
         vertex,
         pixel,
+        sets: i.layout as usize,
         uses: vertex_uses | pixel_uses,
         kernels: Mutex::new(Vec::new()),
         locations,
@@ -1124,7 +1126,7 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
             let mut buffers: Buffers = [codegen::Buffer::default(); ir::BUFFERS];
             for (slot, buffer) in buffers.iter_mut().enumerate().take(BINDINGS) {
                 if pipeline.uses >> slot & 1 != 0 {
-                    *buffer = resolve(&bound.set.as_ref()?.bindings[slot], base)?;
+                    *buffer = resolve(bound_at(&bound.set, pipeline.sets, slot)?, base)?;
                 }
             }
             gpu.push.write(0, &push[..]);
@@ -1161,7 +1163,7 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
             let image = bound.attachments.color.as_ref()?;
             let mut textures = Vec::new();
             for &binding in &pipeline.pixel.textures {
-                let at = &bound.set.as_ref()?.bindings[binding as usize];
+                let at = bound_at(&bound.set, pipeline.sets, binding as usize)?;
                 textures.push(sampler::sampled(at.view, at.sampler)?);
             }
             // the bindings the pipeline reads, numbered from 0

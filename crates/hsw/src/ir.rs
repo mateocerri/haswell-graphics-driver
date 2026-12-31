@@ -239,6 +239,11 @@ fn atomic(op: u32, old: u32, value: u32) -> u32 {
     }
 }
 
+/// Descriptor sets a shader may use. Binding b of set s is buffer, or texture
+/// binding, `s * SET_BINDINGS + b`; set 0 alone may use all of them.
+pub const SETS: usize = 4;
+pub const SET_BINDINGS: usize = 16;
+
 /// Texture units a program may sample.
 pub const MAX_TEXTURES: usize = 16;
 

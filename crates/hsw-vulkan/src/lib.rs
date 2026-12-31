@@ -44,6 +44,7 @@ const MAX_ALLOCATION: u64 = 512 << 20;
 const PAGE_BYTES: u64 = 4096;
 const BUFFER_ALIGN: u64 = 1024;
 const BINDINGS: usize = ir::PUSH_BUFFER;
+const _: () = assert!(ir::SETS * ir::SET_BINDINGS == BINDINGS);
 const PUSH_BYTES: usize = 128;
 /// The widest and tallest image.
 const MAX_IMAGE: u32 = 4096;
@@ -218,6 +219,8 @@ enum Pipeline {
 }
 
 struct ComputePipeline {
+    /// How many descriptor sets its layout has.
+    sets: usize,
     program: Program,
     /// A bit per binding the shader touches.
     uses: u64,
@@ -242,6 +245,19 @@ struct Set {
     bindings: [Binding; BINDINGS],
 }
 
+/// The descriptor sets bound at one bind point.
+type Sets = [*const Set; ir::SETS];
+
+/// What is bound at a shader's buffer or texture slot, for a pipeline whose
+/// layout has `sets` descriptor sets.
+unsafe fn bound_at<'a>(bound: &Sets, sets: usize, slot: usize) -> Option<&'a Binding> {
+    let (set, binding) = if sets > 1 {
+        (slot / ir::SET_BINDINGS, slot % ir::SET_BINDINGS)
+    } else {
+        (0, slot)
+    };
+    Some(&bound[set].as_ref()?.bindings[binding])
+}
 #[derive(Default)]
 struct DescriptorPool {
     /// Boxed, so that a set stays where its handle says.
@@ -261,7 +277,7 @@ enum Command {
 #[derive(Clone, Copy)]
 struct Dispatch {
     pipeline: *const ComputePipeline,
-    set: *const Set,
+    set: Sets,
     groups: [u32; 3],
     push: [u32; PUSH_BYTES / 4],
 }
@@ -277,7 +293,7 @@ pub struct Commands {
     ),
     /// A secondary buffer recorded to run inside a render pass.
     continues_pass: bool,
-    set: *const Set,
+    set: Sets,
     push: [u32; PUSH_BYTES / 4],
     list: Vec<Command>,
     status: vk::Result,
@@ -290,7 +306,7 @@ impl Commands {
             bound: graphics::Bound::default(),
             pass: (ptr::null(), ptr::null(), 0),
             continues_pass: false,
-            set: ptr::null(),
+            set: [ptr::null(); ir::SETS],
             push: [0; PUSH_BYTES / 4],
             list: Vec::new(),
             status: vk::SUCCESS,
@@ -427,7 +443,7 @@ unsafe extern "system" fn get_properties(_: PhysicalHandle, out: *mut u8) {
 
     word(at::LIMITS_MAXSTORAGEBUFFERRANGE, MAX_ALLOCATION as u32);
     word(at::LIMITS_MAXMEMORYALLOCATIONCOUNT, 4096);
-    word(at::LIMITS_MAXBOUNDDESCRIPTORSETS, 1);
+    word(at::LIMITS_MAXBOUNDDESCRIPTORSETS, ir::SETS as u32);
     let bindings = BINDINGS as u32;
     word(at::LIMITS_MAXPERSTAGEDESCRIPTORSTORAGEBUFFERS, bindings);
     word(at::LIMITS_MAXDESCRIPTORSETSTORAGEBUFFERS, bindings);
@@ -755,7 +771,13 @@ unsafe extern "system" fn create_descriptor_set_layout(
             return vk::ERROR_FEATURE_NOT_PRESENT;
         }
     }
-    *out = 1;
+    // the handle says how far the bindings go
+    let bindings = slice((*info).bindings, (*info).binding_count);
+    *out = bindings
+        .iter()
+        .map(|b| u64::from(b.binding) + 1)
+        .max()
+        .unwrap_or(1);
     vk::SUCCESS
 }
 
@@ -769,10 +791,14 @@ unsafe extern "system" fn create_pipeline_layout(
     let ranges = slice(info.push_constant_ranges, info.push_constant_range_count);
     let too_far =
         |r: &vk::PushConstantRange| u64::from(r.offset) + u64::from(r.size) > PUSH_BYTES as u64;
-    if info.set_layout_count > 1 || ranges.iter().any(too_far) {
+    // several sets share the slots out between them
+    let layouts = slice(info.set_layouts, info.set_layout_count);
+    let crowded = layouts.len() > 1 && layouts.iter().any(|&l| l > ir::SET_BINDINGS as u64);
+    if layouts.len() > ir::SETS || crowded || ranges.iter().any(too_far) {
         return vk::ERROR_FEATURE_NOT_PRESENT;
     }
-    *out = 1;
+    // the handle says how many sets there are
+    *out = layouts.len().max(1) as u64;
     vk::SUCCESS
 }
 
@@ -808,6 +834,7 @@ fn build(words: &[u32], specialization: &[(u32, u32)]) -> Result<ComputePipeline
     }
     let kernels = Mutex::new(Vec::new());
     Ok(ComputePipeline {
+        sets: 1,
         program,
         uses,
         kernels,
@@ -850,7 +877,10 @@ unsafe extern "system" fn create_compute_pipelines(
                 .unwrap_or_else(|_| Err("internal compiler error".into()))
         });
         *out.add(i) = match built {
-            Ok(pipeline) => handle(Pipeline::Compute(pipeline)),
+            Ok(mut pipeline) => {
+                pipeline.sets = info.layout as usize;
+                handle(Pipeline::Compute(pipeline))
+            }
             Err(error) => {
                 eprintln!("hsw-umd: cannot build pipeline: {error}");
                 result = vk::ERROR_INITIALIZATION_FAILED;
@@ -1045,13 +1075,17 @@ unsafe extern "system" fn cmd_bind_descriptor_sets(
     _: u32,
     _: *const u32,
 ) {
-    if first == 0 && count != 0 {
-        let c = &mut (*commands).object;
-        let set = *sets as *const Set;
-        match bind_point {
-            vk::PIPELINE_BIND_POINT_GRAPHICS => c.bound.set = set,
-            _ => c.set = set,
-        }
+    let c = &mut (*commands).object;
+    let bound = match bind_point {
+        vk::PIPELINE_BIND_POINT_GRAPHICS => &mut c.bound.set,
+        _ => &mut c.set,
+    };
+    for (to, &set) in bound
+        .iter_mut()
+        .skip(first as usize)
+        .zip(slice(sets, count))
+    {
+        *to = set as *const Set;
     }
 }
 unsafe extern "system" fn cmd_push_constants(
@@ -1095,7 +1129,7 @@ unsafe extern "system" fn cmd_dispatch(commands: CommandsHandle, x: u32, y: u32,
     if groups.contains(&0) {
         return;
     }
-    if c.pipeline.is_null() || c.set.is_null() || groups.iter().any(|&n| n > 0xFFFF) {
+    if c.pipeline.is_null() || groups.iter().any(|&n| n > 0xFFFF) {
         c.status = vk::ERROR_FEATURE_NOT_PRESENT;
         return;
     }
@@ -1147,12 +1181,13 @@ unsafe fn resolve(binding: &Binding, from: u64) -> Option<codegen::Buffer> {
 }
 
 unsafe fn run(gpu: &mut Gpu, d: &Dispatch) -> vk::Result {
-    let (pipeline, set) = (&*d.pipeline, &*d.set);
+    let pipeline = &*d.pipeline;
     let mut buffers: Buffers = [codegen::Buffer::default(); ir::BUFFERS];
-    for (i, binding) in set.bindings.iter().enumerate() {
+    for (i, slot) in buffers.iter_mut().enumerate().take(BINDINGS) {
         if pipeline.uses >> i & 1 != 0 {
-            match resolve(binding, gpu.compute.base()) {
-                Some(buffer) => buffers[i] = buffer,
+            let base = gpu.compute.base();
+            match bound_at(&d.set, pipeline.sets, i).and_then(|b| resolve(b, base)) {
+                Some(buffer) => *slot = buffer,
                 None => return vk::ERROR_UNKNOWN,
             }
         }

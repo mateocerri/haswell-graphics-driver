@@ -32,6 +32,7 @@ Not released yet.
 - Division and remainder by a constant power of two are a shift or a mask
 - Reads and writes of neighbouring buffer elements share a message, up to four
   dwords each; test dispatches run 8 to 15% faster
+- Up to four descriptor sets; with more than one, bindings 0 to 15 in each
 - Textures in Vulkan fragment shaders: `texture()` on up to 16 combined image
   samplers, nearest and linear filters, repeat, mirror and clamp
 - Uniform buffers and push constants in vertex and fragment shaders
