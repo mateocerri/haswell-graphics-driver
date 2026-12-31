@@ -207,9 +207,98 @@ static uint32_t calls(uint32_t id)
     return calls_pairs(v & 63) * 3 + multiple + sum * 5 + low + odd * 100000;
 }
 
+/* matrices.comp, one dword of the output: sixteen per invocation */
+static uint32_t matrices_reference(uint32_t at, uint32_t size)
+{
+    static const uint32_t primes[8] = { 2, 3, 5, 7, 11, 13, 17, 19 };
+    uint32_t id = at / 16, x[4], y[4], a[3][3], b[2][3];
+    for (int c = 0; c < 4; c++) {
+        x[c] = input[(id & 63) * 4 + c] & 7;
+        y[c] = input[((id + 1) & 63) * 4 + c] & 7;
+    }
+    for (int r = 0; r < 3; r++) a[0][r] = x[r], a[1][r] = y[r];
+    a[2][0] = x[3], a[2][1] = y[3], a[2][2] = 1;
+    b[0][0] = y[0], b[0][1] = y[1], b[0][2] = y[3];
+    b[1][0] = x[2], b[1][1] = x[3], b[1][2] = x[1];
+
+    uint32_t product[2][3] = { { 0 } }, across[3] = { 0 }, along[3] = { 0 };
+    for (int m = 0; m < 3; m++)
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 2; c++) product[c][r] += a[m][r] * b[c][m];
+            across[r] += a[m][r] * x[3 - m];
+            along[r] += y[2 - m] * a[r][m];
+        }
+    uint32_t table[16], k = id & 3;
+    for (uint32_t j = 0; j < 16; j++) table[j] = j * x[0] + y[1];
+    table[id & 15] += 100;
+    uint32_t chosen = x[1] & 3, seen = id + (((y[0] + (id & 1)) & 3) == (y[0] & 3) ? 7 : 0);
+    uint32_t counter = 3 + primes[id & 7] + primes[x[3] & 7];
+
+    switch (at % 16) {
+    case 0: return product[0][0] + product[0][1] * 256 + product[1][2] * 65536;
+    case 1: return across[0] + across[1] * 256 + across[2] * 65536;
+    case 2: return along[0] + along[1] * 256 + along[2] * 65536;
+    case 3: return 2 * a[1][0] + 2 * a[0][2] * 256;
+    case 4: return x[0] * y[2] + x[1] * y[2] * 256 + x[0] * y[3] * 65536;
+    case 5: return table[(id >> 1) & 15];
+    case 6: return chosen + x[2] + chosen * 3 * 100 + id * 10000;
+    case 7: return seen + counter * 10000;
+    case 8: {           /* the matrix of this group's invocation k */
+        uint32_t other = id - id % size + k, m[3][3];
+        for (int r = 0; r < 3; r++) {
+            m[0][r] = input[(other & 63) * 4 + r] & 7;
+            m[1][r] = input[((other + 1) & 63) * 4 + r] & 7;
+        }
+        m[2][0] = input[(other & 63) * 4 + 3] & 7;
+        m[2][1] = input[((other + 1) & 63) * 4 + 3] & 7;
+        m[2][2] = 1;
+        return m[x[0] % 3][y[1] % 3];
+    }
+    case 9: return ((id >> 2) & 3) * 201;
+    default: return ~0u;
+    }
+}
+
+static uint32_t matrices(uint32_t at) { return matrices_reference(at, 64); }
+static uint32_t matrices_wide(uint32_t at) { return matrices_reference(at, 1024); }
+
+/* switch.comp */
+static uint32_t switches(uint32_t id)
+{
+    uint32_t v = input[id & 255], sum = 0;
+    for (uint32_t k = 0; k < 8; k++) {
+        switch ((v + k) % 7) {
+        case 0:
+            sum += 1;
+            /* falls through */
+        case 1:
+            sum += 10;
+            break;
+        default:
+            sum += 100;
+            break;
+        case 2:
+        case 3:
+            continue;
+        case 4:
+            if (!(k & 1)) sum += 1000;
+            else {
+                if (!(id & 1)) continue;
+                sum += 5;
+            }
+            sum += 2;
+            break;
+        }
+        sum += 10000;
+    }
+    return sum * 1000 + ((v & 3) == 0 ? 7 : (v & 3) == 1 ? 100 : v);
+}
+
 /* groups: the dispatch; values: how many results the shader writes */
 static const struct { const char *name; uint32_t (*reference)(uint32_t); UINT groups[3], values; } tests[] = {
     { "vectors", vectors, { 16, 1, 1 }, 8192 }, { "vectors_wide", vectors_wide, { 1, 1, 1 }, 8192 },
+    { "matrices", matrices, { 16, 1, 1 }, 16384 }, { "matrices_wide", matrices_wide, { 1, 1, 1 }, 16384 },
+    { "switch", switches, { 16, 1, 1 }, 1024 }, { "switch_wide", switches, { 1, 1, 1 }, 1024 },
     { "calls", calls, { 16, 1, 1 }, 1024 }, { "calls_wide", calls, { 1, 1, 1 }, 1024 },
     { "shared_one", shared_one, { 1, 1, 1 }, 8 }, { "shared", shared_64, { 128, 1, 1 }, 8192 },
     { "shared_wide", shared_wide, { 16, 1, 1 }, 16384 }, { "atomics", atomics, { 4, 1, 1 }, 65536 },

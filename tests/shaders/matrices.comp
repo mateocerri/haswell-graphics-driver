@@ -1,0 +1,61 @@
+#version 450
+#ifndef SIZE
+#define SIZE 64
+#endif
+layout(local_size_x = SIZE) in;
+
+struct Cell { mat3 m; vec2 v[2]; };
+layout(set = 0, binding = 0) readonly buffer In { uvec4 i[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+
+struct Pair { uint low; uvec2 high; };
+const uint primes[8] = uint[8](2u, 3u, 5u, 7u, 11u, 13u, 17u, 19u);
+uint counter = 3u;                  /* a global */
+shared Cell cells[4];
+
+/* Matrices and their products, local and constant arrays indexed at run time,
+ * arrays of structs and whole values. Floats stay small integers, so exact. */
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    uvec4 x = i[id & 63u] & 7u, y = i[(id + 1u) & 63u] & 7u;
+
+    mat3 a = mat3(vec3(x.xyz), vec3(y.xyz), vec3(x.w, y.w, 1.0));
+    mat2x3 b = mat2x3(vec3(y.xyw), vec3(x.zwy));
+    mat2x3 product = a * b;
+    vec3 across = a * vec3(x.wzy);
+    vec3 along = vec3(y.zyx) * a;
+    mat3 turned = transpose(a) * 2.0;
+    mat2 outer = outerProduct(vec2(x.xy), vec2(y.zw));
+
+    uint table[16];
+    for (uint k = 0u; k < 16u; k++) table[k] = k * x.x + y.y;
+    table[id & 15u] += 100u;
+    Pair pairs[4];
+    for (uint k = 0u; k < 4u; k++) pairs[k] = Pair(k + x.z, uvec2(k * 3u, id));
+    Pair chosen = pairs[x.y & 3u];
+    pairs[y.x & 3u].high.y += 7u;
+    uint seen = pairs[(y.x + (id & 1u)) & 3u].high.y;
+    counter += primes[id & 7u] + primes[x.w & 7u];
+
+    for (uint k = 0u; k < 4u; k++)
+        if (gl_LocalInvocationIndex == k) {
+            cells[k].m = a;
+            cells[k].v[1] = vec2(float(k), float(k * 2u));
+        }
+    barrier();
+    mat3 kept = cells[id & 3u].m;       /* as written by this group's invocation */
+    vec2 tail = cells[(id >> 2u) & 3u].v[1];
+
+    uint r = 16u * id;
+    o[r + 0u] = uint(product[0].x + product[0].y * 256.0 + product[1].z * 65536.0);
+    o[r + 1u] = uint(across.x + across.y * 256.0 + across.z * 65536.0);
+    o[r + 2u] = uint(along.x + along.y * 256.0 + along.z * 65536.0);
+    o[r + 3u] = uint(turned[0].y + turned[2].x * 256.0);
+    o[r + 4u] = uint(outer[0].x + outer[0].y * 256.0 + outer[1].x * 65536.0);
+    o[r + 5u] = table[(id >> 1u) & 15u];
+    o[r + 6u] = chosen.low + chosen.high.x * 100u + chosen.high.y * 10000u;
+    o[r + 7u] = seen + counter * 10000u;
+    o[r + 8u] = uint(kept[x.x % 3u][y.y % 3u]);     /* a column and row picked at run time */
+    o[r + 9u] = uint(tail.x + tail.y * 100.0);
+}

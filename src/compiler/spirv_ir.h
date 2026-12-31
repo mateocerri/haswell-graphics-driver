@@ -2,9 +2,9 @@
  *
  * Function calls are inlined.
  * Supported: workgroups of up to 1024 invocations; 32-bit int, uint, float and
- * bool scalars and vectors; local variables; storage buffers at bindings 0..63 of
+ * bool scalars, vectors, matrices, structs and arrays; local variables; storage buffers at bindings 0..63 of
  * set 0 and push constants, with structs and arrays; the invocation and
- * workgroup ids; if, loops, break, continue, return and functions; shared
+ * workgroup ids; if, switch, loops, break, continue, return and functions; shared
  * variables, barriers and atomics. Anything else is reported as an error. */
 #ifndef HSW_SPIRV_IR_H
 #define HSW_SPIRV_IR_H

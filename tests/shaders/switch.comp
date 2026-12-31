@@ -1,0 +1,51 @@
+#version 450
+#ifndef SIZE
+#define SIZE 64
+#endif
+layout(local_size_x = SIZE) in;
+layout(set = 0, binding = 0) readonly buffer In { uint i[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+
+/* Fall through, a default in the middle, break, continue and return out of
+ * switches, and one switch inside another. */
+
+uint pick(uint v)
+{
+    switch (v & 3u) {
+    case 0u: return 7u;
+    case 1u: break;
+    default: return v;
+    }
+    return 100u;
+}
+
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    uint v = i[id & 255u], sum = 0u;
+
+    for (uint k = 0u; k < 8u; k++) {
+        switch ((v + k) % 7u) {
+        case 0u:
+            sum += 1u;              /* falls into the next */
+        case 1u:
+            sum += 10u;
+            break;
+        default:
+            sum += 100u;
+            break;
+        case 2u:
+        case 3u:
+            continue;
+        case 4u:
+            switch (k & 1u) {
+            case 0u: sum += 1000u; break;
+            case 1u: if ((id & 1u) == 0u) continue; sum += 5u; break;
+            }
+            sum += 2u;
+            break;
+        }
+        sum += 10000u;
+    }
+    o[id] = sum * 1000u + pick(v);
+}

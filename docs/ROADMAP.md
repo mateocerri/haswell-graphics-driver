@@ -13,7 +13,7 @@ project of its own.
 
 ## Where we are
 
-**Current focus:** finishing M1.1 (`switch`, matrices, local arrays).
+**Current focus:** finishing M1.1 (specialization constants, remaining built-ins).
 
 Counted from the checkboxes below by `tools\progress.ps1`. Items differ a lot in
 size, so this shows movement, not how much work is left.
@@ -22,7 +22,7 @@ size, so this shows movement, not how much work is left.
 | Phase | Items done | |
 |---|---|---|
 | Phase 0: bring-up | 6 / 6 | `##########` |
-| Phase 1: shader compiler | 6 / 22 | `##........` |
+| Phase 1: shader compiler | 9 / 23 | `###.......` |
 | Phase 2: driver foundations | 0 / 9 | `..........` |
 | Phase 3: 3D pipeline | 0 / 21 | `..........` |
 | Phase 4: on screen | 0 / 4 | `..........` |
@@ -31,7 +31,7 @@ size, so this shows movement, not how much work is left.
 | Phase 7: OpenGL | 0 / 8 | `..........` |
 | Phase 8: DirectX 12, levels 11_0 and 11_1 | 0 / 6 | `..........` |
 | Phase 9: feature levels 12_0 to 12_2 | 0 / 2 | `..........` |
-| **All** | 12 / 88 | `#.........` |
+| **All** | 15 / 89 | `#.........` |
 <!-- progress:end -->
 
 ## Overview
@@ -72,9 +72,10 @@ stable, in either order.
 - [x] Storage buffers, push constants, vectors, structs, arrays
 - [x] Shared memory, barriers, atomics
 - [x] SIMD8 and SIMD16, register spilling to scratch memory
-- [ ] S: `switch`
-- [ ] M: matrices and their built-ins
-- [ ] S: local arrays with computed indices
+- [x] S: `switch`
+- [x] M: matrices and their products
+- [x] S: local, global and constant arrays with computed indices
+- [ ] S: `determinant` and `inverse`
 - [ ] S: specialization constants
 - [ ] S: remaining GLSL built-ins (bit counting, pack/unpack, `isnan`, `isinf`, asin and friends)
 - [ ] M: 8, 16 and 64-bit integers (64-bit floats only if a target version needs them)
@@ -228,7 +229,7 @@ of these to be slow.
 
 ## Suggested order for the next steps
 
-1. Finish M1.1: `switch`, matrices, local arrays.
+1. Finish M1.1: specialization constants and the remaining built-ins.
 2. The phase 8 spike on loading a D3D12 driver, since its answer may change the goal.
 3. M2: on-demand memory and asynchronous submission.
 4. M3.3 surfaces and sampling together with M3.1 vertex shaders.

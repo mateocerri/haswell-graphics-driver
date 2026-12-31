@@ -13,9 +13,9 @@ today:
   vertices and pixel shader
 - running compute shaders
 - compiling SPIR-V compute shaders, written in GLSL, to Haswell machine code and
-  running them: maths, control flow and functions, vectors and structs, shared
-  memory, barriers and atomics, with every result checked against the CPU. Matrices,
-  images and `switch` are missing
+  running them: maths, control flow and functions, vectors, matrices, structs and arrays, shared
+  memory, barriers and atomics, with every result checked against the CPU. Images
+  are missing
 - the start of a Vulkan driver: compute programs run on it, with up to 64 storage
   buffers, push constants, workgroups of up to 1024 invocations and 3D dispatches.
   It is not conformant and reports Vulkan 1.0. It works both loaded directly and

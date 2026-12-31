@@ -12,7 +12,8 @@
 
 ## On the GPU
 
-Only on tested hardware, and only through the guard:
+Only on tested hardware, and only through the guard. The whole regression is
+`pwsh -File tools\test-gpu.ps1`; one program at a time:
 
 ```
 pwsh -File tools\run-safe.ps1 build\spirv_test.exe --submit

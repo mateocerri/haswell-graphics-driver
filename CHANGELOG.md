@@ -7,6 +7,7 @@ Not released yet.
 ### Shader compiler
 - SPIR-V compute shaders: integer and float maths, division and built-ins
 - Control flow with `continue`, early return and inlined functions
+- `switch`, matrices, and local, global and constant arrays
 - Vectors, structs, arrays, shared memory, barriers, atomics
 - SIMD8 and SIMD16; register spilling to scratch memory
 
