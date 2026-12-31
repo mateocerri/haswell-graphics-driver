@@ -1,5 +1,10 @@
 #version 450
-layout(local_size_x = 5, local_size_y = 3, local_size_z = 3) in;
+#ifndef LX
+#define LX 5u
+#define LY 3u
+#define LZ 3u
+#endif
+layout(local_size_x = LX, local_size_y = LY, local_size_z = LZ) in;
 layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
 
 /* Every kind of id, in a workgroup that does not fill its last thread.
@@ -7,7 +12,7 @@ layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
 void main()
 {
     uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y, z = gl_GlobalInvocationID.z;
-    o[x + 15u * (y + 6u * z)] = gl_LocalInvocationID.x + 10u * gl_LocalInvocationID.y +
+    o[x + 3u * LX * (y + 2u * LY * z)] = gl_LocalInvocationID.x + 10u * gl_LocalInvocationID.y +
         100u * gl_LocalInvocationID.z + 1000u * gl_WorkGroupID.x + 10000u * gl_WorkGroupID.y +
         100000u * gl_WorkGroupID.z + 1000000u * gl_LocalInvocationIndex;
 }

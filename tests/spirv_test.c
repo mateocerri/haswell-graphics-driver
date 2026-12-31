@@ -36,13 +36,16 @@ static uint32_t primes(uint32_t id)
     return id > 1;
 }
 
-static uint32_t grid(uint32_t at)
+static uint32_t grid_of(uint32_t at, uint32_t sx, uint32_t sy, uint32_t sz)
 {
-    uint32_t x = at % 15, y = at / 15 % 6, z = at / 90;
-    uint32_t lx = x % 5, ly = y % 3, lz = z % 3;
-    return lx + 10 * ly + 100 * lz + 1000 * (x / 5) + 10000 * (y / 3) + 100000 * (z / 3) +
-           1000000 * (lx + 5 * (ly + 3 * lz));
+    uint32_t x = at % (3 * sx), y = at / (3 * sx) % (2 * sy), z = at / (6 * sx * sy);
+    uint32_t lx = x % sx, ly = y % sy, lz = z % sz;
+    return lx + 10 * ly + 100 * lz + 1000 * (x / sx) + 10000 * (y / sy) + 100000 * (z / sz) +
+           1000000 * (lx + sx * (ly + sy * lz));
 }
+
+static uint32_t grid(uint32_t at) { return grid_of(at, 5, 3, 3); }
+static uint32_t grid_wide(uint32_t at) { return grid_of(at, 13, 9, 7); }
 
 static uint32_t full(uint32_t at)
 {
@@ -74,7 +77,9 @@ static uint32_t math(uint32_t at) { return math_reference(at, input[at & 255]); 
 static const struct { const char *name; uint32_t (*reference)(uint32_t); UINT groups[3], values; } tests[] = {
     { "arithmetic", arithmetic, { 128, 1, 1 }, 1024 }, { "collatz", collatz, { 128, 1, 1 }, 1024 },
     { "primes", primes, { 128, 1, 1 }, 1024 }, { "grid", grid, { 3, 2, 2 }, 540 },
-    { "full", full, { 2, 1, 1 }, 1024 }, { "math", math, { 16, 1, 1 }, 1024 } };
+    { "full", full, { 2, 1, 1 }, 1024 }, { "math", math, { 16, 1, 1 }, 1024 },
+    { "collatz_wide", collatz, { 1, 1, 1 }, 1024 }, { "math_wide", math, { 1, 1, 1 }, 1024 },
+    { "grid_wide", grid_wide, { 3, 2, 2 }, 9828 } };
 
 static void interpret(const ir_program *p, const UINT groups[3], uint32_t *output)
 {
@@ -117,12 +122,12 @@ int main(int argc, char **argv)
         char error[128] = "";
         size_t n = load_spirv(tests[t].name, words, sizeof words / 4);
         if (!n || spirv_to_ir(words, n, &p, error, sizeof error)) {
-            printf("%-12s not translated: %s\n", tests[t].name, error);
+            printf("%-13s not translated: %s\n", tests[t].name, error);
             failed++;
             continue;
         }
         if (gen75_compile(&p, (const gen75_buffer[IR_BUFFERS]){ { 0, IR_INPUT_DWORDS }, { 0, IR_OUTPUT_DWORDS } }, code)) {
-            printf("%-12s did not compile\n", tests[t].name);
+            printf("%-13s did not compile\n", tests[t].name);
             failed++;
             continue;
         }
@@ -143,7 +148,7 @@ int main(int argc, char **argv)
         int wrong = 0;
         for (uint32_t id = 0; id < tests[t].values; id++) wrong += output[id] != tests[t].reference(id);
         for (uint32_t id = tests[t].values; id < IR_OUTPUT_DWORDS; id++) wrong += output[id] != ~0u;
-        printf("%-12s %3d IR instructions, %d values %s, %d wrong\n", tests[t].name, p.count,
+        printf("SIMD%-2u %-13s %3d IR instructions, %d values %s, %d wrong\n", gen75_simd(&p), tests[t].name, p.count,
                (int)tests[t].values, submit ? "on the GPU" : "interpreted", wrong);
         failed += wrong != 0;
     }

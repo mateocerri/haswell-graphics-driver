@@ -83,6 +83,19 @@ static inline void eu_stateless_read8(uint32_t o[4], unsigned dst, unsigned src)
     o[1] = 0x20000C21 | (dst << 21);
 }
 
+/* The SIMD16 forms. Addresses and data take two registers each. */
+static inline void eu_stateless_write16(uint32_t o[4], unsigned src)
+{
+    eu_message(o, 0x0C800031, src, 0x0A0A5EFF);
+    o[1] = 0x20000D28;
+}
+
+static inline void eu_stateless_read16(uint32_t o[4], unsigned dst, unsigned src)
+{
+    eu_message(o, 0x0C800031, src, 0x06285EFF);
+    o[1] = 0x20000D29 | (dst << 21);
+}
+
 /* End a compute thread. src holds a copy of r0 and must be g112 or higher. */
 static inline void eu_thread_end(uint32_t o[4], unsigned src)
 {
@@ -99,6 +112,9 @@ static inline void eu_flow(uint32_t o[4], uint32_t dw0, uint32_t dw1, uint32_t d
     o[2] = dw2;
     o[3] = ((uint32_t)jip & 0xFFFF) | ((uint32_t)uip << 16);
 }
+
+/* Makes a SIMD8 jump instruction act on 16 channels. */
+static inline void eu_widen(uint32_t o[4]) { o[0] = (o[0] & ~(7u << 21)) | ((uint32_t)EU_SIMD16 << 21); }
 
 static inline void eu_if(uint32_t o[4], int jip, int uip) { eu_flow(o, 0x00610022, 0, 0, jip, uip); }
 static inline void eu_else(uint32_t o[4], int jip)        { eu_flow(o, 0x00600024, 0, 0, jip, 0); }

@@ -185,10 +185,11 @@ static int is_nan(uint32_t v) { return (v & 0x7F800000u) == 0x7F800000u && (v & 
 
 int main(int argc, char **argv)
 {
-    int programs = 100, submit = 0, numbers = 0;
+    int programs = 100, submit = 0, numbers = 0, wide = 0;
     state = 1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--submit")) submit = 1;
+        else if (!strcmp(argv[i], "--wide")) wide = 1;  /* one SIMD16 workgroup */
         else if (numbers++ == 0) programs = atoi(argv[i]);
         else {                          /* spread, so neighbouring seeds differ */
             state = (uint32_t)strtoul(argv[i], NULL, 0) * 0x9E3779B9u;
@@ -210,6 +211,8 @@ int main(int argc, char **argv)
     for (int t = 0; t < programs; t++) {
         uint32_t seed = state;
         generate(&p);
+        if (wide) p.local[0] = 1000, p.local[1] = p.local[2] = 1;   /* partial last thread */
+        const uint32_t invocations = wide ? 1000 : GROUPS * GEN75_LOCAL_SIZE;
         for (int n = 0, depth = 0; n < p.count; n++) {       /* what got covered */
             ir_op op = p.inst[n].op;
             if (op == IR_IF || op == IR_LOOP) nested += depth++ > 0;
@@ -220,9 +223,9 @@ int main(int argc, char **argv)
             if (gen75_compile(&p, (const gen75_buffer[IR_BUFFERS]){ { 0, IR_INPUT_DWORDS }, { 0, IR_OUTPUT_DWORDS } }, code)) { printf("seed %u: did not compile\n", seed); return 1; }
             continue;
         }
-        memset(c.out, 0, GROUPS * GEN75_LOCAL_SIZE * 4);
-        if (gen75_dispatch(&c, GROUPS, &p)) return 1;       /* stop at the first GPU error */
-        for (uint32_t id = 0; id < GROUPS * GEN75_LOCAL_SIZE; id++) {
+        memset(c.out, 0, invocations * 4);
+        if (gen75_dispatch(&c, wide ? 1 : GROUPS, &p)) return 1;    /* stop at the first GPU error */
+        for (uint32_t id = 0; id < invocations; id++) {
             uint32_t want = ir_eval(&p, id, input, NULL);
             if (c.out[id] != want && !(is_nan(c.out[id]) && is_nan(want))) {
                 if (failed < 10)

@@ -23,6 +23,8 @@ int main(void)
     expect("stateless write", o, 0x0C600031, 0x20000C20, 0x008D0080, 0x060A6EFF);
     eu_stateless_read8(o, 7, 4);
     expect("stateless read", o, 0x0C600031, 0x20E00C21, 0x008D0080, 0x04186EFF);
+    eu_stateless_write16(o, 9);
+    expect("stateless write, SIMD16", o, 0x0C800031, 0x20000D28, 0x008D0120, 0x0A0A5EFF);
     eu_thread_end(o, 127);
     expect("thread end", o, 0x07600031, 0x20000C20, 0x008D0FE0, 0x82000010);
     eu_rt_write8_eot(o);

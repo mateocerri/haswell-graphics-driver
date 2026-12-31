@@ -56,7 +56,7 @@ typedef struct { ir_op op; int a, b, c; uint32_t imm; } ir_inst;
 /* local is the workgroup size; all zero means 8x1x1. */
 typedef struct { ir_inst inst[IR_MAX]; int count; uint32_t local[3]; } ir_program;
 
-#define IR_MAX_LOCAL 512        /* invocations in a workgroup */
+#define IR_MAX_LOCAL 1024       /* invocations in a workgroup */
 
 static inline uint32_t ir_local(const ir_program *p, int axis)
 {

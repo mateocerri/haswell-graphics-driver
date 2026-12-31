@@ -92,7 +92,8 @@ static uint32_t math(uint32_t at) { return math_reference(at, (at & 255) * 0x9E3
 static const struct { const char *name; uint32_t (*reference)(uint32_t); uint32_t groups[3], values; } tests[] = {
     { "arithmetic", arithmetic, { 128, 1, 1 }, 1024 }, { "collatz", collatz, { 128, 1, 1 }, 1024 },
     { "primes", primes, { 128, 1, 1 }, 1024 }, { "grid", grid, { 3, 2, 2 }, 540 },
-    { "full", full, { 2, 1, 1 }, 1024 }, { "math", math, { 16, 1, 1 }, 1024 } };
+    { "full", full, { 2, 1, 1 }, 1024 }, { "math", math, { 16, 1, 1 }, 1024 },
+    { "collatz_wide", collatz, { 1, 1, 1 }, 1024 }, { "math_wide", math, { 1, 1, 1 }, 1024 } };
 
 static PFN_vkGetInstanceProcAddr get;
 

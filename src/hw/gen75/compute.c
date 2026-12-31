@@ -12,7 +12,6 @@
 #define DESCRIPTOR   0x000u         /* offsets in the dynamic area */
 #define CURBE        0x400u
 #define SHARED_BYTES 64u            /* 2 registers for all threads of a group */
-#define THREAD_BYTES 96u            /* local x, y, z of 8 channels */
 
 #define OUTPUT_BYTES (IR_OUTPUT_DWORDS * 4)           /* one per invocation at most */
 #define INPUT_AREA   (OUTPUT_AREA + OUTPUT_BYTES)     /* 1 KB aligned too */
@@ -34,23 +33,24 @@ int gen75_compute_init(gen75_compute *c, hsw_device *dev)
 static UINT set_up_group(gen75_compute *c, const ir_program *program, UINT *curbe_bytes, UINT *last_mask)
 {
     UINT x = ir_local(program, 0), y = ir_local(program, 1), total = x * y * ir_local(program, 2);
-    UINT threads = (total + GEN75_SIMD - 1) / GEN75_SIMD;
+    UINT simd = gen75_simd(program), threads = (total + simd - 1) / simd;
+    UINT thread_dwords = 3 * simd;          /* local x, y, z of each channel */
     UINT32 *curbe = (UINT32 *)((char *)c->bo.cpu + DYNAMIC_AREA + CURBE);
 
-    *curbe_bytes = (SHARED_BYTES + threads * THREAD_BYTES + 63) & ~63u;
+    *curbe_bytes = (SHARED_BYTES + threads * thread_dwords * 4 + 63) & ~63u;
     memset(curbe, 0, *curbe_bytes);
     for (UINT i = 0; i < total; i++) {
-        UINT32 *thread = curbe + SHARED_BYTES / 4 + i / GEN75_SIMD * (THREAD_BYTES / 4);
-        thread[i % GEN75_SIMD] = i % x;
-        thread[GEN75_SIMD + i % GEN75_SIMD] = i / x % y;
-        thread[2 * GEN75_SIMD + i % GEN75_SIMD] = i / (x * y);
+        UINT32 *thread = curbe + SHARED_BYTES / 4 + i / simd * thread_dwords;
+        thread[i % simd] = i % x;
+        thread[simd + i % simd] = i / x % y;
+        thread[2 * simd + i % simd] = i / (x * y);
     }
-    *last_mask = 0xFFu >> (threads * GEN75_SIMD - total);
+    *last_mask = ((1u << simd) - 1) >> (threads * simd - total);
 
     const UINT32 descriptor[8] = {
         0,              /* kernel, relative to the instruction base */
         0, 0, 0,        /* flags, samplers, binding table */
-        0x00030000,     /* three per-thread constant registers */
+        (thread_dwords / 8) << 16,  /* per-thread constant registers */
         threads,        /* threads per group */
         2,              /* shared constant registers */
         0
@@ -59,8 +59,8 @@ static UINT set_up_group(gen75_compute *c, const ir_program *program, UINT *curb
     return threads;
 }
 
-static UINT build_batch(gen75_compute *c, const UINT groups[3], UINT threads, UINT curbe_bytes,
-                        UINT last_mask)
+static UINT build_batch(gen75_compute *c, const UINT groups[3], UINT simd, UINT threads,
+                        UINT curbe_bytes, UINT last_mask)
 {
     UINT32 *p = c->batch;
     memset(p, 0, HSW_BATCH_BYTES);
@@ -75,8 +75,8 @@ static UINT build_batch(gen75_compute *c, const UINT groups[3], UINT threads, UI
     EMIT(0x70000006, 0, 0x008B0044, 0, 0x000003B8, 0x80000000, 0, 0);   /* MEDIA_VFE_STATE */
     EMIT(0x70010002, 0, curbe_bytes, CURBE);                 /* MEDIA_CURBE_LOAD */
     EMIT(0x70020002, 0, 0x400, DESCRIPTOR);                  /* INTERFACE_DESCRIPTOR_LOAD */
-    EMIT(0x71050009,                                         /* GPGPU_WALKER, SIMD8 */
-         0, (threads - 1) << 8, 0, groups[0], 0, groups[1], 0, groups[2], 0xFFFFFFFF, last_mask);
+    EMIT(0x71050009,                                         /* GPGPU_WALKER */
+         0, (simd == 16 ? 1u << 30 : 0) | (threads - 1) << 8, 0, groups[0], 0, groups[1], 0, groups[2], 0xFFFFFFFF, last_mask);
     EMIT(0x70040000, 0x80);                                  /* MEDIA_STATE_FLUSH */
     EMIT(0x02800000);                                        /* MI_ARB_CHECK */
 
@@ -96,7 +96,7 @@ int gen75_run(gen75_compute *c, const UINT groups[3], const ir_program *program,
         if (!groups[axis] || groups[axis] > 0xFFFF) return 1;
     if (gen75_compile(program, buffers, (UINT32 *)((char *)c->bo.cpu + SHADER_AREA))) return 1;
     UINT threads = set_up_group(c, program, &curbe_bytes, &last_mask);
-    return hsw_submit(c->dev, c->batch, build_batch(c, groups, threads, curbe_bytes, last_mask));
+    return hsw_submit(c->dev, c->batch, build_batch(c, groups, gen75_simd(program), threads, curbe_bytes, last_mask));
 }
 
 int gen75_dispatch(gen75_compute *c, UINT groups, const ir_program *program)

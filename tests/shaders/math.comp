@@ -1,5 +1,8 @@
 #version 450
-layout(local_size_x = 64) in;
+#ifndef SIZE
+#define SIZE 64
+#endif
+layout(local_size_x = SIZE) in;
 layout(set = 0, binding = 0) readonly buffer In { uint i[]; };
 layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
 

@@ -2,33 +2,56 @@
 #include "codegen.h"
 #include "eu.h"
 
-/* Thread payload: r0 header (r0.1, r0.6, r0.7 = group x, y, z), r1-r2 shared
- * constants, r3-r5 local x, y, z per channel. The message registers must be
- * consecutive. ID is three registers of global ids. TMP0 and TMP1 hold
- * intermediate results within one IR instruction. */
-enum { LOCAL = 3, HEADER = 6, ADDRESS = 7, DATA = 8, ID = 9, TMP0 = 12, TMP1 = 13,
-       FIRST = 14, LAST = 111, END = 127 };
+/* Register layout. A per-channel value takes w registers, w being 1 (SIMD8) or
+ * 2 (SIMD16).
+ *
+ * Thread payload: r0 header (r0.1, r0.6, r0.7 = group x, y, z), r1-r2 shared
+ * constants, then local x, y, z per channel. HEADER, ADDRESS and DATA are one
+ * message and must be consecutive, as must LOAD_HEADER and LOAD_ADDRESS. TMP
+ * holds an intermediate result within one IR instruction, CONSTANT its constant
+ * operands: constants are loaded where used and occupy no register otherwise. */
+enum { LOCAL = 3, END = 127, LAST = 126 };
 
-static const unsigned group_dword[3] = { 1, 6, 7 };
+typedef struct {
+    unsigned w, exec;
+    unsigned header, address, data, id, load_header, load_address, tmp, constant, first;
+} layout;
 
-static uint32_t *op2(uint32_t *k, unsigned op, unsigned flags, unsigned dst, eu_src a, eu_src b)
+static layout make_layout(unsigned simd)
 {
-    eu_alu(k, op, EU_SIMD8, flags, dst, 0, a, b);
+    layout r;
+    r.w = simd / 8;
+    r.exec = simd == 16 ? EU_SIMD16 : EU_SIMD8;
+    r.header = LOCAL + 3 * r.w;
+    r.address = r.header + 1;
+    r.data = r.address + r.w;
+    r.id = r.data + r.w;
+    r.load_header = r.id + 3 * r.w + (r.w - 1);     /* so LOAD_ADDRESS is aligned */
+    r.load_address = r.load_header + 1;
+    r.tmp = r.load_address + r.w;
+    r.constant = r.tmp + r.w;
+    r.first = r.constant + 3 * r.w;
+    return r;
+}
+
+static uint32_t *op2(const layout *r, uint32_t *k, unsigned op, unsigned flags, unsigned dst, eu_src a, eu_src b)
+{
+    eu_alu(k, op, r->exec, flags, dst, 0, a, b);
     return k + 4;
 }
 
 /* The message header holds the 1 KB aligned part of a buffer's position and the
  * per-channel offsets the rest. Writes to dst the byte offset of element index. */
-static uint32_t *address(uint32_t *k, unsigned dst, eu_src index, gen75_buffer b)
+static uint32_t *address(const layout *r, uint32_t *k, unsigned dst, eu_src index, gen75_buffer b)
 {
     if (!(b.dwords & (b.dwords - 1))) {
-        k = op2(k, EU_AND, 0, dst, index, eu_imm(b.dwords - 1));
+        k = op2(r, k, EU_AND, 0, dst, index, eu_imm(b.dwords - 1));
     } else {
-        k = op2(k, EU_CMP, EU_COND(EU_LESS), dst, index, eu_imm(b.dwords));
-        k = op2(k, EU_SEL, EU_PREDICATED, dst, index, eu_imm(b.dwords - 1));
+        k = op2(r, k, EU_CMP, EU_COND(EU_LESS), dst, index, eu_imm(b.dwords));
+        k = op2(r, k, EU_SEL, EU_PREDICATED, dst, index, eu_imm(b.dwords - 1));
     }
-    k = op2(k, EU_SHL, 0, dst, eu_grf(dst), eu_imm(2));
-    if (b.offset & 1023) k = op2(k, EU_ADD, 0, dst, eu_grf(dst), eu_imm(b.offset & 1023));
+    k = op2(r, k, EU_SHL, 0, dst, eu_grf(dst), eu_imm(2));
+    if (b.offset & 1023) k = op2(r, k, EU_ADD, 0, dst, eu_grf(dst), eu_imm(b.offset & 1023));
     return k;
 }
 
@@ -85,34 +108,59 @@ static int analyse(const ir_program *p, int last_use[IR_MAX])
     return 0;
 }
 
+/* The nearest loop still open at instruction n. */
+static int enclosing_loop(const ir_program *p, int n)
+{
+    int open = 0, m = n - 1;
+    for (; m >= 0; m--) {
+        if (p->inst[m].op == IR_ENDLOOP) open++;
+        else if (p->inst[m].op == IR_LOOP && !open--) break;
+    }
+    return m;
+}
+
+/* Returns the source for value v, loading it first if it is a constant. */
+static eu_src operand(const layout *r, uint32_t **k, const ir_program *p, const int *reg, int v, int slot)
+{
+    if (p->inst[v].op != IR_CONST) return eu_grf((unsigned)reg[v]);
+    unsigned at = r->constant + (unsigned)slot * r->w;
+    *k = op2(r, *k, EU_MOV, 0, at, eu_imm(p->inst[v].imm), eu_none());
+    return eu_grf(at);
+}
+
 int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
                   uint32_t code[GEN75_KERNEL_DWORDS])
 {
+    static const unsigned group_dword[3] = { 1, 6, 7 };
+    const unsigned simd = gen75_simd(p);
+    const layout r = make_layout(simd);
+    const unsigned w = r.w, exec = r.exec;
     int last_use[IR_MAX], reg[IR_MAX];
     int owner[LAST + 1];
     uint32_t *k = code;
     const eu_src none = eu_none();
 
-    /* jumps are patched once the position of every instruction is known */
-    uint32_t *start[IR_MAX + 1];
+    /* where each instruction starts and where its jump goes, patched at the end */
+    uint32_t *start[IR_MAX + 1], *jump[IR_MAX];
     const gen75_buffer out = buffers[1];        /* where the last value goes */
     if (analyse(p, last_use) || (!ir_has_writes(p) && !out.dwords)) return 1;
     for (int n = 0; n < p->count; n++)
         if ((p->inst[n].op == IR_LOAD || p->inst[n].op == IR_WRITE) &&
             (p->inst[n].imm >= IR_BUFFERS || !buffers[p->inst[n].imm].dwords))
             return 1;
-    for (int r = 0; r <= LAST; r++) owner[r] = -1;
+    for (unsigned q = 0; q <= LAST; q++) owner[q] = -1;
     memset(code, 0, GEN75_KERNEL_DWORDS * 4);
 
 #define NEXT (k += 4)
-    eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, HEADER, 0, eu_imm(0), none);          NEXT;
-    eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, HEADER, 5, eu_imm(out.offset & ~1023u), none); NEXT;
-    eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, HEADER, 7, eu_imm(0xFFFF), none);     NEXT;
+    eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, r.header, 0, eu_imm(0), none);          NEXT;
+    eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, r.header, 5, eu_imm(out.offset & ~1023u), none); NEXT;
+    eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, r.header, 7, eu_imm(0xFFFF), none);     NEXT;
     /* global id = group * size + local */
-    for (int axis = 0; axis < 3; axis++) {
-        k = op2(k, EU_MOV, 0, TMP0, eu_imm(ir_local(p, axis)), none);
-        k = op2(k, EU_MUL, 0, ID + axis, eu_scalar(0, group_dword[axis]), eu_grf(TMP0));
-        k = op2(k, EU_ADD, 0, ID + axis, eu_grf(ID + axis), eu_grf(LOCAL + axis));
+    for (unsigned axis = 0; axis < 3; axis++) {
+        unsigned id = r.id + axis * w;
+        k = op2(&r, k, EU_MOV, 0, r.tmp, eu_imm(ir_local(p, (int)axis)), none);
+        k = op2(&r, k, EU_MUL, 0, id, eu_scalar(0, group_dword[axis]), eu_grf(r.tmp));
+        k = op2(&r, k, EU_ADD, 0, id, eu_grf(id), eu_grf(LOCAL + axis * w));
     }
 
     for (int n = 0; n < p->count; n++) {
@@ -120,92 +168,97 @@ int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
         int operands = ir_operands(i->op);
 
         start[n] = k;
+        jump[n] = NULL;
+        if (i->op == IR_CONST) continue;
         /* Operands are read before the destination is written, so a register
          * whose value dies here can be reused by this instruction. */
-        for (int r = FIRST; r <= LAST; r++)
-            if (owner[r] >= 0 && last_use[owner[r]] <= n) owner[r] = -1;
-        int dst = 0;
+        for (unsigned q = r.first; q <= LAST; q++)
+            if (owner[q] >= 0 && last_use[owner[q]] <= n) owner[q] = -1;
+        unsigned dst = 0;
         if (ir_has_value(i->op)) {
-            for (dst = FIRST; dst <= LAST && owner[dst] >= 0; dst++) { }
-            if (dst > LAST) return 1;
+            for (dst = r.first; dst + w - 1 <= LAST && owner[dst] >= 0; dst += w) { }
+            if (dst + w - 1 > LAST) return 1;
             owner[dst] = n;
-            reg[n] = dst;
+            reg[n] = (int)dst;
         }
 
-        eu_src a = operands > 0 ? eu_grf(reg[i->a]) : none;
-        eu_src b = operands > 1 ? eu_grf(reg[i->b]) : none;
+        /* a STORE's first operand is the variable being written, not a source */
+        eu_src a = operands > 0 && i->op != IR_STORE ? operand(&r, &k, p, reg, i->a, 0) : none;
+        eu_src b = operands > 1 ? operand(&r, &k, p, reg, i->b, 1) : none;
+        eu_src c = operands > 2 ? operand(&r, &k, p, reg, i->c, 2) : none;
 
+#define OP(op, flags, to, x, y) (k = op2(&r, k, op, flags, to, x, y))
+#define TYPED(op, flags, to_type, from_type, x, y) \
+        (eu_alu_typed(k, op, exec, flags, to_type, from_type, dst, 0, x, y), NEXT)
         switch (i->op) {
         case IR_ID:
             if (i->imm >= 9) return 1;
-            k = op2(k, EU_MOV, 0, dst, i->imm < 3 ? eu_grf(ID + i->imm) :
-                                       i->imm < 6 ? eu_grf(LOCAL + i->imm - 3) :
-                                                    eu_scalar(0, group_dword[i->imm - 6]), none);
+            OP(EU_MOV, 0, dst, i->imm < 3 ? eu_grf(r.id + i->imm * w) :
+                               i->imm < 6 ? eu_grf(LOCAL + (i->imm - 3) * w) :
+                                            eu_scalar(0, group_dword[i->imm - 6]), none);
             break;
-        case IR_CONST: k = op2(k, EU_MOV, 0, dst, eu_imm(i->imm), none); break;
-        case IR_ADD:   k = op2(k, EU_ADD, 0, dst, a, b); break;
-        case IR_AND:   k = op2(k, EU_AND, 0, dst, a, b); break;
-        case IR_OR:    k = op2(k, EU_OR, 0, dst, a, b); break;
-        case IR_XOR:   k = op2(k, EU_XOR, 0, dst, a, b); break;
-        case IR_SHL:   k = op2(k, EU_SHL, 0, dst, a, b); break;
-        case IR_SHR:   k = op2(k, EU_SHR, 0, dst, a, b); break;
+        case IR_ADD:   OP(EU_ADD, 0, dst, a, b); break;
+        case IR_AND:   OP(EU_AND, 0, dst, a, b); break;
+        case IR_OR:    OP(EU_OR, 0, dst, a, b); break;
+        case IR_XOR:   OP(EU_XOR, 0, dst, a, b); break;
+        case IR_SHL:   OP(EU_SHL, 0, dst, a, b); break;
+        case IR_SHR:   OP(EU_SHR, 0, dst, a, b); break;
         case IR_MUL:
             /* A dword multiply only takes 16 bits of its second operand:
-             * a * b = a * b.low + (a * b.high << 16). */
-            k = op2(k, EU_AND, 0, TMP0, b, eu_imm(0xFFFF));
-            k = op2(k, EU_MUL, 0, TMP0, a, eu_grf(TMP0));
-            k = op2(k, EU_SHR, 0, TMP1, b, eu_imm(16));
-            k = op2(k, EU_MUL, 0, TMP1, a, eu_grf(TMP1));
-            k = op2(k, EU_SHL, 0, TMP1, eu_grf(TMP1), eu_imm(16));
-            k = op2(k, EU_ADD, 0, dst, eu_grf(TMP0), eu_grf(TMP1));
+             * a * b = a * b.low + (a * b.high << 16). The destination may share
+             * a register with a source, so it is written last. */
+            OP(EU_AND, 0, r.tmp, b, eu_imm(0xFFFF));
+            OP(EU_MUL, 0, r.tmp, a, eu_grf(r.tmp));
+            OP(EU_SHR, 0, r.load_address, b, eu_imm(16));
+            OP(EU_MUL, 0, r.load_address, a, eu_grf(r.load_address));
+            OP(EU_SHL, 0, r.load_address, eu_grf(r.load_address), eu_imm(16));
+            OP(EU_ADD, 0, dst, eu_grf(r.tmp), eu_grf(r.load_address));
             break;
-        case IR_ULT:   k = op2(k, EU_CMP, EU_COND(EU_LESS), dst, a, b); break;
-        case IR_IEQ:   k = op2(k, EU_CMP, EU_COND(EU_EQUAL), dst, a, b); break;
+        case IR_ULT:   OP(EU_CMP, EU_COND(EU_LESS), dst, a, b); break;
+        case IR_IEQ:   OP(EU_CMP, EU_COND(EU_EQUAL), dst, a, b); break;
         case IR_SELECT:
             /* set the flag register from c, then pick per channel */
-            k = op2(k, EU_CMP, EU_COND(EU_NOT_EQUAL), TMP0, eu_grf(reg[i->c]), eu_imm(0));
-            k = op2(k, EU_SEL, EU_PREDICATED, dst, a, b);
+            OP(EU_CMP, EU_COND(EU_NOT_EQUAL), r.tmp, c, eu_imm(0));
+            OP(EU_SEL, EU_PREDICATED, dst, a, b);
             break;
-        case IR_FADD:
-            eu_alu_typed(k, EU_ADD, EU_SIMD8, 0, EU_F, EU_F, dst, 0, a, b); NEXT; break;
-        case IR_FMUL:
-            eu_alu_typed(k, EU_MUL, EU_SIMD8, 0, EU_F, EU_F, dst, 0, a, b); NEXT; break;
-        case IR_U2F:
-            eu_alu_typed(k, EU_MOV, EU_SIMD8, 0, EU_F, EU_UD, dst, 0, a, none); NEXT; break;
-        case IR_I2F:
-            eu_alu_typed(k, EU_MOV, EU_SIMD8, 0, EU_F, EU_D, dst, 0, a, none); NEXT; break;
-        case IR_F2U:
-            eu_alu_typed(k, EU_MOV, EU_SIMD8, 0, EU_UD, EU_F, dst, 0, a, none); NEXT; break;
-        case IR_F2I:
-            eu_alu_typed(k, EU_MOV, EU_SIMD8, 0, EU_D, EU_F, dst, 0, a, none); NEXT; break;
-        case IR_FLT:
-            eu_alu_typed(k, EU_CMP, EU_SIMD8, EU_COND(EU_LESS), EU_F, EU_F, dst, 0, a, b); NEXT; break;
-        case IR_FEQ:
-            eu_alu_typed(k, EU_CMP, EU_SIMD8, EU_COND(EU_EQUAL), EU_F, EU_F, dst, 0, a, b); NEXT; break;
+        case IR_FADD:  TYPED(EU_ADD, 0, EU_F, EU_F, a, b); break;
+        case IR_FMUL:  TYPED(EU_MUL, 0, EU_F, EU_F, a, b); break;
+        case IR_U2F:   TYPED(EU_MOV, 0, EU_F, EU_UD, a, none); break;
+        case IR_I2F:   TYPED(EU_MOV, 0, EU_F, EU_D, a, none); break;
+        case IR_F2U:   TYPED(EU_MOV, 0, EU_UD, EU_F, a, none); break;
+        case IR_F2I:   TYPED(EU_MOV, 0, EU_D, EU_F, a, none); break;
+        case IR_FLT:   TYPED(EU_CMP, EU_COND(EU_LESS), EU_F, EU_F, a, b); break;
+        case IR_FEQ:   TYPED(EU_CMP, EU_COND(EU_EQUAL), EU_F, EU_F, a, b); break;
         case IR_LOAD:
-            /* message in TMP0 (header) and TMP1 (byte offsets) */
-            k = op2(k, EU_MOV, EU_ALL_CHANNELS, TMP0, eu_grf(HEADER), none);
-            eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, TMP0, 5, eu_imm(buffers[i->imm].offset & ~1023u), none); NEXT;
-            k = address(k, TMP1, a, buffers[i->imm]);
-            eu_stateless_read8(k, dst, TMP0); NEXT;
+            eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, r.load_header, 0, eu_grf(r.header), none); NEXT;
+            eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, r.load_header, 5,
+                   eu_imm(buffers[i->imm].offset & ~1023u), none);                  NEXT;
+            k = address(&r, k, r.load_address, a, buffers[i->imm]);
+            if (simd == 16) eu_stateless_read16(k, dst, r.load_header);
+            else eu_stateless_read8(k, dst, r.load_header);
+            NEXT;
             break;
         case IR_WRITE:
-            eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, HEADER, 5,
+            eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, r.header, 5,
                    eu_imm(buffers[i->imm].offset & ~1023u), none);                  NEXT;
-            k = address(k, ADDRESS, a, buffers[i->imm]);
-            k = op2(k, EU_MOV, 0, DATA, b, none);
-            eu_stateless_write8(k, HEADER); NEXT;
+            k = address(&r, k, r.address, a, buffers[i->imm]);
+            OP(EU_MOV, 0, r.data, b, none);
+            if (simd == 16) eu_stateless_write16(k, r.header);
+            else eu_stateless_write8(k, r.header);
+            NEXT;
             break;
-        case IR_VAR:   k = op2(k, EU_MOV, 0, dst, a, none); break;
-        case IR_STORE: k = op2(k, EU_MOV, 0, reg[i->a], b, none); break;
+        case IR_VAR:   OP(EU_MOV, 0, dst, a, none); break;
+        case IR_STORE: OP(EU_MOV, 0, (unsigned)reg[i->a], b, none); break;
         case IR_IF:
         case IR_BREAK_IF:
-            k = op2(k, EU_CMP, EU_COND(EU_NOT_EQUAL), TMP0, a, eu_imm(0));
-            NEXT;                               /* the jump itself */
+            OP(EU_CMP, EU_COND(EU_NOT_EQUAL), r.tmp, a, eu_imm(0));
+            jump[n] = k;
+            NEXT;
             break;
         case IR_ELSE:
         case IR_ENDIF:
         case IR_ENDLOOP:
+            jump[n] = k;
             NEXT;
             break;
         case IR_LOOP:
@@ -221,48 +274,40 @@ int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
 #define TO(target) ((int)((target) - at) / 2)
     for (int n = 0; n < p->count; n++) {
         const ir_op op = p->inst[n].op;
-        uint32_t *at;
+        uint32_t *at = jump[n];
+        if (!at) continue;
         if (op == IR_IF) {
             int mid = ir_block_end(p, n + 1);
             int end = p->inst[mid].op == IR_ELSE ? ir_block_end(p, mid + 1) : mid;
-            at = start[n] + 4;                                  /* after the CMP */
-            eu_if(at, TO(mid == end ? start[end] : start[mid] + 4), TO(start[end]));
+            eu_if(at, TO(mid == end ? start[end] : jump[mid] + 4), TO(start[end]));
         } else if (op == IR_ELSE) {
-            at = start[n];
             eu_else(at, TO(start[ir_block_end(p, n + 1)]));
         } else if (op == IR_ENDIF) {
-            eu_endif(start[n]);
+            eu_endif(at);
         } else if (op == IR_BREAK_IF) {
-            /* the enclosing loop: the nearest LOOP still open here */
-            int open = 0, m = n - 1;
-            for (; m >= 0; m--) {
-                if (p->inst[m].op == IR_ENDLOOP) open++;
-                else if (p->inst[m].op == IR_LOOP && !open--) break;
-            }
-            int end = m + 1;
+            int end = enclosing_loop(p, n) + 1;
             while (p->inst[end = ir_block_end(p, end)].op != IR_ENDLOOP) end++;
             int block = ir_block_end(p, n + 1);
-            at = start[n] + 4;
             eu_break(at, TO(block == end ? start[end] : start[block]), TO(start[end]));
-        } else if (op == IR_ENDLOOP) {
-            int open = 0, m = n - 1;
-            for (; m >= 0; m--) {
-                if (p->inst[m].op == IR_ENDLOOP) open++;
-                else if (p->inst[m].op == IR_LOOP && !open--) break;
-            }
-            at = start[n];
-            eu_while(at, TO(start[m]));
+        } else {
+            eu_while(at, TO(start[enclosing_loop(p, n)]));
         }
+        if (simd == 16) eu_widen(at);
     }
 #undef TO
 
     if (!ir_has_writes(p)) {                    /* store the last value */
-        k = address(k, ADDRESS, eu_grf(ID), out);
-        k = op2(k, EU_MOV, 0, DATA, eu_grf(reg[p->count - 1]), none);
-        eu_stateless_write8(k, HEADER);                                              NEXT;
+        eu_src value = operand(&r, &k, p, reg, p->count - 1, 0);
+        k = address(&r, k, r.address, eu_grf(r.id), out);
+        OP(EU_MOV, 0, r.data, value, none);
+        if (simd == 16) eu_stateless_write16(k, r.header);
+        else eu_stateless_write8(k, r.header);
+        NEXT;
     }
     eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, END, 0, eu_grf(0), none);           NEXT;
     eu_thread_end(k, END);
+#undef OP
+#undef TYPED
 #undef NEXT
     return 0;
 }

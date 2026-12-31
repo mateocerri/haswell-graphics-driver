@@ -52,6 +52,17 @@ if(EXISTS ${DEPS}/SPIRV-Headers/include AND EXISTS ${DEPS}/glslang/bin/glslang.e
             DEPENDS ${src} VERBATIM)
         list(APPEND SPIRV_FILES ${SHADER_DIR}/${name}.spv)
     endforeach()
+    # the same shaders with workgroups large enough to need SIMD16
+    foreach(variant "math|-DSIZE=1024" "collatz|-DSIZE=1024" "grid|-DLX=13u -DLY=9u -DLZ=7u")
+        string(REGEX REPLACE "\\|.*" "" name "${variant}")
+        string(REGEX REPLACE "^[^|]*\\|" "" defines "${variant}")
+        separate_arguments(defines)
+        set(src ${CMAKE_SOURCE_DIR}/tests/shaders/${name}.comp)
+        add_custom_command(OUTPUT ${SHADER_DIR}/${name}_wide.spv
+            COMMAND ${DEPS}/glslang/bin/glslang.exe -V --quiet ${defines} ${src} -o ${SHADER_DIR}/${name}_wide.spv
+            DEPENDS ${src} VERBATIM)
+        list(APPEND SPIRV_FILES ${SHADER_DIR}/${name}_wide.spv)
+    endforeach()
     add_custom_target(shaders DEPENDS ${SPIRV_FILES})
 
     add_executable(spirv_test tests/spirv_test.c src/compiler/spirv_ir.c)
