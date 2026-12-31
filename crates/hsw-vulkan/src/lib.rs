@@ -125,7 +125,12 @@ struct Pipeline {
     program: Program,
     /// A bit per binding the shader touches.
     uses: u64,
+    /// The last kernels compiled: the buffers' places are part of the code.
+    kernels: Mutex<Vec<(Buffers, Vec<u32>)>>,
 }
+
+/// Kernels kept per pipeline.
+const KERNELS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Binding {
@@ -603,7 +608,12 @@ fn build(words: &[u32], specialization: &[(u32, u32)]) -> Result<Pipeline, Strin
             uses |= 1 << slot;
         }
     }
-    Ok(Pipeline { program, uses })
+    let kernels = Mutex::new(Vec::new());
+    Ok(Pipeline {
+        program,
+        uses,
+        kernels,
+    })
 }
 
 /// The `(constant id, value)` pairs an application gave, if any.
@@ -873,7 +883,31 @@ unsafe fn run(gpu: &mut Gpu, d: &Dispatch) -> vk::Result {
         offset: (gpu.heap.address() - gpu.compute.base()) as u32,
         dwords: (PUSH_BYTES / 4) as u32,
     };
-    match gpu.compute.run(d.groups, &pipeline.program, &buffers) {
+    // a poisoned cache only holds finished entries
+    let mut kernels = pipeline
+        .kernels
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = match kernels.iter().position(|(places, _)| *places == buffers) {
+        Some(at) => at,
+        None => match codegen::compile(&pipeline.program, &buffers) {
+            Ok(code) => {
+                if kernels.len() == KERNELS {
+                    kernels.remove(0);
+                }
+                kernels.push((buffers, code));
+                kernels.len() - 1
+            }
+            Err(error) => {
+                eprintln!("hsw-umd: shader did not compile: {error:?}");
+                return vk::ERROR_DEVICE_LOST;
+            }
+        },
+    };
+    match gpu
+        .compute
+        .run_compiled(d.groups, &pipeline.program, &kernels[at].1)
+    {
         Ok(()) => vk::SUCCESS,
         Err(error) => {
             eprintln!("hsw-umd: {error}");

@@ -43,7 +43,7 @@ pub fn simd(p: &Program) -> u32 {
 
 /// A buffer as the kernel sees it: `offset` bytes from the general state base, a
 /// multiple of 4, and its length (0: not bound). See `ir` about indices.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Buffer {
     pub offset: u32,
     pub dwords: u32,

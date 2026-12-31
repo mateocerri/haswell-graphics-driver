@@ -196,13 +196,19 @@ impl Compute {
         buffers: &Buffers,
         registers: Option<u32>,
     ) -> kmt::Result {
+        let code = codegen::compile_limited(p, buffers, registers)
+            .map_err(|e| format!("shader did not compile: {e:?}"))?;
+        self.run_compiled(groups, p, &code)
+    }
+
+    /// As `run`, with a kernel already compiled from `p`, for the buffers it is
+    /// to use.
+    pub fn run_compiled(&mut self, groups: [u32; 3], p: &Program, code: &[u32]) -> kmt::Result {
         if groups.iter().any(|&n| n == 0 || n > 0xFFFF) {
             return Err("unsupported number of groups".into());
         }
-        let code = codegen::compile_limited(p, buffers, registers)
-            .map_err(|e| format!("shader did not compile: {e:?}"))?;
         let g = group(p);
-        self.bo.write(SHADER_AREA as usize, &code);
+        self.bo.write(SHADER_AREA as usize, code);
         self.bo.write((DYNAMIC_AREA + CURBE) as usize, &g.curbe);
         self.bo
             .write((DYNAMIC_AREA + DESCRIPTOR) as usize, &g.descriptor);

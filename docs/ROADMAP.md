@@ -32,8 +32,8 @@ size, so this shows movement, not how much work is left.
 | Phase 8: DirectX 12, levels 11_0 and 11_1 | 0 / 6 | `..........` |
 | Phase 9: feature levels 12_0 to 12_2 | 0 / 2 | `..........` |
 | Phase 10: performance, compiler | 0 / 11 | `..........` |
-| Phase 11: performance, driver and 3D | 0 / 6 | `..........` |
-| **All** | 18 / 106 | `#.........` |
+| Phase 11: performance, driver and 3D | 1 / 6 | `#.........` |
+| **All** | 19 / 106 | `#.........` |
 <!-- progress:end -->
 
 ## Overview
@@ -239,7 +239,7 @@ algorithms.
 
 ## Phase 11: performance, driver and 3D
 
-- [ ] M: compile each pipeline once; today every dispatch compiles its kernel again
+- [x] M: compile a pipeline once for each set of buffer places, not on every dispatch
 - [ ] M: submit without waiting, and put several dispatches in one batch
 - [ ] S: send state only when it changes
 - [ ] M: cache configuration and flushes matched to what a batch does
