@@ -21,5 +21,8 @@ hit them.
 9. Vertex attribute formats other than 32-bit floats and `R8G8B8A8_UNORM`.
 10. Query pools (occlusion, timestamps) and buffer views.
 
+Sascha Willems' `texture` and `descriptorsets` examples stop at startup for lack of
+mip levels (item 4). `pipelines` exits at startup too; why is not known yet.
+
 Some commands also ignore what they cannot do: a first viewport, scissor or set
 other than 0, and the line width, depth bias, depth bounds and stencil setters.
