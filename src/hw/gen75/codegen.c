@@ -62,7 +62,8 @@ static int analyse(const ir_program *p, int last_use[IR_MAX])
     return 0;
 }
 
-int gen75_compile(const ir_program *p, uint32_t out_offset, uint32_t code[GEN75_KERNEL_DWORDS])
+int gen75_compile(const ir_program *p, uint32_t in_offset, uint32_t out_offset,
+                  uint32_t code[GEN75_KERNEL_DWORDS])
 {
     int last_use[IR_MAX], reg[IR_MAX];
     int owner[LAST + 1];
@@ -135,6 +136,14 @@ int gen75_compile(const ir_program *p, uint32_t out_offset, uint32_t code[GEN75_
             eu_alu_typed(k, EU_MUL, EU_SIMD8, 0, EU_F, EU_F, dst, 0, a, b); NEXT; break;
         case IR_U2F:
             eu_alu_typed(k, EU_MOV, EU_SIMD8, 0, EU_F, EU_UD, dst, 0, a, none); NEXT; break;
+        case IR_LOAD:
+            /* message in TMP0 (header) and TMP1 (byte offsets) */
+            k = op2(k, EU_MOV, EU_ALL_CHANNELS, TMP0, eu_grf(HEADER), none);
+            eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, TMP0, 5, eu_imm(in_offset), none); NEXT;
+            k = op2(k, EU_AND, 0, TMP1, a, eu_imm(IR_INPUT_DWORDS - 1));
+            k = op2(k, EU_SHL, 0, TMP1, eu_grf(TMP1), eu_imm(2));
+            eu_stateless_read8(k, dst, TMP0); NEXT;
+            break;
         case IR_VAR:   k = op2(k, EU_MOV, 0, dst, a, none); break;
         case IR_STORE: k = op2(k, EU_MOV, 0, reg[i->a], b, none); break;
         case IR_IF:

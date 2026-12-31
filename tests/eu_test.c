@@ -21,6 +21,8 @@ int main(void)
     expect("and(8) g10 r1.0 imm", o, 0x00600205, 0x21400C21, 0x00000020, 0xFFFFFC00);
     eu_stateless_write8(o, 4);
     expect("stateless write", o, 0x0C600031, 0x20000C20, 0x008D0080, 0x060A6EFF);
+    eu_stateless_read8(o, 7, 4);
+    expect("stateless read", o, 0x0C600031, 0x20E00C21, 0x008D0080, 0x04186EFF);
     eu_thread_end(o, 127);
     expect("thread end", o, 0x07600031, 0x20000C20, 0x008D0FE0, 0x82000010);
     eu_rt_write8_eot(o);

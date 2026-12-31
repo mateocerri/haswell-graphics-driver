@@ -14,6 +14,7 @@
 
 #define IR_MAX 128
 #define IR_LOOP_LIMIT 100000    /* interpreter only */
+#define IR_INPUT_DWORDS 256     /* size of the input buffer; a power of two */
 
 typedef enum {
     IR_ID,          /* global invocation index */
@@ -25,6 +26,7 @@ typedef enum {
     IR_SELECT,      /* c != 0 ? a : b */
     IR_FADD, IR_FMUL,
     IR_U2F,         /* unsigned integer a to float */
+    IR_LOAD,        /* input[a mod IR_INPUT_DWORDS] */
     IR_VAR,         /* a variable, initialised with a */
     IR_STORE,       /* variable a = b; no value */
     IR_IF,          /* a != 0; no value, like all that follow */
@@ -45,7 +47,7 @@ static inline int ir_operands(ir_op op)
 {
     switch (op) {
     case IR_ID: case IR_CONST: case IR_ELSE: case IR_ENDIF: case IR_LOOP: case IR_ENDLOOP: return 0;
-    case IR_U2F: case IR_VAR: case IR_IF: case IR_BREAK_IF: return 1;
+    case IR_U2F: case IR_LOAD: case IR_VAR: case IR_IF: case IR_BREAK_IF: return 1;
     case IR_SELECT: return 3;
     default: return 2;
     }
@@ -96,7 +98,7 @@ static inline int ir_block_end(const ir_program *p, int from)
 
 /* Reference interpreter, used to check what the hardware computes. The program
  * must be valid (gen75_compile accepts it). */
-static inline uint32_t ir_eval(const ir_program *p, uint32_t id)
+static inline uint32_t ir_eval(const ir_program *p, uint32_t id, const uint32_t *input)
 {
     uint32_t v[IR_MAX] = { 0 };
     int loop[IR_MAX], depth = 0, iterations = 0;
@@ -121,6 +123,7 @@ static inline uint32_t ir_eval(const ir_program *p, uint32_t id)
         case IR_FADD:   v[n] = ir_from_float(ir_to_float(a) + ir_to_float(b)); break;
         case IR_FMUL:   v[n] = ir_from_float(ir_to_float(a) * ir_to_float(b)); break;
         case IR_U2F:    v[n] = ir_from_float((float)a); break;
+        case IR_LOAD:   v[n] = input[a & (IR_INPUT_DWORDS - 1)]; break;
         case IR_VAR:    v[n] = a; break;
         case IR_STORE:  v[i->a] = b; break;
         case IR_IF:

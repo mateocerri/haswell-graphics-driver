@@ -14,6 +14,7 @@ typedef struct {
     hsw_bo bo;                  /* shader, thread state and output */
     UINT32 *batch;
     UINT32 *out;                /* GEN75_MAX_GROUPS * GEN75_LOCAL_SIZE dwords */
+    UINT32 *in;                 /* IR_INPUT_DWORDS dwords, read by IR_LOAD */
 } gen75_compute;
 
 int gen75_compute_init(gen75_compute *c, hsw_device *dev);

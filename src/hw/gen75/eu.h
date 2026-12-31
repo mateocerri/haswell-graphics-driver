@@ -75,6 +75,14 @@ static inline void eu_stateless_write8(uint32_t o[4], unsigned src)
     eu_message(o, 0x0C600031, src, 0x060A6EFF);
 }
 
+/* Untyped read of one dword per channel into dst, stateless, SIMD8. Payload:
+ * header and byte offsets, in two registers from src. */
+static inline void eu_stateless_read8(uint32_t o[4], unsigned dst, unsigned src)
+{
+    eu_message(o, 0x0C600031, src, 0x04186EFF);
+    o[1] = 0x20000C21 | (dst << 21);
+}
+
 /* End a compute thread. src holds a copy of r0 and must be g112 or higher. */
 static inline void eu_thread_end(uint32_t o[4], unsigned src)
 {

@@ -4,10 +4,12 @@
 
 #include "../../compiler/ir.h"
 
-#define GEN75_KERNEL_DWORDS ((IR_MAX * 6 + 16) * 4)
+#define GEN75_KERNEL_DWORDS ((IR_MAX * 8 + 16) * 4)
 
-/* out_offset is the output buffer relative to the general state base, 1 KB
- * aligned. Returns 0, or 1 if the program is empty or malformed. */
-int gen75_compile(const ir_program *p, uint32_t out_offset, uint32_t code[GEN75_KERNEL_DWORDS]);
+/* The offsets locate the input and output buffers relative to the general state
+ * base, both 1 KB aligned. Returns 0, or 1 if the program is empty or
+ * malformed. */
+int gen75_compile(const ir_program *p, uint32_t in_offset, uint32_t out_offset,
+                  uint32_t code[GEN75_KERNEL_DWORDS]);
 
 #endif

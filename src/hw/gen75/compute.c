@@ -14,15 +14,17 @@
 #define CURBE_BYTES  0x60u          /* 2 shared registers + local IDs */
 
 #define OUTPUT_BYTES (GEN75_MAX_GROUPS * GEN75_LOCAL_SIZE * 4)
+#define INPUT_AREA   (OUTPUT_AREA + OUTPUT_BYTES)     /* 1 KB aligned too */
 
 int gen75_compute_init(gen75_compute *c, hsw_device *dev)
 {
     c->dev = dev;
-    if (hsw_bo_alloc(dev, &c->bo, BASE, OUTPUT_AREA + OUTPUT_BYTES)) return 1;
+    if (hsw_bo_alloc(dev, &c->bo, BASE, INPUT_AREA + IR_INPUT_DWORDS * 4)) return 1;
     c->batch = VirtualAlloc(NULL, HSW_BATCH_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!c->batch) return 1;
     memset(c->bo.cpu, 0, (size_t)c->bo.size);
     c->out = (UINT32 *)((char *)c->bo.cpu + OUTPUT_AREA);
+    c->in = (UINT32 *)((char *)c->bo.cpu + INPUT_AREA);
 
     /* Per-thread constants: local x of each of the 8 channels. */
     UINT32 *curbe = (UINT32 *)((char *)c->bo.cpu + DYNAMIC_AREA + CURBE);
@@ -71,6 +73,6 @@ static UINT build_batch(gen75_compute *c, UINT groups)
 int gen75_dispatch(gen75_compute *c, UINT groups, const ir_program *program)
 {
     if (!groups || groups > GEN75_MAX_GROUPS) return 1;
-    if (gen75_compile(program, OUTPUT_AREA, (UINT32 *)((char *)c->bo.cpu + SHADER_AREA))) return 1;
+    if (gen75_compile(program, INPUT_AREA, OUTPUT_AREA, (UINT32 *)((char *)c->bo.cpu + SHADER_AREA))) return 1;
     return hsw_submit(c->dev, c->batch, build_batch(c, groups));
 }

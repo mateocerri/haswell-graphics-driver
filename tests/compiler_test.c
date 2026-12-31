@@ -62,6 +62,8 @@ static void operation(gen *g)
         a = pick(g, 1); b = pick(g, 1); result = 1;
     } else if (op == IR_U2F) {
         a = pick(g, 0); result = 1;
+    } else if (op == IR_LOAD) {
+        a = pick(g, 0);
     } else if (op == IR_VAR) {
         result = rnd() % 2; a = pick(g, result);
     } else if (op == IR_SELECT) {
@@ -193,7 +195,11 @@ int main(int argc, char **argv)
     static uint32_t code[GEN75_KERNEL_DWORDS];
     if (submit && (hsw_open(&dev) || gen75_compute_init(&c, &dev))) return 1;
 
-    int failed = 0, ifs = 0, elses = 0, loops = 0, breaks = 0, nested = 0;
+    static uint32_t input[IR_INPUT_DWORDS];
+    for (int i = 0; i < IR_INPUT_DWORDS; i++) input[i] = i * 0x9E3779B9u + 12345;
+    if (submit) memcpy(c.in, input, sizeof input);
+
+    int reads = 0, failed = 0, ifs = 0, elses = 0, loops = 0, breaks = 0, nested = 0;
     for (int t = 0; t < programs; t++) {
         uint32_t seed = state;
         generate(&p);
@@ -201,16 +207,16 @@ int main(int argc, char **argv)
             ir_op op = p.inst[n].op;
             if (op == IR_IF || op == IR_LOOP) nested += depth++ > 0;
             else if (op == IR_ENDIF || op == IR_ENDLOOP) depth--;
-            ifs += op == IR_IF; elses += op == IR_ELSE; loops += op == IR_LOOP; breaks += op == IR_BREAK_IF;
+            reads += op == IR_LOAD; ifs += op == IR_IF; elses += op == IR_ELSE; loops += op == IR_LOOP; breaks += op == IR_BREAK_IF;
         }
         if (!submit) {
-            if (gen75_compile(&p, 0, code)) { printf("seed %u: did not compile\n", seed); return 1; }
+            if (gen75_compile(&p, 0, 0, code)) { printf("seed %u: did not compile\n", seed); return 1; }
             continue;
         }
         memset(c.out, 0, GROUPS * GEN75_LOCAL_SIZE * 4);
         if (gen75_dispatch(&c, GROUPS, &p)) return 1;       /* stop at the first GPU error */
         for (uint32_t id = 0; id < GROUPS * GEN75_LOCAL_SIZE; id++) {
-            uint32_t want = ir_eval(&p, id);
+            uint32_t want = ir_eval(&p, id, input);
             if (c.out[id] != want && !(is_nan(c.out[id]) && is_nan(want))) {
                 if (failed < 10)
                     printf("seed %u (%d instructions): id %u gave %08X, expected %08X\n",
@@ -220,8 +226,8 @@ int main(int argc, char **argv)
             }
         }
     }
-    printf("covered: %d if, %d else, %d loops, %d breaks, %d nested blocks\n",
-           ifs, elses, loops, breaks, nested);
+    printf("covered: %d if, %d else, %d loops, %d breaks, %d nested blocks, %d reads\n",
+           ifs, elses, loops, breaks, nested, reads);
     printf("%d programs %s, %d failed\n", programs, submit ? "run on the GPU" : "compiled only", failed);
     return failed != 0;
 }
