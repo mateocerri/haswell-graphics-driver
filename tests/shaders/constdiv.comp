@@ -1,0 +1,25 @@
+#version 450
+#ifndef SIZE
+#define SIZE 64
+#endif
+layout(local_size_x = SIZE) in;
+
+layout(set = 0, binding = 0) readonly buffer In { uint i[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+
+/* Division and remainder by constants, which the compiler does without the math
+ * unit: powers of two, small numbers, numbers with a high half, and signed. */
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    uint x = i[id & 255u] + id;
+    int s = int(x);
+    o[id * 8u + 0u] = x / 7u;
+    o[id * 8u + 1u] = x % 10u;
+    o[id * 8u + 2u] = x / 641u + x % 641u * 16777216u;
+    o[id * 8u + 3u] = x % 100003u;
+    o[id * 8u + 4u] = x / 0x80000001u + x % 0x80000001u * 2u;
+    o[id * 8u + 5u] = x / 16u + x % 32u * 268435456u;
+    o[id * 8u + 6u] = uint(s / -3) + uint(s / 1000000) * 65536u;
+    o[id * 8u + 7u] = x / 1u + x / 0xFFFFFFFFu;
+}

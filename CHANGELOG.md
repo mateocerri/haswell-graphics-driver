@@ -29,6 +29,7 @@ Not released yet.
 - `gl_VertexIndex` and `gl_InstanceIndex`
 - Sascha Willems' `computeheadless` and `renderheadless` examples run
   correctly on the driver (`tools\build-examples.cmd`)
+- Division and remainder by a constant power of two are a shift or a mask
 - Reads and writes of neighbouring buffer elements share a message, up to four
   dwords each; test dispatches run 8 to 15% faster
 - Textures in Vulkan fragment shaders: `texture()` on up to 16 combined image

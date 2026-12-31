@@ -372,6 +372,23 @@ fn merged_wide(input: &[u32], at: u32) -> u32 {
     merged_reference(input, at, 1024)
 }
 
+/// constdiv.comp: eight results an invocation
+fn constant_division(input: &[u32], at: u32) -> u32 {
+    let (id, field) = (at / 8, at % 8);
+    let x = input[(id & 255) as usize].wrapping_add(id);
+    let s = x as i32;
+    match field {
+        0 => x / 7,
+        1 => x % 10,
+        2 => (x / 641).wrapping_add((x % 641).wrapping_mul(16_777_216)),
+        3 => x % 100_003,
+        4 => (x / 0x8000_0001).wrapping_add((x % 0x8000_0001).wrapping_mul(2)),
+        5 => (x / 16).wrapping_add((x % 32).wrapping_mul(268_435_456)),
+        6 => ((s / -3) as u32).wrapping_add(((s / 1_000_000) as u32).wrapping_mul(65536)),
+        _ => x.wrapping_add(x / u32::MAX),
+    }
+}
+
 /// calls.comp
 fn calls_pairs(n: u32) -> u32 {
     let mut count = 0u32;
@@ -759,6 +776,18 @@ struct Test {
 }
 
 const TESTS: &[Test] = &[
+    Test {
+        name: "constdiv",
+        reference: constant_division,
+        groups: [16, 1, 1],
+        values: 8192,
+    },
+    Test {
+        name: "constdiv_wide",
+        reference: constant_division,
+        groups: [1, 1, 1],
+        values: 8192,
+    },
     Test {
         name: "merged",
         reference: merged,

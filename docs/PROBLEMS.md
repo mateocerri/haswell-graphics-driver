@@ -110,3 +110,13 @@ over it had been released, and each release had reported success. Neither
 The driver now uses its address window in turn, wrapping at the end, and steps
 over any address Windows refuses. The test makes 4000 random allocations and
 frees, then goes round the window several times.
+
+## Multiply-high division was slower for us
+
+Intel's compiler divides by a constant with a multiply-high, which makes its own
+code about 3 times faster than the math unit on 16 chained divisions. The same
+sequence in our compiler was about 20% slower than the math unit on 64 chained
+`x / 7u` (2.4 ms against 2.0 ms per dispatch). We guess the ten or so dependent,
+unscheduled instructions cost more than one `math`. Only powers of two, which
+need a single shift or mask, avoid the math unit. Worth measuring again once the
+compiler schedules instructions.

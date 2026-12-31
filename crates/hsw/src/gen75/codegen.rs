@@ -748,6 +748,18 @@ fn attempt(
             Op::F2i => e.typed(eu::MOV, 0, (eu::D, eu::F), dst, a, Src::None),
             Op::Flt => e.typed(eu::CMP, eu::cond(eu::LESS), (eu::F, eu::F), dst, a, b),
             Op::Feq => e.typed(eu::CMP, eu::cond(eu::EQUAL), (eu::F, eu::F), dst, a, b),
+            // by a power of two, a shift or a mask; the math unit does the rest
+            Op::Udiv | Op::Urem
+                if p.inst[i.b as usize].op == Op::Const
+                    && p.inst[i.b as usize].imm.is_power_of_two() =>
+            {
+                let d = p.inst[i.b as usize].imm;
+                if i.op == Op::Urem {
+                    e.op(eu::AND, 0, dst, a, Src::Imm(d - 1));
+                } else {
+                    e.op(eu::SHR, 0, dst, a, Src::Imm(d.trailing_zeros()));
+                }
+            }
             Op::Udiv | Op::Urem => {
                 let function = if i.op == Op::Udiv {
                     math_function::QUOTIENT

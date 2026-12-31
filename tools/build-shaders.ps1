@@ -18,7 +18,7 @@ function Invoke-Glslang($name, $output, $defines, $kind = 'comp') {
 }
 
 foreach ($name in 'arithmetic', 'collatz', 'primes', 'grid', 'full', 'math', 'buffers', 'divide',
-                  'shared', 'atomics', 'vectors', 'calls', 'matrices', 'switch', 'bits', 'functions', 'specialized', 'merged') {
+                  'shared', 'atomics', 'vectors', 'calls', 'matrices', 'switch', 'bits', 'functions', 'specialized', 'merged', 'constdiv') {
     Invoke-Glslang $name $name @()
 }
 Invoke-Glslang 'pixel' 'pixel' @() 'frag'
@@ -28,7 +28,7 @@ Invoke-Glslang 'triangle' 'triangle_frag' @() 'frag'
 Invoke-Glslang 'textured' 'textured_vert' @() 'vert'
 Invoke-Glslang 'textured' 'textured_frag' @() 'frag'
 # the same shaders with workgroups large enough to need SIMD16
-foreach ($name in 'bits', 'functions', 'switch', 'matrices', 'calls', 'vectors', 'shared', 'atomics', 'divide', 'math', 'collatz', 'merged') {
+foreach ($name in 'bits', 'functions', 'switch', 'matrices', 'calls', 'vectors', 'shared', 'atomics', 'divide', 'math', 'collatz', 'merged', 'constdiv') {
     Invoke-Glslang $name "${name}_wide" @('-DSIZE=1024')
 }
 Invoke-Glslang 'shared' 'shared_one' @('-DSIZE=8')

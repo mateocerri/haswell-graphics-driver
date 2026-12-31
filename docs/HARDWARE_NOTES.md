@@ -91,6 +91,14 @@ four consecutive ones, in four registers (eight at SIMD16). A write may only
 leave out the last channels. The compiler merges reads or writes of neighbouring
 elements this way: on the test shaders, dispatches run 8 to 15% faster.
 
+## Multiplying to 64 bits
+
+Intel divides by a constant with `mul(8) acc0 n m` then `mach(8) dst n m`
+(captured words for `/7`: `00600041 24000C20 008D0E20 24924925` and
+`10600049 2D600C21 008D0E20 24924925`; bit 28 lets `mach` write the
+accumulator). At SIMD16 it does the second half the same way, on `acc0`, with
+the mask off. We do not use it: see `PROBLEMS.md`.
+
 ## Sampling textures
 
 - A SIMD8 `sample` takes a header, u and v. The header is the thread's g0 with
