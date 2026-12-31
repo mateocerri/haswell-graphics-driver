@@ -4,8 +4,16 @@
 
 #include "../../compiler/ir.h"
 
-#define GEN75_KERNEL_DWORDS ((IR_MAX * 12 + 48) * 4)
+#define GEN75_KERNEL_DWORDS ((IR_MAX * 16 + 48) * 4)
 #define GEN75_MAX_THREADS   64      /* per workgroup */
+
+/* Values that do not fit the registers go to scratch memory: this much per
+ * hardware thread, and room for this many thread ids. */
+#define GEN75_SCRATCH_BYTES 0x10000u
+#define GEN75_SCRATCH_IDS   256u
+
+/* For tests: if not 0, the registers available to values, to force spilling. */
+extern unsigned gen75_test_registers;
 
 /* Invocations per thread: 16 only for a workgroup too big for 64 threads of 8,
  * as it leaves room for half as many live values. */

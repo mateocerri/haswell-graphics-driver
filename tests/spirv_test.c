@@ -139,8 +139,46 @@ static uint32_t atomics_reference(uint32_t at, uint32_t groups, uint32_t size)
 static uint32_t atomics(uint32_t at) { return atomics_reference(at, 4, 64); }
 static uint32_t atomics_wide(uint32_t at) { return atomics_reference(at, 1, 1024); }
 
+/* vectors.comp, one dword of the output: eight per invocation */
+static uint32_t vectors_reference(uint32_t at, uint32_t size)
+{
+    uint32_t id = at / 8, l = id % size, v[4], w[4], sum[4], pick[4], t[4];
+    const uint32_t add[4] = { id, id * 2, 5, id >> 1 }, k[4] = { 1, 10, 100, 1000 };
+    int greater = 0, below = 1;
+
+    for (int c = 0; c < 4; c++) {
+        v[c] = input[(id & 63) * 4 + c];
+        w[c] = input[((id + 7) & 63) * 4 + 3 - c];
+        sum[c] = (v[c] + w[c] * 3) ^ add[c];
+        pick[c] = v[c] > w[c] ? w[c] : sum[c];
+        greater |= v[c] > w[c];
+        if (c < 2) below &= v[c] < w[c];
+        t[c] = sum[c];
+    }
+    float f[3], g[3];
+    for (int c = 0; c < 3; c++) f[c] = (float)(v[c] & 15), g[c] = (float)(w[c] & 15);
+    t[id & 3] = 99;
+    uint32_t next = id - l + (l + 1) % size, y = (1 + (id & 3) * v[1]) ^ pick[2];
+
+    switch (at % 8) {
+    case 0: case 1: case 2: return pick[at % 8];
+    case 3:
+        return ir_from_float((f[0] * g[0] + f[1] * g[1] + f[2] * g[2]) * 1000 + (f[1] * g[2] - f[2] * g[1]) * 100 +
+                             (f[2] * g[0] - f[0] * g[2]) * 10 + (f[0] * g[1] - f[1] * g[0]));
+    case 4: return input[(next & 63) * 4] + input[(next & 63) * 4 + 3];
+    case 5: return (uint32_t)greater + (below ? 2 : 0) + (uint32_t)(f[0] * 2 + 2) + t[0] + t[1] + t[2] + t[3] +
+                   t[(id + 1) & 3] * 7;
+    case 6: return (id & 3) * v[0] + y;
+    default: return v[id & 3] + w[id & 3] + k[(id >> 2) & 3];
+    }
+}
+
+static uint32_t vectors(uint32_t at) { return vectors_reference(at, 64); }
+static uint32_t vectors_wide(uint32_t at) { return vectors_reference(at, 1024); }
+
 /* groups: the dispatch; values: how many results the shader writes */
 static const struct { const char *name; uint32_t (*reference)(uint32_t); UINT groups[3], values; } tests[] = {
+    { "vectors", vectors, { 16, 1, 1 }, 8192 }, { "vectors_wide", vectors_wide, { 1, 1, 1 }, 8192 },
     { "shared_one", shared_one, { 1, 1, 1 }, 8 }, { "shared", shared_64, { 128, 1, 1 }, 8192 },
     { "shared_wide", shared_wide, { 16, 1, 1 }, 16384 }, { "atomics", atomics, { 4, 1, 1 }, 65536 },
     { "atomics_wide", atomics_wide, { 1, 1, 1 }, 65536 },

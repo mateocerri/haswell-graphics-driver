@@ -1,0 +1,49 @@
+#version 450
+#ifndef SIZE
+#define SIZE 64
+#endif
+layout(local_size_x = SIZE) in;
+
+struct Item { uvec3 a; float b; uint c[4]; };
+layout(set = 0, binding = 0) readonly buffer In { uvec4 i[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { Item o[]; };
+
+shared uvec4 passed[SIZE];
+const uvec4 K = uvec4(1u, 10u, 100u, 1000u);
+
+/* Vectors, arrays of structs, swizzles, the geometric functions, indices known
+ * only at run time and vectors in shared memory. All exact in integers. */
+void main()
+{
+    uint id = gl_GlobalInvocationID.x, l = gl_LocalInvocationIndex;
+    uvec4 v = i[id & 63u];
+    uvec4 w = i[(id + 7u) & 63u].wzyx;
+
+    uvec4 sum = (v + w * 3u) ^ uvec4(id, id * 2u, 5u, id >> 1u);
+    bvec4 greater = greaterThan(v, w);
+    uvec4 pick = mix(sum, w, greater);
+    uint flags = (any(greater) ? 1u : 0u) + (all(lessThan(v.xy, w.xy)) ? 2u : 0u);
+
+    vec3 f = vec3(v.xyz & 15u), g = vec3(w.xyz & 15u);
+    vec3 cr = cross(f, g);
+    vec4 h = vec4(f, 1.0) * 2.0;
+
+    uvec2 acc = uvec2(0u, 1u);
+    for (uint k = 0u; k < (id & 3u); k++) acc += v.xy;
+    acc.y ^= pick.z;
+
+    uvec4 t = sum;
+    t[id & 3u] = 99u;               /* a store to a component picked at run time */
+    uint picked = t[(id + 1u) & 3u];    /* and a load */
+
+    passed[l] = v;
+    barrier();
+    uvec4 next = passed[(l + 1u) % uint(SIZE)];
+
+    o[id].a = pick.xyz;
+    o[id].b = dot(f, g) * 1000.0 + cr.x * 100.0 + cr.y * 10.0 + cr.z;
+    o[id].c[0] = next.x + next.w;
+    o[id].c[1] = flags + uint(h.x + h.w) + t.x + t.y + t.z + t.w + picked * 7u;
+    o[id].c[2] = acc.x + acc.y;
+    o[id].c[3] = (v + w)[id & 3u] + K[(id >> 2u) & 3u];
+}

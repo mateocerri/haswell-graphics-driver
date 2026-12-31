@@ -7,7 +7,8 @@
  *        capture.exe compute math       divisions and math functions, 8 wide
  *        capture.exe compute mathwide   the same in a group large enough for 16
  *        capture.exe compute shared     groupshared memory, barriers and atomics
- *        capture.exe compute sharedwide the same in a group large enough for 16 */
+ *        capture.exe compute sharedwide the same in a group large enough for 16
+ *        capture.exe compute spill      more live values than there are registers */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -251,7 +252,8 @@ static ID3D12Resource *buffer(ID3D12Device *d, D3D12_HEAP_TYPE type, UINT64 n, D
 
 /* One dispatch of 4 groups of 8 threads writing id * 3 + 7 into a buffer. */
 static int compute(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *ca,
-                   ID3D12GraphicsCommandList *cl, ID3D12Fence *f, int branch, int group, int math, int shared)
+                   ID3D12GraphicsCommandList *cl, ID3D12Fence *f, int branch, int group, int math, int shared,
+                   int spill)
 {
     static const char branchy[] =
         "RWByteAddressBuffer o : register(u0);\n"
@@ -298,7 +300,13 @@ static int compute(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocato
     /* o[] is not allowed on a byte address buffer */
     char *bad = strstr(sharing, "InterlockedAdd(o[0], 1, old);");
     if (bad) memcpy(bad, "o.InterlockedAdd(0, 1, old); ", strlen("InterlockedAdd(o[0], 1, old);"));
-    const char *hlsl = shared ? sharing : math ? mathy : group ? grouped : branch ? branchy : plain;
+    static const char spilled[] =
+        "RWByteAddressBuffer o : register(u0);\n"
+        "[numthreads(8,1,1)] void main(uint3 id : SV_DispatchThreadID)\n"
+        "{ uint a[200];\n"
+        "  [unroll] for (uint i = 0; i < 200; i++) a[i] = o.Load(i * 4 + id.x * 4) + id.x;\n"
+        "  [unroll] for (uint j = 0; j < 200; j++) o.Store((199 - j) * 4 + id.x * 4, a[j] * 3); }\n";
+    const char *hlsl = spill ? spilled : shared ? sharing : math ? mathy : group ? grouped : branch ? branchy : plain;
     CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &cs, &err));
 
     D3D12_ROOT_PARAMETER param = { D3D12_ROOT_PARAMETER_TYPE_UAV };
@@ -371,7 +379,8 @@ int main(int argc, char **argv)
                                   argc > 2 && !strcmp(argv[2], "math") ? 8 :
                                   argc > 2 && !strcmp(argv[2], "mathwide") ? 1024 : 0,
                                   argc > 2 && !strcmp(argv[2], "shared") ? 64 :
-                                  argc > 2 && !strcmp(argv[2], "sharedwide") ? 1024 : 0);
+                                  argc > 2 && !strcmp(argv[2], "sharedwide") ? 1024 : 0,
+                                  argc > 2 && !strcmp(argv[2], "spill"));
 
     ID3D12Resource *up = buffer(d, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *down = buffer(d, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST);

@@ -336,7 +336,7 @@ static pipeline *build_pipeline(const VkComputePipelineCreateInfo *info)
     if (!p || !code || !s || info->stage.pSpecializationInfo) goto fail;
     if (spirv_to_ir(s->words, s->count, &p->program, error, sizeof error)) goto fail;
     if (!ir_has_writes(&p->program)) { strcpy(error, "shader writes nothing"); goto fail; }
-    if (gen75_compile(&p->program, any, code)) { strcpy(error, "shader does not fit the registers"); goto fail; }
+    if (gen75_compile(&p->program, any, code)) { strcpy(error, "shader could not be compiled"); goto fail; }
     for (int n = 0; n < p->program.count; n++) {
         const ir_inst *i = &p->program.inst[n];
         int plain = i->op == IR_LOAD || i->op == IR_WRITE, atomic = i->op == IR_ATOMIC || i->op == IR_CMPXCHG;

@@ -1,6 +1,8 @@
 /* Differential test: random programs must give the same results on the GPU as in
  * the IR interpreter.
- * usage: compiler_test.exe [programs] [seed] [--submit] */
+ * usage: compiler_test.exe [programs] [seed] [--wide] [--submit] [--spill]
+ *
+ * --spill leaves the values 3 registers, so most live in scratch memory. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -203,6 +205,7 @@ int main(int argc, char **argv)
     state = 1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--submit")) submit = 1;
+        else if (!strcmp(argv[i], "--spill")) gen75_test_registers = 3;
         else if (!strcmp(argv[i], "--wide")) wide = 1;  /* one SIMD16 workgroup */
         else if (numbers++ == 0) programs = atoi(argv[i]);
         else {                          /* spread, so neighbouring seeds differ */

@@ -9,12 +9,21 @@
  * constants, then local x, y, z per channel. HEADER, ADDRESS and DATA (two
  * values, for a compare-and-swap) are one message and must be consecutive, as must LOAD_HEADER and LOAD_ADDRESS. TMP
  * holds an intermediate result within one IR instruction, CONSTANT its constant
- * operands: constants are loaded where used and occupy no register otherwise. */
+ * operands: constants are loaded where used and occupy no register otherwise.
+ *
+ * When the values do not fit, some live in scratch memory for their whole life:
+ * each is computed into SPILL[0] and written out after the SPILL_HEADER, and
+ * each use reads it back into SPILL[1..3]. */
 enum { LOCAL = 3, END = 127, LAST = 126 };
+
+unsigned gen75_test_registers;
 
 typedef struct {
     unsigned w, exec;
     unsigned header, address, data, id, load_header, load_address, tmp, constant, first;
+    unsigned spill_header, spill[4], last;
+    const uint8_t *spilled;         /* per value */
+    const int *slot;                /* of the spilled ones */
 } layout;
 
 static layout make_layout(unsigned simd)
@@ -31,6 +40,7 @@ static layout make_layout(unsigned simd)
     r.tmp = r.load_address + r.w;
     r.constant = r.tmp + r.w;
     r.first = r.constant + 3 * r.w;
+    r.last = LAST;
     return r;
 }
 
@@ -150,22 +160,42 @@ static int enclosing_loop(const ir_program *p, int n)
     return m;
 }
 
-/* Returns the source for value v, loading it first if it is a constant. */
+/* Returns the source for value v, loading it first if it is a constant or lives
+ * in scratch memory. */
 static eu_src operand(const layout *r, uint32_t **k, const ir_program *p, const int *reg, int v, int slot)
 {
+    if (r->spilled[v]) {
+        eu_scratch_read(*k, r->w * 8, r->spill[1 + slot], (unsigned)r->slot[v] * r->w);
+        *k += 4;
+        return eu_grf(r->spill[1 + slot]);
+    }
     if (p->inst[v].op != IR_CONST) return eu_grf((unsigned)reg[v]);
     unsigned at = r->constant + (unsigned)slot * r->w;
     *k = op2(r, *k, EU_MOV, 0, at, eu_imm(p->inst[v].imm), eu_none());
     return eu_grf(at);
 }
 
-int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
-                  uint32_t code[GEN75_KERNEL_DWORDS])
+/* One attempt with the values in spilled kept in memory. Returns 0, 1 if the
+ * program cannot be compiled, or 2 after adding a value to spilled. */
+static int compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
+                   uint32_t code[GEN75_KERNEL_DWORDS], uint8_t spilled[IR_MAX], int slot[IR_MAX],
+                   int *spills)
 {
     static const unsigned group_dword[3] = { 1, 6, 7 };
     const unsigned simd = gen75_simd(p);
-    const layout r = make_layout(simd);
+    layout r = make_layout(simd);
     const unsigned w = r.w, exec = r.exec;
+    r.spilled = spilled;
+    r.slot = slot;
+    if (gen75_test_registers && r.first + gen75_test_registers * w - 1 < r.last)
+        r.last = r.first + gen75_test_registers * w - 1;
+    if (*spills) {
+        r.spill_header = r.first | 1;               /* so that SPILL[0] is even */
+        for (unsigned q = 0; q < 4; q++) r.spill[q] = r.spill_header + 1 + q * w;
+        r.first = r.spill_header + 1 + 4 * w;
+        if (gen75_test_registers) r.last += r.first - make_layout(simd).first;
+        if (r.last > LAST) r.last = LAST;
+    }
     int last_use[IR_MAX], reg[IR_MAX];
     int owner[LAST + 1];
     uint32_t *k = code;
@@ -188,6 +218,7 @@ int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
 
 #define NEXT (k += 4)
     if (p->shared) { eu_load_shared_index(k); NEXT; }
+    if (*spills) { eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, r.spill_header, 0, eu_grf(0), none); NEXT; }
     eu_alu(k, EU_MOV, EU_SIMD8, EU_ALL_CHANNELS, r.header, 0, eu_imm(0), none);          NEXT;
     eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, r.header, 5, eu_imm(out.offset & ~1023u), none); NEXT;
     eu_alu(k, EU_MOV, EU_SIMD1, EU_ALL_CHANNELS, r.header, 7, eu_imm(0xFFFF), none);     NEXT;
@@ -208,12 +239,23 @@ int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
         if (i->op == IR_CONST) continue;
         /* Operands are read before the destination is written, so a register
          * whose value dies here can be reused by this instruction. */
-        for (unsigned q = r.first; q <= LAST; q++)
+        for (unsigned q = r.first; q <= r.last; q++)
             if (owner[q] >= 0 && last_use[owner[q]] <= n) owner[q] = -1;
         unsigned dst = 0;
-        if (ir_has_value(i->op)) {
-            for (dst = r.first; dst + w - 1 <= LAST && owner[dst] >= 0; dst += w) { }
-            if (dst + w - 1 > LAST) return 1;
+        if (ir_has_value(i->op) && spilled[n]) {
+            dst = r.spill[0];
+        } else if (ir_has_value(i->op)) {
+            for (dst = r.first; dst + w - 1 <= r.last && owner[dst] >= 0; dst += w) { }
+            if (dst + w - 1 > r.last) {
+                /* spill whichever is needed again last, and start over */
+                int victim = n;
+                for (unsigned q = r.first; q <= r.last; q += w)
+                    if (owner[q] >= 0 && last_use[owner[q]] > last_use[victim]) victim = owner[q];
+                if ((unsigned)(*spills + 1) * w * 32 > GEN75_SCRATCH_BYTES) return 1;
+                spilled[victim] = 1;
+                slot[victim] = (*spills)++;
+                return 2;
+            }
             owner[dst] = n;
             reg[n] = (int)dst;
         }
@@ -310,7 +352,14 @@ int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
             }
             break;
         case IR_VAR:   OP(EU_MOV, 0, dst, a, none); break;
-        case IR_STORE: OP(EU_MOV, 0, (unsigned)reg[i->a], b, none); break;
+        case IR_STORE:
+            if (spilled[i->a]) {
+                OP(EU_MOV, 0, r.spill[0], b, none);
+                eu_scratch_write(k, simd, r.spill_header, (unsigned)slot[i->a] * w); NEXT;
+            } else {
+                OP(EU_MOV, 0, (unsigned)reg[i->a], b, none);
+            }
+            break;
         case IR_IF:
         case IR_BREAK_IF:
             OP(EU_CMP, EU_COND(EU_NOT_EQUAL), r.tmp, a, eu_imm(0));
@@ -327,6 +376,9 @@ int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
             break;
         default:
             return 1;
+        }
+        if (ir_has_value(i->op) && spilled[n]) {
+            eu_scratch_write(k, simd, r.spill_header, (unsigned)slot[n] * w); NEXT;
         }
     }
 
@@ -372,4 +424,14 @@ int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
 #undef TYPED
 #undef NEXT
     return 0;
+}
+
+int gen75_compile(const ir_program *p, const gen75_buffer buffers[IR_BUFFERS],
+                  uint32_t code[GEN75_KERNEL_DWORDS])
+{
+    uint8_t spilled[IR_MAX] = { 0 };
+    int slot[IR_MAX] = { 0 }, spills = 0, result;
+    do result = compile(p, buffers, code, spilled, slot, &spills);
+    while (result == 2);
+    return result;
 }

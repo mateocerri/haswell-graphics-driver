@@ -156,6 +156,23 @@ static inline void eu_memory_fence(uint32_t o[4], unsigned src)
     eu_message(o, 0x0A600231, src, 0x0209C000);
 }
 
+/* Scratch memory, one dword per channel, as captured from Intel's compiler. A
+ * slot is one register per 8 channels and offset counts registers from the start
+ * of the thread's scratch space. The write takes header (a copy of r0) and the
+ * value in the registers after it, and obeys the channel mask. */
+static inline void eu_scratch_write(uint32_t o[4], unsigned simd, unsigned header, unsigned offset)
+{
+    eu_message(o, simd == 16 ? 0x0A800031 : 0x0A600031, header,
+               (simd == 16 ? 0x060F1000u : 0x040F0000u) | offset);
+    if (simd == 16) o[1] = 0x20000D28;
+}
+
+static inline void eu_scratch_read(uint32_t o[4], unsigned simd, unsigned dst, unsigned offset)
+{
+    eu_message(o, simd == 16 ? 0x0A800231 : 0x0A600231, 0, (simd == 16 ? 0x022D1000u : 0x021D0000u) | offset);
+    o[1] = (simd == 16 ? 0x20000D29 : 0x20000C21) | dst << 21;
+}
+
 /* mov sr0.1<UW> r0.1<UW>, as Intel's kernels start: tells the hardware which
  * slot of shared memory this thread's group has. Without it all groups use one. */
 static inline void eu_load_shared_index(uint32_t o[4])

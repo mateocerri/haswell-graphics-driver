@@ -11,7 +11,7 @@
 
 #define INVOCATIONS 1024
 #define IN_BYTES    (256 * 4)
-#define OUT_BYTES   (INVOCATIONS * 4)
+#define OUT_BYTES   (8192 * 4)
 #define SHORT       24              /* how many results the second pass has no room for */
 
 #define FUNCTIONS(X) \
@@ -128,12 +128,54 @@ static uint32_t shared_one(uint32_t id) { return shared_reference(id, 8); }
 static uint32_t shared_64(uint32_t id) { return shared_reference(id, 64); }
 static uint32_t shared_wide(uint32_t id) { return shared_reference(id, 1024); }
 
+#define input_at(n) ((uint32_t)(n) * 0x9E3779B9u + 12345)
+
+/* vectors.comp, one dword of the output: eight per invocation */
+static uint32_t float_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+
+static uint32_t vectors_reference(uint32_t at, uint32_t size)
+{
+    uint32_t id = at / 8, l = id % size, v[4], w[4], sum[4], pick[4], t[4];
+    const uint32_t add[4] = { id, id * 2, 5, id >> 1 }, k[4] = { 1, 10, 100, 1000 };
+    int greater = 0, below = 1;
+
+    for (int c = 0; c < 4; c++) {
+        v[c] = input_at((id & 63) * 4 + c);
+        w[c] = input_at(((id + 7) & 63) * 4 + 3 - c);
+        sum[c] = (v[c] + w[c] * 3) ^ add[c];
+        pick[c] = v[c] > w[c] ? w[c] : sum[c];
+        greater |= v[c] > w[c];
+        if (c < 2) below &= v[c] < w[c];
+        t[c] = sum[c];
+    }
+    float f[3], g[3];
+    for (int c = 0; c < 3; c++) f[c] = (float)(v[c] & 15), g[c] = (float)(w[c] & 15);
+    t[id & 3] = 99;
+    uint32_t next = id - l + (l + 1) % size, y = (1 + (id & 3) * v[1]) ^ pick[2];
+
+    switch (at % 8) {
+    case 0: case 1: case 2: return pick[at % 8];
+    case 3:
+        return float_bits((f[0] * g[0] + f[1] * g[1] + f[2] * g[2]) * 1000 + (f[1] * g[2] - f[2] * g[1]) * 100 +
+                             (f[2] * g[0] - f[0] * g[2]) * 10 + (f[0] * g[1] - f[1] * g[0]));
+    case 4: return input_at((next & 63) * 4) + input_at((next & 63) * 4 + 3);
+    case 5: return (uint32_t)greater + (below ? 2 : 0) + (uint32_t)(f[0] * 2 + 2) + t[0] + t[1] + t[2] + t[3] +
+                   t[(id + 1) & 3] * 7;
+    case 6: return (id & 3) * v[0] + y;
+    default: return v[id & 3] + w[id & 3] + k[(id >> 2) & 3];
+    }
+}
+
+static uint32_t vectors(uint32_t at) { return vectors_reference(at, 64); }
+static uint32_t vectors_wide(uint32_t at) { return vectors_reference(at, 1024); }
+
 static const struct { const char *name; uint32_t (*reference)(uint32_t); uint32_t groups[3], values; } tests[] = {
     { "arithmetic", arithmetic, { 128, 1, 1 }, 1024 }, { "collatz", collatz, { 128, 1, 1 }, 1024 },
     { "primes", primes, { 128, 1, 1 }, 1024 }, { "grid", grid, { 3, 2, 2 }, 540 },
     { "full", full, { 2, 1, 1 }, 1024 }, { "math", math, { 16, 1, 1 }, 1024 },
     { "collatz_wide", collatz, { 1, 1, 1 }, 1024 }, { "math_wide", math, { 1, 1, 1 }, 1024 },
     { "divide", divide, { 16, 1, 1 }, 1024 }, { "divide_wide", divide, { 1, 1, 1 }, 1024 },
+    { "vectors", vectors, { 16, 1, 1 }, 8192 }, { "vectors_wide", vectors_wide, { 1, 1, 1 }, 8192 },
     { "shared", shared_64, { 4, 1, 1 }, 256 }, { "shared_wide", shared_wide, { 1, 1, 1 }, 1024 } };
 
 static PFN_vkGetInstanceProcAddr get;
@@ -403,8 +445,8 @@ int main(int argc, char **argv)
             /* out of bounds writes are clamped to the last element */
             int wrong = 0, outside = out_data[0] != ~0u;
             for (uint32_t id = 0; id < room - (pass ? 1 : 0); id++) wrong += out_data[1 + id] != tests[t].reference(id);
-            for (uint32_t i = 1 + room; i < 1 + INVOCATIONS; i++) outside += out_data[i] != ~0u;
-            for (uint32_t i = 0; i < INVOCATIONS; i++) outside += neighbour_data[i] != 0x5A5A5A5Au;
+            for (uint32_t i = 1 + room; i < 1 + OUT_BYTES / 4; i++) outside += out_data[i] != ~0u;
+            for (uint32_t i = 0; i < OUT_BYTES / 4; i++) outside += neighbour_data[i] != 0x5A5A5A5Au;
             printf("%-12s %4u results, %d wrong, %d written out of bounds\n", tests[t].name, room, wrong, outside);
             failed += wrong || outside;
         }

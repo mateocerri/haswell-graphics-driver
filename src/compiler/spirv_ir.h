@@ -2,9 +2,9 @@
  *
  * Supported: workgroups of up to 1024 invocations; 32-bit int, uint, float and bool scalars; local
  * variables; storage buffers at bindings 0..63 of set 0 and push constants, whose
- * members are scalars or tightly packed scalar arrays; the invocation and workgroup ids;
+ * members are scalars or tightly packed scalar and vector arrays; the invocation and workgroup ids;
  * if/else, loops and break;
- * shared scalars and arrays, barriers and atomics. Anything else is reported as an error. */
+ * vectors, structs, shared variables, barriers and atomics. Anything else is reported as an error. */
 #ifndef HSW_SPIRV_IR_H
 #define HSW_SPIRV_IR_H
 

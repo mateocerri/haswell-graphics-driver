@@ -51,6 +51,10 @@ int main(void)
     expect("wait", o, 0x00000230, 0x32000000, 0x00001200, 0);
     eu_memory_fence(o, 39);
     expect("memory fence", o, 0x0A600231, 0x20000C20, 0x008D04E0, 0x0209C000);
+    eu_scratch_write(o, 8, 61, 0x7E);
+    expect("scratch write", o, 0x0A600031, 0x20000C20, 0x008D07A0, 0x040F007E);
+    eu_scratch_read(o, 8, 1, 0x82);
+    expect("scratch read", o, 0x0A600231, 0x20200C21, 0x008D0000, 0x021D0082);
     eu_load_shared_index(o);
     expect("shared memory slot", o, 0x00008201, 0x2E040128, 0x00000002, 0);
     eu_thread_end(o, 127);

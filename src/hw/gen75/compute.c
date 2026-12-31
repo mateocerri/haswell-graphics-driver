@@ -5,9 +5,9 @@
 
 #define BASE         0x00800000u
 #define SHADER_AREA  0x00000u       /* room for the largest kernel */
-#define DYNAMIC_AREA 0x40000u
-#define SURFACE_AREA 0x50000u
-#define OUTPUT_AREA  0x60000u       /* 1 KB aligned, as stateless access needs */
+#define DYNAMIC_AREA 0x80000u
+#define SURFACE_AREA 0x90000u
+#define OUTPUT_AREA  0xA0000u       /* 1 KB aligned, as stateless access needs */
 
 #define DESCRIPTOR   0x000u         /* offsets in the dynamic area */
 #define CURBE        0x400u
@@ -15,13 +15,18 @@
 
 #define OUTPUT_BYTES (IR_OUTPUT_DWORDS * 4)           /* one per invocation at most */
 #define INPUT_AREA   (OUTPUT_AREA + OUTPUT_BYTES)     /* 1 KB aligned too */
+#define SCRATCH_AREA ((INPUT_AREA + IR_INPUT_DWORDS * 4 + 0xFFFFu) & ~0xFFFFu)
+#define BO_BYTES     (SCRATCH_AREA + GEN75_SCRATCH_IDS * GEN75_SCRATCH_BYTES)
+#define SCRATCH_SIZE 5              /* per thread: 2 KB << this */
+
+C_ASSERT(2048u << SCRATCH_SIZE == GEN75_SCRATCH_BYTES);
 
 C_ASSERT(GEN75_KERNEL_DWORDS * 4 <= DYNAMIC_AREA - SHADER_AREA);
 
 int gen75_compute_init(gen75_compute *c, hsw_device *dev)
 {
     c->dev = dev;
-    if (hsw_bo_alloc(dev, &c->bo, BASE, INPUT_AREA + IR_INPUT_DWORDS * 4)) return 1;
+    if (hsw_bo_alloc(dev, &c->bo, BASE, BO_BYTES)) return 1;
     c->batch = VirtualAlloc(NULL, HSW_BATCH_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!c->batch) return 1;
     memset(c->bo.cpu, 0, (size_t)c->bo.size);
@@ -80,7 +85,7 @@ static UINT build_batch(gen75_compute *c, const UINT groups[3], UINT simd, UINT 
     EMIT(0x11000001, 0xB020, 0x020400A1);
     EMIT(0x11000001, 0xB024, 0x00000000);
     EMIT(0x11000001, 0x4040, 0x87FD007F);
-    EMIT(0x70000006, 0, 0x008B0044, 0, 0x000003B8, 0x80000000, 0, 0);   /* MEDIA_VFE_STATE */
+    EMIT(0x70000006, SCRATCH_AREA | SCRATCH_SIZE, 0x008B0044, 0, 0x000003B8, 0x80000000, 0, 0);   /* MEDIA_VFE_STATE */
     EMIT(0x70010002, 0, curbe_bytes, CURBE);                 /* MEDIA_CURBE_LOAD */
     EMIT(0x70020002, 0, 0x400, DESCRIPTOR);                  /* INTERFACE_DESCRIPTOR_LOAD */
     EMIT(0x71050009,                                         /* GPGPU_WALKER */
