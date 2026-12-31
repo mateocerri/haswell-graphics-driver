@@ -99,6 +99,13 @@ Intel divides by a constant with `mul(8) acc0 n m` then `mach(8) dst n m`
 accumulator). At SIMD16 it does the second half the same way, on `acc0`, with
 the mask off. We do not use it: see `PROBLEMS.md`.
 
+## Surface formats
+
+The format codes come from the Haswell manual, volume 2a; each one in use is
+checked by drawing into it and comparing the pixels. The text extracted from
+the manual shifts some codes by rows (`R8G8_UNORM` is 106h, not 10Dh). An sRGB target is written
+with linear colours and the hardware encodes them.
+
 ## Sampling textures
 
 - A SIMD8 `sample` takes a header, u and v. The header is the thread's g0 with

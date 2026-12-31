@@ -705,15 +705,23 @@ pub const MAX_ATTRIBUTES: usize = ir::MAX_LOCATIONS as usize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Rgba32Float = 0x000,
+    Rgba16Float = 0x084,
     Bgra8 = 0x0C0,
+    Bgra8Srgb = 0x0C1,
     Rgba8 = 0x0C7,
+    Rgba8Srgb = 0x0C8,
+    Rg8 = 0x106,
+    R8 = 0x140,
 }
 
 impl Format {
     pub fn bytes(self) -> u32 {
         match self {
             Format::Rgba32Float => 16,
-            Format::Bgra8 | Format::Rgba8 => 4,
+            Format::Rgba16Float => 8,
+            Format::Bgra8 | Format::Bgra8Srgb | Format::Rgba8 | Format::Rgba8Srgb => 4,
+            Format::Rg8 => 2,
+            Format::R8 => 1,
         }
     }
 }

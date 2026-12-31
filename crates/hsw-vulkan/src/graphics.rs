@@ -214,6 +214,11 @@ fn format(format: u32) -> Option<Format> {
         vk::FORMAT_R8G8B8A8_UNORM => Some(Format::Rgba8),
         vk::FORMAT_B8G8R8A8_UNORM => Some(Format::Bgra8),
         vk::FORMAT_R32G32B32A32_SFLOAT => Some(Format::Rgba32Float),
+        vk::FORMAT_R16G16B16A16_SFLOAT => Some(Format::Rgba16Float),
+        vk::FORMAT_R8G8B8A8_SRGB => Some(Format::Rgba8Srgb),
+        vk::FORMAT_B8G8R8A8_SRGB => Some(Format::Bgra8Srgb),
+        vk::FORMAT_R8G8_UNORM => Some(Format::Rg8),
+        vk::FORMAT_R8_UNORM => Some(Format::R8),
         _ => None,
     }
 }
@@ -1004,35 +1009,114 @@ pub(super) unsafe fn bytes(buffer: *const Buffer, offset: u64, length: u64) -> O
     inside.then(|| memory.bytes.as_ptr().add((b.offset + offset) as usize))
 }
 
-/// The colour a pixel of `format` holds.
+/// The colour a pixel of `format` holds. Missing channels read as 0, 0, 0, 1.
 pub(super) unsafe fn decode(format: Format, pixel: *const u8) -> [f32; 4] {
     let mut bytes = [0u8; 16];
     ptr::copy_nonoverlapping(pixel, bytes.as_mut_ptr(), format.bytes() as usize);
-    if format == Format::Rgba32Float {
-        let words = bytes.as_chunks::<4>().0;
-        return [0, 1, 2, 3].map(|c| f32::from_le_bytes(words[c]));
+    let unorm = |c: usize| f32::from(bytes[c]) / 255.0;
+    match format {
+        Format::Rgba32Float => {
+            let words = bytes.as_chunks::<4>().0;
+            [0, 1, 2, 3].map(|c| f32::from_le_bytes(words[c]))
+        }
+        Format::Rgba16Float => {
+            let halves = bytes.as_chunks::<2>().0;
+            [0, 1, 2, 3].map(|c| from_half(u16::from_le_bytes(halves[c])))
+        }
+        Format::Rgba8 => [0, 1, 2, 3].map(unorm),
+        Format::Bgra8 => [2, 1, 0, 3].map(unorm),
+        Format::Rgba8Srgb => [0, 1, 2, 3].map(|c| linear(c, unorm(c))),
+        Format::Bgra8Srgb => [0, 1, 2, 3].map(|c| linear(c, unorm([2, 1, 0, 3][c]))),
+        Format::Rg8 => [unorm(0), unorm(1), 0.0, 1.0],
+        Format::R8 => [unorm(0), 0.0, 0.0, 1.0],
     }
-    if format == Format::Bgra8 {
-        bytes.swap(0, 2);
-    }
-    [0, 1, 2, 3].map(|c| f32::from(bytes[c]) / 255.0)
 }
 
-/// A colour as a pixel of `format`.
+/// A colour as a pixel of `format`; the bytes past the pixel's size are not used.
 pub(super) fn pixel(format: Format, color: [f32; 4]) -> [u8; 16] {
     let mut out = [0; 16];
-    if format == Format::Rgba32Float {
-        for (to, c) in out.as_chunks_mut::<4>().0.iter_mut().zip(color) {
-            *to = c.to_le_bytes();
+    let unorm = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    match format {
+        Format::Rgba32Float => {
+            for (to, c) in out.as_chunks_mut::<4>().0.iter_mut().zip(color) {
+                *to = c.to_le_bytes();
+            }
         }
-        return out;
+        Format::Rgba16Float => {
+            for (to, c) in out.as_chunks_mut::<2>().0.iter_mut().zip(color) {
+                *to = half(c).to_le_bytes();
+            }
+        }
+        Format::Rgba8 | Format::Rg8 | Format::R8 => {
+            out[..4].copy_from_slice(&color.map(unorm));
+        }
+        Format::Bgra8 => {
+            out[..4].copy_from_slice(&[2, 1, 0, 3].map(|c| unorm(color[c])));
+        }
+        Format::Rgba8Srgb => {
+            out[..4].copy_from_slice(&[0, 1, 2, 3].map(|c| unorm(srgb(c, color[c]))));
+        }
+        Format::Bgra8Srgb => {
+            out[..4].copy_from_slice(&[2, 1, 0, 3].map(|c| unorm(srgb(c, color[c]))));
+        }
     }
-    let mut byte = color.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
-    if format == Format::Bgra8 {
-        byte.swap(0, 2);
-    }
-    out[..4].copy_from_slice(&byte);
     out
+}
+
+/// Channel `c` of a colour, as sRGB stores it: alpha stays linear.
+fn srgb(c: usize, value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    if c == 3 {
+        value
+    } else if value <= 0.003_130_8 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn linear(c: usize, stored: f32) -> f32 {
+    if c == 3 {
+        stored
+    } else if stored <= 0.040_45 {
+        stored / 12.92
+    } else {
+        ((stored + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn from_half(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
+    let (exponent, fraction) = (i32::from(bits >> 10 & 31), f32::from(bits & 0x3FF));
+    match exponent {
+        0 => sign * fraction * 2f32.powi(-24),
+        31 if fraction == 0.0 => sign * f32::INFINITY,
+        31 => f32::NAN,
+        _ => sign * (1024.0 + fraction) * 2f32.powi(exponent - 25),
+    }
+}
+
+/// The nearest half float, ties to even.
+fn half(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = (bits >> 16 & 0x8000) as u16;
+    let magnitude = bits & 0x7FFF_FFFF;
+    if magnitude > 0x7F80_0000 {
+        return sign | 0x7E00;
+    }
+    if magnitude >= 0x477F_F000 {
+        return sign | 0x7C00;
+    }
+    let exponent = magnitude >> 23;
+    // the half's bits, shifted up by what rounding will drop
+    let (kept, dropped) = if exponent >= 113 {
+        (magnitude - (112 << 23), 13)
+    } else {
+        let fraction = magnitude & 0x007F_FFFF | 0x0080_0000;
+        (fraction, (126 - exponent).min(31))
+    };
+    let tie = 1 << (dropped - 1);
+    sign | ((kept + tie - 1 + (kept >> dropped & 1)) >> dropped) as u16
 }
 
 /// Runs one command. The GPU is idle between them: draws are waited for, and the
@@ -1285,4 +1369,21 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn halves_go_there_and_back() {
+        for bits in 0..=u16::MAX {
+            let value = from_half(bits);
+            if !value.is_nan() {
+                assert_eq!(half(value), bits, "{value}");
+            }
+        }
+        assert_eq!(half(65520.0), 0x7C00);
+        assert_eq!(half(1.0 + 1.0 / 2048.0), 0x3C00);
+    }
 }

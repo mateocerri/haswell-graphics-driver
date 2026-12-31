@@ -75,7 +75,42 @@ const PLAIN: Variant = Variant {
     flat: false,
 };
 
-pub const VARIANTS: [Variant; 8] = [
+pub const VARIANTS: [Variant; 13] = [
+    Variant {
+        name: "srgb",
+        format: vk::FORMAT_R8G8B8A8_SRGB,
+        instances: 3,
+        indirect: true,
+        ..PLAIN
+    },
+    Variant {
+        name: "bgra-srgb",
+        format: vk::FORMAT_B8G8R8A8_SRGB,
+        instances: 3,
+        indirect: true,
+        ..PLAIN
+    },
+    Variant {
+        name: "half",
+        format: vk::FORMAT_R16G16B16A16_SFLOAT,
+        instances: 3,
+        indirect: true,
+        ..PLAIN
+    },
+    Variant {
+        name: "rg8",
+        format: vk::FORMAT_R8G8_UNORM,
+        instances: 3,
+        indirect: true,
+        ..PLAIN
+    },
+    Variant {
+        name: "r8",
+        format: vk::FORMAT_R8_UNORM,
+        instances: 3,
+        indirect: true,
+        ..PLAIN
+    },
     Variant {
         name: "flat",
         flat: true,
@@ -141,6 +176,53 @@ const SCISSOR: vk::Rect2D = vk::Rect2D {
     height: 90,
 };
 
+/// Whether pixel `i` of an image read back is not the colour wanted.
+fn differs(variant: Variant, image: &[u8], i: usize, mut want: [f32; 4]) -> bool {
+    if variant.format == vk::FORMAT_R16G16B16A16_SFLOAT {
+        let halves = image[8 * i..8 * i + 8].as_chunks::<2>().0;
+        // every value here is a normal positive half, or zero
+        let value = |bits: u16| match bits {
+            0 => 0.0,
+            _ => f32::from_bits((u32::from(bits) << 13) + (112 << 23)),
+        };
+        return halves
+            .iter()
+            .zip(want)
+            .any(|(&h, w)| (value(u16::from_le_bytes(h)) - w).abs() > 0.002);
+    }
+    let srgb = matches!(
+        variant.format,
+        vk::FORMAT_R8G8B8A8_SRGB | vk::FORMAT_B8G8R8A8_SRGB
+    );
+    if srgb {
+        for c in &mut want[..3] {
+            let v = c.clamp(0.0, 1.0);
+            *c = match v <= 0.003_130_8 {
+                true => v * 12.92,
+                false => 1.055 * v.powf(1.0 / 2.4) - 0.055,
+            };
+        }
+    }
+    let size = match variant.format {
+        vk::FORMAT_R8_UNORM => 1,
+        vk::FORMAT_R8G8_UNORM => 2,
+        _ => 4,
+    };
+    let mut got = [0; 4];
+    got[..size].copy_from_slice(&image[size * i..size * (i + 1)]);
+    if matches!(
+        variant.format,
+        vk::FORMAT_B8G8R8A8_UNORM | vk::FORMAT_B8G8R8A8_SRGB
+    ) {
+        got.swap(0, 2);
+    }
+    // each blend rounds, so those may be one further off
+    let slack = if variant.blend { 2.0 } else { 1.0 };
+    got[..size]
+        .iter()
+        .zip(want)
+        .any(|(&g, w)| (f32::from(g) - w * 255.0).abs() > slack)
+}
 /// What the pixel must be, drawing every triangle of every instance in turn.
 fn expected(variant: Variant, x: u32, y: u32) -> [f32; 4] {
     let s = SCISSOR;
@@ -222,7 +304,12 @@ fn expected(variant: Variant, x: u32, y: u32) -> [f32; 4] {
                 result[2] = pixel[2];
             }
             // the image holds bytes between one triangle and the next
-            pixel = result.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() / 255.0);
+            pixel = match variant.format {
+                vk::FORMAT_R16G16B16A16_SFLOAT
+                | vk::FORMAT_R8G8B8A8_SRGB
+                | vk::FORMAT_B8G8R8A8_SRGB => result,
+                _ => result.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() / 255.0),
+            };
         }
     }
     pixel
@@ -353,7 +440,8 @@ pub fn round(
     let colors = buffer_with(gpu, &colors)?;
     let places = buffer_with(gpu, &places)?;
     let indices = buffer_with(gpu, indices)?;
-    let readback = make_buffer(gpu, u64::from(SIZE * SIZE * 4))?;
+    // room for the widest pixel drawn, of eight bytes
+    let readback = make_buffer(gpu, u64::from(SIZE * SIZE * 8))?;
 
     let usage = vk::IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk::IMAGE_USAGE_TRANSFER_SRC_BIT;
     let (image, memory, view) = make_image(gpu, variant.format, usage)?;
@@ -868,23 +956,16 @@ pub fn round(
         (f.cmd_copy_image_to_buffer)(commands, image, 6, readback.buffer, 1, &copy);
     }
     check!((f.end_command_buffer)(commands));
-    mapped(readback.data, PIXELS).fill(0);
+    mapped(readback.data, 2 * PIXELS).fill(0);
     submit(gpu, queue, commands, vk::NULL_HANDLE)?;
 
-    let pixels = mapped(readback.data, PIXELS);
+    let words: &mut [u32] = mapped(readback.data, 2 * PIXELS);
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let wrong = (0..PIXELS)
         .step_by(step)
         .filter(|&i| {
-            let mut got = pixels[i].to_le_bytes();
-            if variant.format == vk::FORMAT_B8G8R8A8_UNORM {
-                got.swap(0, 2);
-            }
             let want = expected(variant, i as u32 % SIZE, i as u32 / SIZE);
-            // each blend rounds, so those may be one further off
-            let slack = if variant.blend { 2.0 } else { 1.0 };
-            got.iter()
-                .zip(want)
-                .any(|(&g, w)| (f32::from(g) - w * 255.0).abs() > slack)
+            differs(variant, &bytes, i, want)
         })
         .count();
 

@@ -120,3 +120,17 @@ sequence in our compiler was about 20% slower than the math unit on 64 chained
 unscheduled instructions cost more than one `math`. Only powers of two, which
 need a single shift or mask, avoid the math unit. Worth measuring again once the
 compiler schedules instructions.
+
+## The recycling check is noisy
+
+It measures the growth of the process over 2000 rounds. One run grew 768 KiB and
+failed; four others grew between -416 and 176 KiB. A real leak grows with the
+number of rounds in every run, so repeat before looking for one.
+
+## A whole region of GPU addresses is refused
+
+After a few thousand allocation rounds, `MapGpuVirtualAddress` failed for every
+address tried above about `0x77000000`, and allocation gave up after 16 tries,
+each only the allocation's size further on. A refused address now moves the next
+try 64 MiB on, so 40 tries cross the whole window. We do not know what holds the
+region.

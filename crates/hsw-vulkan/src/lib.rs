@@ -100,7 +100,9 @@ impl Gpu {
     /// Memory of its own for one allocation.
     fn allocate(&mut self, size: u64) -> Option<kmt::Buffer> {
         /// Refused addresses to step over before giving up.
-        const ATTEMPTS: u32 = 16;
+        const ATTEMPTS: u32 = 40;
+        /// Refusals come in whole regions, so a retry jumps well clear.
+        const STRIDE: u64 = 64 << 20;
         let size = size.next_multiple_of(PAGE_BYTES);
         let total: u64 = self.taken.iter().map(|r| r.end - r.start).sum();
         if total + size > HEAP_BYTES {
@@ -117,7 +119,10 @@ impl Gpu {
                     self.taken.insert(at, va..va + size);
                     return Some(buffer);
                 }
-                Err(error) => failure = Some(error),
+                Err(error) => {
+                    self.cursor = va + size.max(STRIDE);
+                    failure = Some(error);
+                }
             }
         }
         if let Some(error) = failure {
@@ -549,7 +554,12 @@ unsafe extern "system" fn get_format_properties(
         | vk::FORMAT_FEATURE_BLIT_DST_BIT;
     out.write(match format {
         vk::FORMAT_R8G8B8A8_UNORM | vk::FORMAT_R32G32B32A32_SFLOAT => [color, color, vertex],
-        vk::FORMAT_B8G8R8A8_UNORM => [color, color, 0],
+        vk::FORMAT_B8G8R8A8_UNORM
+        | vk::FORMAT_R8G8B8A8_SRGB
+        | vk::FORMAT_B8G8R8A8_SRGB
+        | vk::FORMAT_R16G16B16A16_SFLOAT
+        | vk::FORMAT_R8G8_UNORM
+        | vk::FORMAT_R8_UNORM => [color, color, 0],
         vk::FORMAT_R32_SFLOAT | vk::FORMAT_R32G32_SFLOAT | vk::FORMAT_R32G32B32_SFLOAT => {
             [0, 0, vertex]
         }
