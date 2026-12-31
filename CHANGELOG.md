@@ -28,6 +28,10 @@ Not released yet.
   pipelines, vertex buffers, draws and copies
 - `gl_VertexIndex` and `gl_InstanceIndex`
 - Uniform buffers and push constants in vertex and fragment shaders
+- Every Vulkan 1.0 core function exists: transfers, clears, blits, indirect draws
+  and dispatches, secondary command buffers, subpasses, events, semaphores and
+  the pipeline cache. Query pools and sampled images report that they are missing
+- Fixed: allocating could fail after many allocations and frees
 - Depth testing, blending, write masks, culling, index buffers and instancing,
   with their encodings captured from Intel's driver
 - Textures: nearest and linear sampling with wrapping, in the draw test

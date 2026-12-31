@@ -53,6 +53,10 @@ pub struct Variant {
     /// Indices of two or four bytes, or none.
     pub index_bytes: u32,
     pub instances: usize,
+    /// The draw's counts come from a buffer.
+    pub indirect: bool,
+    /// The draw is recorded in a secondary command buffer.
+    pub secondary: bool,
 }
 
 const PLAIN: Variant = Variant {
@@ -64,9 +68,25 @@ const PLAIN: Variant = Variant {
     cull: 0,
     index_bytes: 0,
     instances: 1,
+    indirect: false,
+    secondary: false,
 };
 
-pub const VARIANTS: [Variant; 5] = [
+pub const VARIANTS: [Variant; 7] = [
+    Variant {
+        name: "indirect",
+        index_bytes: 2,
+        instances: 3,
+        indirect: true,
+        ..PLAIN
+    },
+    Variant {
+        name: "secondary",
+        instances: 3,
+        indirect: true,
+        secondary: true,
+        ..PLAIN
+    },
     PLAIN,
     Variant {
         name: "scissored",
@@ -199,7 +219,7 @@ fn buffer_with(gpu: &Gpu, words: &[u32]) -> Result<Buffer, i32> {
 }
 
 /// An image of the target's size with memory of its own, and a view of it.
-fn make_image(gpu: &Gpu, format: u32, usage: u32) -> Result<(u64, u64, u64), i32> {
+pub fn make_image(gpu: &Gpu, format: u32, usage: u32) -> Result<(u64, u64, u64), i32> {
     let f = &gpu.f;
     let device = gpu.device;
     let image_info = vk::ImageCreateInfo {
@@ -715,11 +735,55 @@ pub fn round(
             depth: 1,
         },
     };
+    // the arguments an indirect draw reads, after a word it skips
+    let count = if variant.instances > 1 { 6 } else { 3 };
+    let instances = variant.instances as u32;
+    let arguments = match variant.index_bytes {
+        0 => vec![!0, count, instances, 1, 1],
+        _ => vec![!0, count, instances, 1, 1, 1],
+    };
+    let arguments = buffer_with(gpu, &arguments)?;
+
+    // the draw is recorded here, or in a buffer the primary one runs
+    let mut secondary: *mut c_void = null_mut();
+    if variant.secondary {
+        let secondary_info = vk::CommandBufferAllocateInfo {
+            level: 1,
+            ..commands_info
+        };
+        check!((f.allocate_command_buffers)(
+            device,
+            &secondary_info,
+            &mut secondary
+        ));
+        let inheritance = vk::CommandBufferInheritanceInfo {
+            s_type: 41,
+            next: null(),
+            render_pass: pass,
+            subpass: 0,
+            framebuffer: 0,
+            occlusion_query_enable: 0,
+            query_flags: 0,
+            pipeline_statistics: 0,
+        };
+        let begin = vk::CommandBufferBeginInfo {
+            // continues the render pass
+            flags: 2,
+            inheritance_info: std::ptr::from_ref(&inheritance).cast(),
+            ..begin
+        };
+        check!((f.begin_command_buffer)(secondary, &begin));
+    }
+    let drawing = if variant.secondary {
+        secondary
+    } else {
+        commands
+    };
     unsafe {
-        (f.cmd_begin_render_pass)(commands, &pass_begin, 0);
-        (f.cmd_bind_pipeline)(commands, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        (f.cmd_begin_render_pass)(commands, &pass_begin, u32::from(variant.secondary));
+        (f.cmd_bind_pipeline)(drawing, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         (f.cmd_bind_descriptor_sets)(
-            commands,
+            drawing,
             vk::PIPELINE_BIND_POINT_GRAPHICS,
             layout,
             0,
@@ -732,7 +796,7 @@ pub fn round(
         let clip = |pixels: f32| pixels / SIZE as f32 * 2.0;
         let pushed = [r, g, b, a, clip(PUSHED.0[0]), clip(PUSHED.0[1])];
         (f.cmd_push_constants)(
-            commands,
+            drawing,
             layout,
             vk::SHADER_STAGE_VERTEX_BIT | vk::SHADER_STAGE_FRAGMENT_BIT,
             0,
@@ -740,20 +804,33 @@ pub fn round(
             pushed.as_ptr().cast(),
         );
         if variant.dynamic {
-            (f.cmd_set_viewport)(commands, 0, 1, &viewport);
-            (f.cmd_set_scissor)(commands, 0, 1, &SCISSOR);
+            (f.cmd_set_viewport)(drawing, 0, 1, &viewport);
+            (f.cmd_set_scissor)(drawing, 0, 1, &SCISSOR);
         }
         let buffers = [positions.buffer, colors.buffer, places.buffer];
-        (f.cmd_bind_vertex_buffers)(commands, 0, 3, buffers.as_ptr(), [0u64, 4, 0].as_ptr());
+        (f.cmd_bind_vertex_buffers)(drawing, 0, 3, buffers.as_ptr(), [0u64, 4, 0].as_ptr());
         let instances = variant.instances as u32;
         let count = if instances > 1 { 6 } else { 3 };
-        match variant.index_bytes {
-            0 => (f.cmd_draw)(commands, count, instances, 1, 1),
-            bytes => {
+        match (variant.index_bytes, variant.indirect) {
+            (0, false) => (f.cmd_draw)(drawing, count, instances, 1, 1),
+            (0, true) => (f.cmd_draw_indirect)(drawing, arguments.buffer, 4, 1, 16),
+            (bytes, indirect) => {
                 let kind = u32::from(bytes == 4);
-                (f.cmd_bind_index_buffer)(commands, indices.buffer, 0, kind);
-                (f.cmd_draw_indexed)(commands, count, instances, 1, 1, 1);
+                (f.cmd_bind_index_buffer)(drawing, indices.buffer, 0, kind);
+                if indirect {
+                    (f.cmd_draw_indexed_indirect)(drawing, arguments.buffer, 4, 1, 20);
+                } else {
+                    (f.cmd_draw_indexed)(drawing, count, instances, 1, 1, 1);
+                }
             }
+        }
+    }
+    if variant.secondary {
+        check!((f.end_command_buffer)(secondary));
+    }
+    unsafe {
+        if variant.secondary {
+            (f.cmd_execute_commands)(commands, 1, &secondary);
         }
         (f.cmd_end_render_pass)(commands);
         (f.cmd_copy_image_to_buffer)(commands, image, 6, readback.buffer, 1, &copy);
@@ -781,6 +858,9 @@ pub fn round(
 
     unsafe {
         (f.free_command_buffers)(device, command_pool, 1, &commands);
+        if variant.secondary {
+            (f.free_command_buffers)(device, command_pool, 1, &secondary);
+        }
         (f.destroy_pipeline)(device, pipeline, null());
         for module in modules {
             (f.destroy_shader_module)(device, module, null());
@@ -799,7 +879,9 @@ pub fn round(
             (f.free_memory)(device, memory, null());
         }
     }
-    for buffer in [&positions, &colors, &places, &indices, &readback, &uniform] {
+    for buffer in [
+        &positions, &colors, &places, &indices, &readback, &uniform, &arguments,
+    ] {
         destroy_buffer(gpu, buffer);
     }
     Ok(wrong)

@@ -100,3 +100,13 @@ at vertex 1 and instance 1.
 
 Uniform buffers read in a pixel shader came back as zero for some pixels only:
 the channel mask in the message header. See HARDWARE_NOTES.
+
+## Freed addresses that could not be mapped
+
+After about a hundred allocations and frees in mixed sizes,
+`MapGpuVirtualAddress` refused (0xC0000001) a page that was free: every range
+over it had been released, and each release had reported success. Neither
+64 KiB alignment nor a synchronous destroy changed it. The cause is not known.
+The driver now uses its address window in turn, wrapping at the end, and steps
+over any address Windows refuses. The test makes 4000 random allocations and
+frees, then goes round the window several times.

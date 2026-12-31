@@ -15,6 +15,8 @@
 #![allow(linker_messages)]
 
 mod graphics;
+mod stubs;
+mod transfer;
 pub mod vk;
 
 use std::ffi::{CStr, c_char, c_void};
@@ -28,6 +30,8 @@ use hsw::gen75::compute::Compute;
 use hsw::gen75::render::{Draw, Pipeline3d};
 use hsw::ir::{self, Op, Program, Stage};
 use hsw::kmt;
+use stubs::*;
+use transfer::*;
 
 /// Where application memory is mapped: above the dispatch buffer, below the
 /// 2 GB that general state reaches.
@@ -51,6 +55,9 @@ struct Gpu {
     three_d: Option<Pipeline3d>,
     /// Address ranges taken by application memory, sorted.
     taken: Vec<std::ops::Range<u64>>,
+    /// Where to look for the next address. Windows does not always map an
+    /// address again soon after it was freed, so they are used in turn.
+    cursor: u64,
 }
 
 impl Gpu {
@@ -62,6 +69,7 @@ impl Gpu {
             compute,
             push,
             three_d: None,
+            cursor: first.end,
             taken: vec![first],
         })
     }
@@ -74,32 +82,45 @@ impl Gpu {
         three_d.draw(self.compute.device_mut(), draw)
     }
 
-    /// Memory of its own for one allocation, at the first gap it fits in.
+    /// The first gap of `size` bytes at or above `from`, and where it goes in
+    /// the sorted list.
+    fn gap(&self, from: u64, size: u64) -> Option<(u64, usize)> {
+        let mut va = from;
+        let mut at = self.taken.partition_point(|r| r.end <= from);
+        while at < self.taken.len() && va + size > self.taken[at].start {
+            va = self.taken[at].end;
+            at += 1;
+        }
+        (va + size <= MEMORY_VA.end).then_some((va, at))
+    }
+
+    /// Memory of its own for one allocation.
     fn allocate(&mut self, size: u64) -> Option<kmt::Buffer> {
+        /// Refused addresses to step over before giving up.
+        const ATTEMPTS: u32 = 16;
         let size = size.next_multiple_of(PAGE_BYTES);
         let total: u64 = self.taken.iter().map(|r| r.end - r.start).sum();
         if total + size > HEAP_BYTES {
             return None;
         }
-        let mut va = MEMORY_VA.start;
-        let mut at = 0;
-        while at < self.taken.len() && va + size > self.taken[at].start {
-            va = self.taken[at].end;
-            at += 1;
-        }
-        if va + size > MEMORY_VA.end {
-            return None;
-        }
-        match self.compute.alloc(va, size as usize) {
-            Ok(buffer) => {
-                self.taken.insert(at, va..va + size);
-                Some(buffer)
-            }
-            Err(error) => {
-                eprintln!("hsw-umd: {error}");
-                None
+        let mut failure = None;
+        for _ in 0..ATTEMPTS {
+            let (va, at) = self
+                .gap(self.cursor, size)
+                .or_else(|| self.gap(MEMORY_VA.start, size))?;
+            self.cursor = va + size;
+            match self.compute.alloc(va, size as usize) {
+                Ok(buffer) => {
+                    self.taken.insert(at, va..va + size);
+                    return Some(buffer);
+                }
+                Err(error) => failure = Some(error),
             }
         }
+        if let Some(error) = failure {
+            eprintln!("hsw-umd: {error}");
+        }
+        None
     }
 }
 /// Opened at the first use, closed with the last logical device, so that an
@@ -221,9 +242,13 @@ struct DescriptorPool {
     sets: Vec<Box<Set>>,
 }
 
+#[derive(Clone)]
 enum Command {
     Dispatch(Dispatch),
+    /// A dispatch whose group counts are read from a buffer when it runs.
+    DispatchIndirect(Dispatch, *const Buffer, u64),
     Graphics(graphics::Work),
+    Transfer(transfer::Transfer),
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +262,14 @@ struct Dispatch {
 pub struct Commands {
     pipeline: *const ComputePipeline,
     bound: graphics::Bound,
+    /// The render pass, its framebuffer and the subpass.
+    pass: (
+        *const graphics::RenderPass,
+        *const graphics::Framebuffer,
+        usize,
+    ),
+    /// A secondary buffer recorded to run inside a render pass.
+    continues_pass: bool,
     set: *const Set,
     push: [u32; PUSH_BYTES / 4],
     list: Vec<Command>,
@@ -248,6 +281,8 @@ impl Commands {
         Commands {
             pipeline: ptr::null(),
             bound: graphics::Bound::default(),
+            pass: (ptr::null(), ptr::null(), 0),
+            continues_pass: false,
             set: ptr::null(),
             push: [0; PUSH_BYTES / 4],
             list: Vec::new(),
@@ -957,9 +992,11 @@ unsafe extern "system" fn reset_command_pool(_: DeviceHandle, pool: u64, _: u32)
 
 unsafe extern "system" fn begin_command_buffer(
     commands: CommandsHandle,
-    _: *const vk::CommandBufferBeginInfo,
+    info: *const vk::CommandBufferBeginInfo,
 ) -> vk::Result {
     (*commands).object = Commands::new();
+    // VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT
+    (*commands).object.continues_pass = (*info).flags & 2 != 0;
     vk::SUCCESS
 }
 
@@ -1008,6 +1045,24 @@ unsafe extern "system" fn cmd_push_constants(
         c.status = vk::ERROR_FEATURE_NOT_PRESENT;
     } else {
         ptr::copy_nonoverlapping(values, c.push.as_mut_ptr().cast::<u8>().add(offset), size);
+    }
+}
+
+unsafe extern "system" fn cmd_dispatch_indirect(
+    commands: CommandsHandle,
+    buffer: u64,
+    offset: u64,
+) {
+    let before = (*commands).object.list.len();
+    cmd_dispatch(commands, 1, 1, 1);
+    let c = &mut (*commands).object;
+    if c.list.len() == before {
+        return;
+    }
+    if let Some(Command::Dispatch(dispatch)) = c.list.pop() {
+        let buffer = buffer as *const Buffer;
+        c.list
+            .push(Command::DispatchIndirect(dispatch, buffer, offset));
     }
 }
 
@@ -1131,6 +1186,26 @@ unsafe extern "system" fn queue_submit(
             for command in &(*commands.cast::<Dispatchable<Commands>>()).object.list {
                 let result = match command {
                     Command::Dispatch(dispatch) => run(&mut gpu, dispatch),
+                    Command::DispatchIndirect(dispatch, buffer, offset) => {
+                        let mut dispatch = *dispatch;
+                        match graphics::bytes(*buffer, *offset, 12) {
+                            Some(at) => {
+                                dispatch.groups = at.cast::<[u32; 3]>().read_unaligned();
+                                if dispatch.groups.contains(&0) {
+                                    vk::SUCCESS
+                                } else if dispatch.groups.iter().any(|&n| n > 0xFFFF) {
+                                    vk::ERROR_DEVICE_LOST
+                                } else {
+                                    run(&mut gpu, &dispatch)
+                                }
+                            }
+                            None => vk::ERROR_DEVICE_LOST,
+                        }
+                    }
+                    Command::Transfer(transfer) => match transfer::execute(transfer) {
+                        Some(()) => vk::SUCCESS,
+                        None => vk::ERROR_DEVICE_LOST,
+                    },
                     Command::Graphics(work) => match graphics::execute(&mut gpu, work) {
                         Some(()) => vk::SUCCESS,
                         None => vk::ERROR_DEVICE_LOST,
@@ -1276,6 +1351,58 @@ fn find(name: &[u8]) -> *const c_void {
         b"vkCmdBindDescriptorSets" => cmd_bind_descriptor_sets,
         b"vkCmdPushConstants" => cmd_push_constants,
         b"vkCmdDispatch" => cmd_dispatch,
+        b"vkCmdDispatchIndirect" => cmd_dispatch_indirect,
+        b"vkCmdDrawIndirect" => cmd_draw_indirect,
+        b"vkCmdDrawIndexedIndirect" => cmd_draw_indexed_indirect,
+        b"vkCmdNextSubpass" => cmd_next_subpass,
+        b"vkCmdExecuteCommands" => cmd_execute_commands,
+        b"vkCmdFillBuffer" => cmd_fill_buffer,
+        b"vkCmdUpdateBuffer" => cmd_update_buffer,
+        b"vkCmdCopyBufferToImage" => cmd_copy_buffer_to_image,
+        b"vkCmdCopyImage" => cmd_copy_image,
+        b"vkCmdBlitImage" => cmd_blit_image,
+        b"vkCmdClearColorImage" => cmd_clear_color_image,
+        b"vkCmdClearDepthStencilImage" => cmd_clear_depth_stencil_image,
+        b"vkCmdClearAttachments" => cmd_clear_attachments,
+        b"vkCmdResolveImage" => cmd_resolve_image,
+        b"vkCreateEvent" => create_event,
+        b"vkDestroyEvent" => destroy_event,
+        b"vkGetEventStatus" => get_event_status,
+        b"vkSetEvent" => set_event,
+        b"vkResetEvent" => reset_event,
+        b"vkCmdSetEvent" => cmd_set_event,
+        b"vkCmdResetEvent" => cmd_reset_event,
+        b"vkCmdWaitEvents" => cmd_wait_events,
+        b"vkCreateSemaphore" => create_semaphore,
+        b"vkDestroySemaphore" => destroy_nothing,
+        b"vkCreateSampler" => create_unused,
+        b"vkDestroySampler" => destroy_nothing,
+        b"vkCreateBufferView" => create_unused,
+        b"vkDestroyBufferView" => destroy_nothing,
+        b"vkCreatePipelineCache" => create_pipeline_cache,
+        b"vkDestroyPipelineCache" => destroy_nothing,
+        b"vkGetPipelineCacheData" => get_pipeline_cache_data,
+        b"vkMergePipelineCaches" => merge_pipeline_caches,
+        b"vkEnumerateInstanceLayerProperties" => enumerate_instance_layers,
+        b"vkEnumerateDeviceLayerProperties" => enumerate_device_layers,
+        b"vkGetDeviceMemoryCommitment" => get_memory_commitment,
+        b"vkGetImageSparseMemoryRequirements" => get_image_sparse_requirements,
+        b"vkQueueBindSparse" => queue_bind_sparse,
+        b"vkGetRenderAreaGranularity" => get_render_area_granularity,
+        b"vkCreateQueryPool" => create_query_pool,
+        b"vkDestroyQueryPool" => destroy_nothing,
+        b"vkGetQueryPoolResults" => get_query_results,
+        b"vkCmdBeginQuery" => cmd_query,
+        b"vkCmdResetQueryPool" => cmd_query,
+        b"vkCmdEndQuery" => cmd_end_query,
+        b"vkCmdWriteTimestamp" => cmd_write_timestamp,
+        b"vkCmdCopyQueryPoolResults" => cmd_copy_query_results,
+        b"vkCmdSetLineWidth" => cmd_set_line_width,
+        b"vkCmdSetDepthBias" => cmd_set_depth_bias,
+        b"vkCmdSetDepthBounds" => cmd_set_depth_bounds,
+        b"vkCmdSetStencilCompareMask" => cmd_set_stencil,
+        b"vkCmdSetStencilWriteMask" => cmd_set_stencil,
+        b"vkCmdSetStencilReference" => cmd_set_stencil,
         b"vkCreateImage" => create_image,
         b"vkDestroyImage" => destroy_image,
         b"vkGetImageMemoryRequirements" => get_image_memory_requirements,

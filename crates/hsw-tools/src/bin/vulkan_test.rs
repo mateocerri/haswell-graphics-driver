@@ -282,6 +282,19 @@ functions! {
     cmd_end_render_pass = c"vkCmdEndRenderPass" : PfnCmdEndRenderPass,
     cmd_bind_vertex_buffers = c"vkCmdBindVertexBuffers" : PfnCmdBindVertexBuffers,
     cmd_draw = c"vkCmdDraw" : PfnCmdDraw,
+    cmd_draw_indirect = c"vkCmdDrawIndirect" : PfnCmdDrawIndirect,
+    cmd_draw_indexed_indirect = c"vkCmdDrawIndexedIndirect" : PfnCmdDrawIndirect,
+    cmd_execute_commands = c"vkCmdExecuteCommands" : PfnCmdExecuteCommands,
+    cmd_fill_buffer = c"vkCmdFillBuffer" : PfnCmdFillBuffer,
+    cmd_update_buffer = c"vkCmdUpdateBuffer" : PfnCmdUpdateBuffer,
+    cmd_copy_buffer_to_image = c"vkCmdCopyBufferToImage" : PfnCmdCopyBufferToImage,
+    cmd_copy_image = c"vkCmdCopyImage" : PfnCmdCopyImage,
+    cmd_blit_image = c"vkCmdBlitImage" : PfnCmdBlitImage,
+    cmd_clear_color_image = c"vkCmdClearColorImage" : PfnCmdClearColorImage,
+    create_event = c"vkCreateEvent" : PfnCreateEvent,
+    destroy_event = c"vkDestroyEvent" : PfnDestroyEvent,
+    get_event_status = c"vkGetEventStatus" : PfnGetEventStatus,
+    cmd_set_event = c"vkCmdSetEvent" : PfnCmdSetEvent,
     destroy_descriptor_set_layout = c"vkDestroyDescriptorSetLayout" : PfnDestroyDescriptorSetLayout,
     cmd_draw_indexed = c"vkCmdDrawIndexed" : PfnCmdDrawIndexed,
     cmd_bind_index_buffer = c"vkCmdBindIndexBuffer" : PfnCmdBindIndexBuffer,
@@ -310,6 +323,8 @@ macro_rules! check {
 
 #[path = "../vulkan_graphics.rs"]
 mod graphics;
+#[path = "../vulkan_transfers.rs"]
+mod transfers;
 
 /// The mapping of a buffer this test made and uses alone.
 fn mapped<'a>(data: *mut u32, words: usize) -> &'a mut [u32] {
@@ -1898,6 +1913,9 @@ fn run(args: &[String]) -> Result<i32, i32> {
         println!("{:<12} {wrong} pixels wrong", variant.name);
         failed |= i32::from(wrong != 0);
     }
+
+    failed |= i32::from(transfers::run(&gpu, queue, command_pool)?);
+    failed |= i32::from(transfers::fragmentation(&gpu)?);
 
     failed |= match test_buffers(&gpu, queue, commands) {
         Ok(bad) => bad as i32,

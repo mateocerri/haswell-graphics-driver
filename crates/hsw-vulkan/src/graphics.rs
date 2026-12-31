@@ -17,16 +17,16 @@ pub(super) const VERTEX_BINDINGS: usize = 6;
 
 /// The colour format, or none for a D32 depth buffer, which the GPU tiles.
 pub(super) struct Image {
-    format: Option<Format>,
-    width: u32,
-    height: u32,
-    pitch: u32,
+    pub format: Option<Format>,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
     memory: *const Memory,
     offset: u64,
 }
 
 impl Image {
-    fn size(&self) -> u64 {
+    pub fn size(&self) -> u64 {
         // a tiled buffer holds whole tiles of 32 rows
         let rows = match self.format {
             Some(_) => self.height,
@@ -37,7 +37,7 @@ impl Image {
 
     /// Where its first pixel is, for the CPU; nothing if it has no memory or
     /// does not fit in it.
-    unsafe fn pixels(&self) -> Option<*mut u8> {
+    pub unsafe fn pixels(&self) -> Option<*mut u8> {
         let memory = self.memory.as_ref()?;
         (self.offset.checked_add(self.size())? <= memory.size)
             .then(|| memory.bytes.as_ptr().add(self.offset as usize))
@@ -63,22 +63,22 @@ pub(super) struct View {
     image: *const Image,
 }
 
-/// Where the attachments are among the framebuffer's, and which are cleared.
+/// Where each subpass's attachments are among the framebuffer's, and which of
+/// those are cleared.
 pub(super) struct RenderPass {
-    color: usize,
-    depth: Option<usize>,
-    clears: [bool; 2],
+    subpasses: Vec<(usize, Option<usize>)>,
+    clears: Vec<bool>,
 }
 
 pub(super) struct Framebuffer {
-    views: [*const View; 2],
+    views: Vec<*const View>,
 }
 
 /// The images a render pass draws into.
 #[derive(Clone, Copy)]
 pub(super) struct Attachments {
-    color: *const Image,
-    depth: *const Image,
+    pub color: *const Image,
+    pub depth: *const Image,
 }
 
 /// The vertex and pixel kernels for buffers at the places given.
@@ -146,7 +146,14 @@ impl Default for Bound {
     }
 }
 
+#[derive(Clone)]
 pub(super) enum Work {
+    /// A draw whose counts are read from a buffer when it runs.
+    DrawIndirect {
+        draw: Box<Work>,
+        buffer: *const Buffer,
+        offset: u64,
+    },
     Clear {
         image: *const Image,
         color: [f32; 4],
@@ -178,6 +185,25 @@ pub(super) enum Work {
         region: vk::BufferCopy,
     },
 }
+
+impl Work {
+    /// Sets where a draw recorded in a secondary command buffer goes.
+    fn draw_into(&mut self, attachments: Attachments) {
+        match self {
+            Work::Draw { bound, .. } => bound.attachments = attachments,
+            Work::DrawIndirect { draw, .. } => draw.draw_into(attachments),
+            _ => {}
+        }
+    }
+}
+
+/// All of any image.
+pub(super) const WHOLE: Scissor = Scissor {
+    x: 0,
+    y: 0,
+    width: !0,
+    height: !0,
+};
 
 /* ---- images ---- */
 
@@ -301,44 +327,37 @@ pub(super) unsafe extern "system" fn create_render_pass(
 ) -> vk::Result {
     let i = &*info;
     let attachments = slice(i.attachments, i.attachment_count);
-    let subpasses = slice(i.subpasses, i.subpass_count);
-    let [subpass] = subpasses else {
-        return vk::ERROR_FEATURE_NOT_PRESENT;
-    };
-    let colors = slice(subpass.color_attachments, subpass.color_attachment_count);
-    let depth = subpass.depth_stencil_attachment.as_ref();
-    // VK_ATTACHMENT_UNUSED
-    let depth = depth
-        .map(|d| d.attachment as usize)
-        .filter(|&d| d != !0u32 as usize);
-    if colors.len() != 1
-        || subpass.input_attachment_count != 0
-        || !subpass.resolve_attachments.is_null()
-        || attachments.len() != 1 + usize::from(depth.is_some())
-    {
-        return vk::ERROR_FEATURE_NOT_PRESENT;
-    }
-    let color = colors[0].attachment as usize;
-    let is_color = attachments
-        .get(color)
-        .is_some_and(|a| a.samples == 1 && format(a.format).is_some());
-    let is_depth = depth.is_none_or(|d| {
+    let is = |at: usize, wanted: fn(u32) -> bool| {
         attachments
-            .get(d)
-            .is_some_and(|a| a.samples == 1 && a.format == vk::FORMAT_D32_SFLOAT)
-    });
-    if !is_color || !is_depth {
-        return vk::ERROR_FEATURE_NOT_PRESENT;
+            .get(at)
+            .is_some_and(|a| a.samples == 1 && wanted(a.format))
+    };
+    let mut subpasses = Vec::new();
+    for subpass in slice(i.subpasses, i.subpass_count) {
+        let colors = slice(subpass.color_attachments, subpass.color_attachment_count);
+        if colors.len() != 1
+            || subpass.input_attachment_count != 0
+            || !subpass.resolve_attachments.is_null()
+        {
+            return vk::ERROR_FEATURE_NOT_PRESENT;
+        }
+        let depth = subpass.depth_stencil_attachment.as_ref();
+        // VK_ATTACHMENT_UNUSED
+        let depth = depth.map(|d| d.attachment).filter(|&d| d != !0);
+        let color = colors[0].attachment as usize;
+        let depth = depth.map(|d| d as usize);
+        if !is(color, |f| format(f).is_some())
+            || !depth.is_none_or(|d| is(d, |f| f == vk::FORMAT_D32_SFLOAT))
+        {
+            return vk::ERROR_FEATURE_NOT_PRESENT;
+        }
+        subpasses.push((color, depth));
     }
-    let mut clears = [false; 2];
-    for (clear, a) in clears.iter_mut().zip(attachments) {
-        *clear = a.load_op == vk::ATTACHMENT_LOAD_OP_CLEAR;
-    }
-    *out = handle(RenderPass {
-        color,
-        depth,
-        clears,
-    });
+    let clears = attachments
+        .iter()
+        .map(|a| a.load_op == vk::ATTACHMENT_LOAD_OP_CLEAR)
+        .collect();
+    *out = handle(RenderPass { subpasses, clears });
     vk::SUCCESS
 }
 pub(super) unsafe extern "system" fn destroy_render_pass(_: DeviceHandle, pass: u64, _: Allocator) {
@@ -353,13 +372,7 @@ pub(super) unsafe extern "system" fn create_framebuffer(
 ) -> vk::Result {
     let i = &*info;
     let given = slice(i.attachments, i.attachment_count);
-    let mut views = [ptr::null(); 2];
-    if given.len() > views.len() {
-        return vk::ERROR_FEATURE_NOT_PRESENT;
-    }
-    for (view, &from) in views.iter_mut().zip(given) {
-        *view = from as *const View;
-    }
+    let views = given.iter().map(|&v| v as *const View).collect();
     *out = handle(Framebuffer { views });
     vk::SUCCESS
 }
@@ -396,7 +409,7 @@ fn viewport(v: &vk::Viewport) -> Viewport {
     }
 }
 
-fn scissor(r: &vk::Rect2D) -> Scissor {
+pub(super) fn scissor(r: &vk::Rect2D) -> Scissor {
     let x = r.x.max(0) as u32;
     let y = r.y.max(0) as u32;
     Scissor {
@@ -613,6 +626,8 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
                 vk::DYNAMIC_STATE_VIEWPORT => dynamic[0] = true,
                 vk::DYNAMIC_STATE_SCISSOR => dynamic[1] = true,
                 vk::DYNAMIC_STATE_BLEND_CONSTANTS => dynamic[2] = true,
+                // line width, depth bias and bounds, stencil: nothing uses them
+                2 | 3 | 5..=8 => {}
                 _ => return Err("unsupported dynamic state".into()),
             }
         }
@@ -677,6 +692,23 @@ pub(super) unsafe extern "system" fn create_graphics_pipelines(
 
 /* ---- commands ---- */
 
+/// The images of one subpass.
+unsafe fn attachments_of(
+    pass: &RenderPass,
+    framebuffer: &Framebuffer,
+    subpass: usize,
+) -> Attachments {
+    let image = |at: usize| {
+        let view = framebuffer.views.get(at).and_then(|v| v.as_ref());
+        view.map_or(ptr::null(), |v| v.image)
+    };
+    let used = pass.subpasses.get(subpass);
+    Attachments {
+        color: used.map_or(ptr::null(), |s| image(s.0)),
+        depth: used.and_then(|s| s.1).map_or(ptr::null(), image),
+    }
+}
+
 pub(super) unsafe extern "system" fn cmd_begin_render_pass(
     commands: CommandsHandle,
     info: *const vk::RenderPassBeginInfo,
@@ -686,35 +718,74 @@ pub(super) unsafe extern "system" fn cmd_begin_render_pass(
     let i = &*info;
     let pass: &RenderPass = object(i.render_pass);
     let framebuffer: &Framebuffer = object(i.framebuffer);
-    let image = |at: usize| {
-        let view = framebuffer.views.get(at).and_then(|v| v.as_ref());
-        view.map_or(ptr::null(), |v| v.image)
-    };
-    c.bound.attachments = Attachments {
-        color: image(pass.color),
-        depth: pass.depth.map_or(ptr::null(), image),
-    };
-    let values = slice(i.clear_values, i.clear_value_count);
+    c.pass = (pass, framebuffer, 0);
+    c.bound.attachments = attachments_of(pass, framebuffer, 0);
     let area = scissor(&i.render_area);
-    let cleared = |at: usize| pass.clears[at].then(|| values.get(at)).flatten();
-    if let Some(value) = cleared(pass.color) {
-        c.list.push(Command::Graphics(Work::Clear {
-            image: c.bound.attachments.color,
-            color: value.map(f32::from_bits),
-            area,
-        }));
-    }
-    if let Some(value) = pass.depth.and_then(cleared) {
-        c.list.push(Command::Graphics(Work::ClearDepth {
-            image: c.bound.attachments.depth,
-            depth: f32::from_bits(value[0]),
-            area,
-        }));
+    // every clearing attachment is cleared now, whichever subpass uses it first
+    let values = slice(i.clear_values, i.clear_value_count);
+    for (at, value) in values.iter().enumerate() {
+        let view = framebuffer.views.get(at).and_then(|v| v.as_ref());
+        let (Some(view), Some(true)) = (view, pass.clears.get(at)) else {
+            continue;
+        };
+        let image = view.image;
+        let work = match (*image).format {
+            Some(_) => Work::Clear {
+                image,
+                color: value.map(f32::from_bits),
+                area,
+            },
+            None => Work::ClearDepth {
+                image,
+                depth: f32::from_bits(value[0]),
+                area,
+            },
+        };
+        c.list.push(Command::Graphics(work));
     }
 }
 
+pub(super) unsafe extern "system" fn cmd_next_subpass(commands: CommandsHandle, _: u32) {
+    let c = &mut (*commands).object;
+    let (pass, framebuffer, subpass) = c.pass;
+    let (Some(p), Some(f)) = (pass.as_ref(), framebuffer.as_ref()) else {
+        c.status = vk::ERROR_FEATURE_NOT_PRESENT;
+        return;
+    };
+    c.pass.2 = subpass + 1;
+    c.bound.attachments = attachments_of(p, f, subpass + 1);
+}
+
 pub(super) unsafe extern "system" fn cmd_end_render_pass(commands: CommandsHandle) {
-    (*commands).object.bound.attachments.color = ptr::null();
+    let c = &mut (*commands).object;
+    c.pass = (ptr::null(), ptr::null(), 0);
+    c.bound.attachments = Attachments {
+        color: ptr::null(),
+        depth: ptr::null(),
+    };
+}
+
+/// Secondary command buffers: their commands join the primary's, and their
+/// draws go into its attachments.
+pub(super) unsafe extern "system" fn cmd_execute_commands(
+    commands: CommandsHandle,
+    count: u32,
+    secondaries: *const CommandsHandle,
+) {
+    let c = &mut (*commands).object;
+    for &secondary in slice(secondaries, count) {
+        let s = &(*secondary).object;
+        if s.status != vk::SUCCESS {
+            c.status = s.status;
+        }
+        for command in &s.list {
+            let mut command = command.clone();
+            if let Command::Graphics(work) = &mut command {
+                work.draw_into(c.bound.attachments);
+            }
+            c.list.push(command);
+        }
+    }
 }
 pub(super) unsafe extern "system" fn cmd_bind_vertex_buffers(
     commands: CommandsHandle,
@@ -787,7 +858,8 @@ unsafe fn record_draw(
     if count == 0 || instances == 0 {
         return;
     }
-    let bound = !c.bound.pipeline.is_null() && !c.bound.attachments.color.is_null();
+    let target = !c.bound.attachments.color.is_null() || c.continues_pass;
+    let bound = !c.bound.pipeline.is_null() && target;
     if !bound || (indexed.is_some() && c.bound.indices.0.is_null()) {
         c.status = vk::ERROR_FEATURE_NOT_PRESENT;
     } else {
@@ -830,6 +902,52 @@ pub(super) unsafe extern "system" fn cmd_draw_indexed(
         Some(base_vertex),
     );
 }
+/// Records `count` draws whose arguments are `stride` bytes apart.
+unsafe fn record_indirect(
+    commands: CommandsHandle,
+    buffer: u64,
+    offset: u64,
+    count: u32,
+    stride: u32,
+    indexed: Option<i32>,
+) {
+    for n in 0..count {
+        let before = (*commands).object.list.len();
+        record_draw(commands, 1, 1, 0, 0, indexed);
+        let c = &mut (*commands).object;
+        if c.list.len() == before {
+            return;
+        }
+        if let Some(Command::Graphics(draw)) = c.list.pop() {
+            c.list.push(Command::Graphics(Work::DrawIndirect {
+                draw: Box::new(draw),
+                buffer: buffer as *const Buffer,
+                offset: offset + u64::from(n) * u64::from(stride),
+            }));
+        }
+    }
+}
+
+pub(super) unsafe extern "system" fn cmd_draw_indirect(
+    commands: CommandsHandle,
+    buffer: u64,
+    offset: u64,
+    count: u32,
+    stride: u32,
+) {
+    record_indirect(commands, buffer, offset, count, stride, None);
+}
+
+pub(super) unsafe extern "system" fn cmd_draw_indexed_indirect(
+    commands: CommandsHandle,
+    buffer: u64,
+    offset: u64,
+    count: u32,
+    stride: u32,
+) {
+    record_indirect(commands, buffer, offset, count, stride, Some(0));
+}
+
 pub(super) unsafe extern "system" fn cmd_copy_image_to_buffer(
     commands: CommandsHandle,
     image: u64,
@@ -868,7 +986,7 @@ pub(super) unsafe extern "system" fn cmd_copy_buffer(
 /* ---- execution ---- */
 
 /// The bytes of a buffer from `offset`, `length` of them, if it has them.
-unsafe fn bytes(buffer: *const Buffer, offset: u64, length: u64) -> Option<*mut u8> {
+pub(super) unsafe fn bytes(buffer: *const Buffer, offset: u64, length: u64) -> Option<*mut u8> {
     let b = buffer.as_ref()?;
     let memory = b.memory.as_ref()?;
     let end = offset.checked_add(length)?;
@@ -876,8 +994,22 @@ unsafe fn bytes(buffer: *const Buffer, offset: u64, length: u64) -> Option<*mut 
     inside.then(|| memory.bytes.as_ptr().add((b.offset + offset) as usize))
 }
 
+/// The colour a pixel of `format` holds.
+pub(super) unsafe fn decode(format: Format, pixel: *const u8) -> [f32; 4] {
+    let mut bytes = [0u8; 16];
+    ptr::copy_nonoverlapping(pixel, bytes.as_mut_ptr(), format.bytes() as usize);
+    if format == Format::Rgba32Float {
+        let words = bytes.as_chunks::<4>().0;
+        return [0, 1, 2, 3].map(|c| f32::from_le_bytes(words[c]));
+    }
+    if format == Format::Bgra8 {
+        bytes.swap(0, 2);
+    }
+    [0, 1, 2, 3].map(|c| f32::from(bytes[c]) / 255.0)
+}
+
 /// A colour as a pixel of `format`.
-fn pixel(format: Format, color: [f32; 4]) -> [u8; 16] {
+pub(super) fn pixel(format: Format, color: [f32; 4]) -> [u8; 16] {
     let mut out = [0; 16];
     if format == Format::Rgba32Float {
         for (to, c) in out.as_chunks_mut::<4>().0.iter_mut().zip(color) {
@@ -897,6 +1029,49 @@ fn pixel(format: Format, color: [f32; 4]) -> [u8; 16] {
 /// rest is done by the CPU.
 pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
     match *work {
+        Work::DrawIndirect {
+            ref draw,
+            buffer,
+            offset,
+        } => {
+            let mut draw = (**draw).clone();
+            let Work::Draw {
+                count,
+                instances,
+                first,
+                first_instance,
+                ref mut indexed,
+                ..
+            } = draw
+            else {
+                return None;
+            };
+            let words = 4 + usize::from(indexed.is_some());
+            let from = bytes(buffer, offset, 4 * words as u64)?;
+            let word = |at: usize| from.cast::<u32>().add(at).read_unaligned();
+            let read = [word(0), word(1), word(2), word(3)];
+            let last = match indexed {
+                Some(base_vertex) => {
+                    *base_vertex = read[3] as i32;
+                    word(4)
+                }
+                None => read[3],
+            };
+            let _ = (count, instances, first, first_instance);
+            if let Work::Draw {
+                count,
+                instances,
+                first,
+                first_instance,
+                ..
+            } = &mut draw
+            {
+                (*count, *instances, *first, *first_instance) = (read[0], read[1], read[2], last);
+            }
+            if read[0] != 0 && read[1] != 0 {
+                execute(gpu, &draw)?;
+            }
+        }
         Work::Clear { image, color, area } => {
             let image = image.as_ref()?;
             let pixels = image.pixels()?;

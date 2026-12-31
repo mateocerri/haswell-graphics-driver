@@ -1238,3 +1238,64 @@ pub type PfnCmdDrawIndexed = unsafe extern "system" fn(*mut c_void, u32, u32, u3
 pub type PfnCmdBindIndexBuffer = unsafe extern "system" fn(*mut c_void, u64, u64, u32);
 pub type PfnCmdSetBlendConstants = unsafe extern "system" fn(*mut c_void, *const [f32; 4]);
 pub type PfnDestroyDescriptorSetLayout = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+
+/// VkImageCopy and VkImageBlit: the subresources are the aspect, level, first
+/// layer and layer count.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageCopy {
+    pub source_layers: [u32; 4],
+    pub source: Offset3D,
+    pub target_layers: [u32; 4],
+    pub target: Offset3D,
+    pub extent: Extent3D,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageBlit {
+    pub source_layers: [u32; 4],
+    pub source: [Offset3D; 2],
+    pub target_layers: [u32; 4],
+    pub target: [Offset3D; 2],
+}
+
+const _: () = {
+    assert!(size_of::<ImageCopy>() == 68);
+    assert!(size_of::<ImageBlit>() == 80);
+};
+
+pub type PfnCmdDrawIndirect = unsafe extern "system" fn(*mut c_void, u64, u64, u32, u32);
+pub type PfnCmdDispatchIndirect = unsafe extern "system" fn(*mut c_void, u64, u64);
+pub type PfnCmdExecuteCommands = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+pub type PfnCmdFillBuffer = unsafe extern "system" fn(*mut c_void, u64, u64, u64, u32);
+pub type PfnCmdUpdateBuffer = unsafe extern "system" fn(*mut c_void, u64, u64, u64, *const u8);
+pub type PfnCmdCopyBufferToImage =
+    unsafe extern "system" fn(*mut c_void, u64, u64, u32, u32, *const BufferImageCopy);
+pub type PfnCmdCopyImage =
+    unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32, u32, *const ImageCopy);
+pub type PfnCmdBlitImage =
+    unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32, u32, *const ImageBlit, u32);
+pub type PfnCmdClearColorImage =
+    unsafe extern "system" fn(*mut c_void, u64, u32, *const [f32; 4], u32, *const c_void);
+pub type PfnCreateEvent =
+    unsafe extern "system" fn(*mut c_void, *const c_void, *const c_void, *mut u64) -> Result;
+pub type PfnDestroyEvent = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+pub type PfnGetEventStatus = unsafe extern "system" fn(*mut c_void, u64) -> Result;
+pub type PfnCmdSetEvent = unsafe extern "system" fn(*mut c_void, u64, u32);
+
+#[repr(C)]
+pub struct CommandBufferInheritanceInfo {
+    pub s_type: u32,
+    pub next: *const c_void,
+    pub render_pass: u64,
+    pub subpass: u32,
+    pub framebuffer: u64,
+    pub occlusion_query_enable: u32,
+    pub query_flags: u32,
+    pub pipeline_statistics: u32,
+}
+
+const _: () = {
+    assert!(size_of::<CommandBufferInheritanceInfo>() == 56);
+};
