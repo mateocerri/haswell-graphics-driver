@@ -5,6 +5,13 @@ layout(location = 0) out vec4 result;
 layout(set = 0, binding = 0) uniform sampler2D first;
 layout(set = 1, binding = 3) uniform sampler2D second;
 
+// BIAS, if defined, is added to the level of detail
+#ifdef BIAS
+#define SAMPLE(s, at) texture(s, at, BIAS)
+#else
+#define SAMPLE(s, at) texture(s, at)
+#endif
+
 void main() {
-    result = texture(first, uv) * 0.5 + texture(second, uv.yx) * 0.5;
+    result = SAMPLE(first, uv) * 0.5 + SAMPLE(second, uv.yx) * 0.5;
 }

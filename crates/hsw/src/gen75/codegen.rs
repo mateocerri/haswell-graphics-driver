@@ -423,6 +423,10 @@ impl Emitter<'_> {
     }
 }
 
+fn is_sample(i: &ir::Inst) -> bool {
+    matches!(i.op, Op::Sample | Op::SampleBias)
+}
+
 /// Checks block nesting and visibility, and finds for each value the last
 /// instruction that needs its register.
 fn analyse(p: &Program) -> Option<Vec<usize>> {
@@ -565,10 +569,12 @@ fn attempt(
         r.last = urb - 1;
     }
     let (w, exec) = (r.w, r.exec);
-    // a sample's message (header, u, v) and the four registers it returns
-    let samples = p.inst.iter().any(|i| i.op == Op::Sample);
+    // a sample's message (header, a bias if any, u, v) and the four registers
+    // it returns
+    let samples = p.inst.iter().any(is_sample);
+    let biased = p.inst.iter().any(|i| i.op == Op::SampleBias);
     let message = if samples {
-        r.last -= 7;
+        r.last -= 7 + u32::from(biased);
         r.last + 1
     } else {
         0
@@ -823,14 +829,18 @@ fn attempt(
                 };
                 e.code.push(eu::math(function, exec, 0, eu::F, dst, a, b));
             }
-            Op::Sample => {
+            Op::Sample | Op::SampleBias => {
                 let (unit, component) = (i.imm / 4, i.imm % 4);
                 // the four components of one sample follow each other, and
                 // one message brings them all
                 let asked = n > 0 && {
                     let last = p.inst[n - 1];
-                    last.op == Op::Sample && (last.a, last.b, last.imm / 4) == (i.a, i.b, unit)
+                    let bias = i.op == Op::Sample || last.c == i.c;
+                    last.op == i.op && (last.a, last.b, last.imm / 4) == (i.a, i.b, unit) && bias
                 };
+                // the registers before u and v, and in all
+                let first = 1 + u32::from(i.op == Op::SampleBias);
+                let length = first + 2;
                 if !asked {
                     // the thread's header, dword 3 pointing at this unit's
                     // sampler state
@@ -846,12 +856,18 @@ fn attempt(
                             Src::Imm(32 * unit),
                         ));
                     }
-                    e.op(eu::MOV, 0, message + 1, a, Src::None);
-                    e.op(eu::MOV, 0, message + 2, b, Src::None);
-                    e.code
-                        .push(eu::sample8_2d(message + 3, message, TEXTURE_ENTRY + unit));
+                    e.op(eu::MOV, 0, message + first, a, Src::None);
+                    e.op(eu::MOV, 0, message + first + 1, b, Src::None);
+                    let entry = TEXTURE_ENTRY + unit;
+                    let send = if i.op == Op::SampleBias {
+                        e.op(eu::MOV, 0, message + 1, c, Src::None);
+                        eu::sample_bias8_2d(message + length, message, entry)
+                    } else {
+                        eu::sample8_2d(message + length, message, entry)
+                    };
+                    e.code.push(send);
                 }
-                let from = Src::Grf(message + 3 + component);
+                let from = Src::Grf(message + length + component);
                 e.op(eu::MOV, 0, dst, from, Src::None);
             }
             Op::Load | Op::Write | Op::Atomic | Op::Cmpxchg => {
@@ -1043,10 +1059,10 @@ pub fn compile_limited(
     let foreign = p.inst.iter().any(|i| match p.stage {
         Stage::Compute => matches!(i.op, Op::Input | Op::Output),
         Stage::Fragment => matches!(i.op, Op::Id | Op::Barrier | Op::Fence),
-        Stage::Vertex => matches!(i.op, Op::Id | Op::Barrier | Op::Fence | Op::Sample),
+        Stage::Vertex => matches!(i.op, Op::Id | Op::Barrier | Op::Fence) || is_sample(i),
     });
     let textured = |i: &ir::Inst| {
-        i.op == Op::Sample && (p.stage != Stage::Fragment || i.imm / 4 >= ir::MAX_TEXTURES as u32)
+        is_sample(i) && (p.stage != Stage::Fragment || i.imm / 4 >= ir::MAX_TEXTURES as u32)
     };
     if p.inst.iter().any(textured) {
         return Err(Error::Invalid);

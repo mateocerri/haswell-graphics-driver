@@ -18,6 +18,7 @@
  *        capture.exe drawids            vertex and instance numbers, a per-instance input
  *        capture.exe drawsampler        drawtex with other filters and address modes
  *        capture.exe drawsampler2       drawtex sampling through two samplers
+ *        capture.exe drawbias           drawtex with a level-of-detail bias in the shader
  * The draw modes write each submission to its own captures\<mode>_<n>. */
 #include <windows.h>
 #include <stdio.h>
@@ -415,8 +416,10 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         "float4 ps(V v) : SV_Target\n"
         "{\n"
         "#ifdef TEXTURED\n"
-        "#ifdef TWO"
+        "#if defined(TWO)"
         "\n  return t.Sample(s, v.uv) * t.Sample(s1, v.uv) * v.color;\n"
+        "#elif defined(BIAS)\n"
+        "  return t.SampleBias(s, v.uv, v.color.x) * v.color;\n"
         "#else\n"
         "  return t.Sample(s, v.uv) * v.color;\n"
         "#endif\n"
@@ -430,7 +433,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         "     uint vertex : SV_VertexID, uint instance : SV_InstanceID)\n"
         "{ V v; v.position = float4(position + shift, 0.5, 1); v.color = color * (vertex + 1) * (instance + 1);\n"
         "  v.uv = uv; return v; }\n";
-    const D3D_SHADER_MACRO macros[] = { { "TEXTURED", "1" }, { state == 5 ? "TWO" : "ONE", "1" }, { NULL, NULL } };
+    const D3D_SHADER_MACRO macros[] = { { "TEXTURED", "1" }, { state == 5 ? "TWO" : state == 6 ? "BIAS" : "ONE", "1" }, { NULL, NULL } };
     ID3DBlob *vs, *ps, *rsb, *err = NULL;
     const char *vs_source = state == 3 ? ids_hlsl : hlsl;
     CHECK(D3DCompile(vs_source, strlen(vs_source), NULL, NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, &err));
@@ -625,7 +628,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
 int main(int argc, char **argv)
 {
     int is_compute = argc > 1 && !strcmp(argv[1], "compute");
-    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : 0;
+    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : argc > 1 && !strcmp(argv[1], "drawbias") ? 6 : 0;
     int is_draw = state || (argc > 1 && (!strcmp(argv[1], "draw") || !strcmp(argv[1], "drawtex")));
     if (is_draw) out_mode = argv[1];
     UINT64 bytes = argc > 1 && !is_compute && !is_draw ? strtoull(argv[1], NULL, 0) : 4096;

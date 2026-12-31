@@ -45,12 +45,25 @@ impl Translator<'_> {
         }
     }
 
-    /// `texture(sampler2D, vec2)`: [op, type, result, image, coordinate].
+    /// `texture(sampler2D, vec2)`: [op, type, result, image, coordinate], and
+    /// with a bias [.., operand mask, bias].
     fn sample(&mut self, w: &[u32]) -> Result {
-        // no bias or offset operands
-        if w.len() != 5 {
+        // a bias is the only image operand (mask 1) there may be
+        if w.len() != 5 && !(w.len() == 7 && w[5] == 1) {
             return unsupported("unsupported image operands", w[0] >> 16);
         }
+        let bias = match w.get(6) {
+            None => None,
+            Some(&id) => {
+                let Kind::Value(value) = &self.id(id)?.kind else {
+                    return unsupported("unsupported bias", id);
+                };
+                let &[value] = value.as_slice() else {
+                    return unsupported("unsupported bias", id);
+                };
+                Some(value)
+            }
+        };
         let Kind::Texture(unit) = self.id(w[3])?.kind else {
             return unsupported("unsupported sampled image", w[3]);
         };
@@ -61,7 +74,10 @@ impl Translator<'_> {
             return unsupported("unsupported texture coordinate", w[4]);
         };
         let r = (0..4)
-            .map(|c| self.emit(Op::Sample, u, v, 0, unit * 4 + c))
+            .map(|c| match bias {
+                None => self.emit(Op::Sample, u, v, 0, unit * 4 + c),
+                Some(bias) => self.emit(Op::SampleBias, u, v, bias, unit * 4 + c),
+            })
             .collect();
         self.define_value(w[2], r)
     }

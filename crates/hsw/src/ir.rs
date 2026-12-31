@@ -45,6 +45,9 @@ macro_rules! ops {
 }
 
 ops! {
+    /// As `Sample`, with c added to the level of detail. It comes first so that
+    /// the range random programs draw from stays as it was.
+    SampleBias,
     /// Graphics stages: component imm % 4 of the input at location imm / 4,
     /// interpolated for a fragment shader. It comes before `Id` so that the values stay one range.
     Input,
@@ -129,7 +132,7 @@ impl Op {
             Input | Id | Const | Else | Endif | Loop | Endloop | Barrier | Fence => 0,
             Floor | Trunc | Round | Fract | Sqrt | Rsq | Inv | Log2 | Exp2 | Sin | Cos | U2f
             | I2f | F2u | F2i | Load | Var | If | BreakIf | Output => 1,
-            Select | Cmpxchg => 3,
+            Select | Cmpxchg | SampleBias => 3,
             _ => 2,
         }
     }
@@ -436,7 +439,8 @@ impl Invocation {
                 Op::Cos => Some(from_float(x.cos())),
                 Op::Pow => Some(from_float(x.powf(y))),
                 Op::Load => Some(element(memory, shared, i.imm as usize, a).map_or(0, |e| *e)),
-                Op::Sample => Some(
+                // one level here, so a bias changes nothing
+                Op::Sample | Op::SampleBias => Some(
                     memory
                         .textures
                         .get(i.imm as usize / 4)

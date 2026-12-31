@@ -36,6 +36,7 @@ Not released yet.
   their index had changed
 - Mipmapped 2D textures: copies and blits to any level, views of a range of
   levels, and samplers with a mip filter, a bias and limits
+- `texture()` with a level-of-detail bias
 - `vkCmdClearColorImage` clears the levels it is given
 - Windows: `VK_KHR_surface`, `VK_KHR_win32_surface` and `VK_KHR_swapchain`,
   presenting through GDI

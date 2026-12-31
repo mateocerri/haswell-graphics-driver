@@ -24,6 +24,7 @@ struct Setup {
     min_lod: f32,
     max_lod: f32,
     bias: f32,
+    fragment: &'static str,
     want: [u32; 2],
 }
 
@@ -38,6 +39,7 @@ impl Setup {
         min_lod: 0.0,
         max_lod: 0.0,
         bias: 0.0,
+        fragment: "textured_frag",
         want: [0, 0],
     };
 
@@ -89,6 +91,24 @@ fn mip_setups() -> Vec<(String, Setup)> {
             Setup {
                 bias: 2.0,
                 want: [2, 2],
+                ..MIPPED
+            },
+        ),
+        // the shader adds 2 to the level of detail
+        (
+            "mip-shader",
+            Setup {
+                fragment: "textured_bias_frag",
+                want: [2, 2],
+                ..MIPPED
+            },
+        ),
+        (
+            "mip-biases",
+            Setup {
+                fragment: "textured_bias_frag",
+                bias: -1.0,
+                want: [1, 1],
                 ..MIPPED
             },
         ),
@@ -400,7 +420,7 @@ fn round(
     ));
     let modules = [
         create_module(gpu, &read_shader("textured_vert")?)?,
-        create_module(gpu, &read_shader("textured_frag")?)?,
+        create_module(gpu, &read_shader(setup.fragment)?)?,
     ];
     let stages: [vk::PipelineShaderStageCreateInfo; 2] =
         std::array::from_fn(|i| vk::PipelineShaderStageCreateInfo {

@@ -137,7 +137,8 @@ dword 0 declares (bit 16; bit 15 clear). Dword 5 holds the first level sampled
 level from the coordinates of each 2x2 quad, so a plain `sample` needs no
 derivatives from the shader, and it counts from the first level sampled, not from
 level 0. `SAMPLER_STATE`: bias in dword 0 bits 13:1 (s4.8), minimum and maximum
-level of detail in dword 1 bits 31:20 and 19:8 (u4.8). Layout and fields from the
+level of detail in dword 1 bits 31:20 and 19:8 (u4.8). A bias from the shader is
+message type 1 (`sample_b`, `capture.exe drawbias`): header, bias, u, v. Layout and fields from the
 PRM and Mesa; checked by `vulkan_test`.
 
 ## Single program flow

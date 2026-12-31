@@ -28,6 +28,7 @@ Invoke-Glslang 'triangle' 'triangle_frag' @() 'frag'
 Invoke-Glslang 'triangle_flat' 'triangle_flat' @() 'frag'
 Invoke-Glslang 'textured' 'textured_vert' @() 'vert'
 Invoke-Glslang 'textured' 'textured_frag' @() 'frag'
+Invoke-Glslang 'textured' 'textured_bias_frag' @('-DBIAS=2.0') 'frag'
 # the same shaders with workgroups large enough to need SIMD16
 foreach ($name in 'bits', 'functions', 'switch', 'matrices', 'calls', 'vectors', 'shared', 'atomics', 'divide', 'math', 'collatz', 'merged', 'constdiv') {
     Invoke-Glslang $name "${name}_wide" @('-DSIZE=1024')

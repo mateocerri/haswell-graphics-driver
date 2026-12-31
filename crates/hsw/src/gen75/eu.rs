@@ -200,6 +200,15 @@ pub fn sample8_2d(dst: u32, src: u32, entry: u32) -> Inst {
     ]
 }
 
+/// As `sample8_2d`, with a level-of-detail bias: the registers from `src` are
+/// the header, the bias, u and v.
+pub fn sample_bias8_2d(dst: u32, src: u32, entry: u32) -> Inst {
+    let mut o = sample8_2d(dst, src, entry);
+    // one register more, and message type 1
+    o[3] = 0x084A_1000 | entry;
+    o
+}
+
 /// Untyped write of one dword per channel, stateless. Payload: header, byte
 /// offsets, data, in registers from `src`.
 pub fn stateless_write(simd: u32, src: u32) -> Inst {
@@ -356,6 +365,10 @@ mod tests {
         assert_eq!(
             sample8_2d(13, 10, 4),
             [0x02600031, 0x21A00C21, 0x008D0140, 0x064A0004]
+        );
+        assert_eq!(
+            sample_bias8_2d(14, 10, 4),
+            [0x02600031, 0x21C00C21, 0x008D0140, 0x084A1004]
         );
         assert_eq!(
             alu_typed(
