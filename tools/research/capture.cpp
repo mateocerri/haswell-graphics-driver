@@ -8,7 +8,11 @@
  *        capture.exe compute mathwide   the same in a group large enough for 16
  *        capture.exe compute shared     groupshared memory, barriers and atomics
  *        capture.exe compute sharedwide the same in a group large enough for 16
- *        capture.exe compute spill      more live values than there are registers */
+ *        capture.exe compute spill      more live values than there are registers
+ *        capture.exe draw               a triangle: vertex shader, vertex buffer,
+ *                                       interpolated colour
+ *        capture.exe drawtex            the same, sampling a 4x4 texture
+ * The draw modes write each submission to its own captures\<mode>_<n>. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -159,6 +163,8 @@ static void report(int id, void *arg, NTSTATUS s)
 }
 
 static const char *out_dir = "captures\\bin";
+/* Set by the draw modes: each submission gets its own directory. */
+static const char *out_mode;
 
 static void save(const char *kind, UINT64 va, const void *p, SIZE_T n)
 {
@@ -187,7 +193,13 @@ static void before(int id, void *arg)
         D3DKMT_SUBMITCOMMAND *a = (D3DKMT_SUBMITCOMMAND *)arg;
         printf("-- before SubmitCommand commands=%llX\n", a->Commands);
         static int submits;
-        out_dir = submits++ ? "captures\\bin_later" : "captures\\bin";
+        static char numbered[64];
+        if (out_mode) {
+            snprintf(numbered, sizeof numbered, "captures\\%s_%d", out_mode, submits++);
+            out_dir = numbered;
+        } else {
+            out_dir = submits++ ? "captures\\bin_later" : "captures\\bin";
+        }
         save("batch", 0, (void *)a->Commands, a->CommandLength);
         for (int i = 0; i < 512; i++)
             if (allocs[i].cpu && allocs[i].va) save("alloc", allocs[i].va, allocs[i].cpu, allocs[i].bytes);
@@ -354,10 +366,185 @@ static int compute(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocato
     return 0;
 }
 
+/* Close the list, run it and wait; then open it again. */
+static int run_list(ID3D12CommandQueue *q, ID3D12CommandAllocator *ca, ID3D12GraphicsCommandList *cl,
+                    ID3D12Fence *f, const char *what)
+{
+    static UINT64 value;
+    CHECK(cl->Close());
+    printf("#### ExecuteCommandLists (%s)\n", what);
+    ID3D12CommandList *lists[] = { cl };
+    q->ExecuteCommandLists(1, lists);
+    CHECK(q->Signal(f, ++value));
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(f->SetEventOnCompletion(value, ev));
+    DWORD waited = WaitForSingleObject(ev, 5000);
+    CloseHandle(ev);
+    if (waited != WAIT_OBJECT_0) { printf("%s timed out\n", what); return 1; }
+    CHECK(ca->Reset());
+    CHECK(cl->Reset(ca, NULL));
+    return 0;
+}
+
+static void transition(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOURCE_STATES from,
+                       D3D12_RESOURCE_STATES to)
+{
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Transition.pResource = r;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = from;
+    b.Transition.StateAfter = to;
+    cl->ResourceBarrier(1, &b);
+}
+
+/* One triangle into a 64x64 image, through a vertex shader. */
+static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *ca,
+                ID3D12GraphicsCommandList *cl, ID3D12Fence *f, int textured)
+{
+    static const char hlsl[] =
+        "struct V { float4 position : SV_Position; float4 color : COLOR; float2 uv : TEXCOORD; };\n"
+        "V vs(float2 position : POSITION, float4 color : COLOR, float2 uv : TEXCOORD)\n"
+        "{ V v; v.position = float4(position, 0.5, 1); v.color = color; v.uv = uv; return v; }\n"
+        "Texture2D t : register(t0); SamplerState s : register(s0);\n"
+        "float4 ps(V v) : SV_Target\n"
+        "{\n"
+        "#ifdef TEXTURED\n"
+        "  return t.Sample(s, v.uv) * v.color;\n"
+        "#else\n"
+        "  return v.color;\n"
+        "#endif\n"
+        "}\n";
+    const D3D_SHADER_MACRO macros[] = { { "TEXTURED", "1" }, { NULL, NULL } };
+    ID3DBlob *vs, *ps, *rsb, *err = NULL;
+    CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, &err));
+    CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, textured ? macros : NULL, NULL, "ps", "ps_5_0", 0, 0, &ps, &err));
+
+    D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+    D3D12_ROOT_PARAMETER param = {};
+    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    param.DescriptorTable = { 1, &range };
+    param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_STATIC_SAMPLER_DESC sampler = {};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rsd = { textured ? 1u : 0u, &param, textured ? 1u : 0u, &sampler,
+                                      D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+    ID3D12RootSignature *rs;
+    CHECK(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &err));
+    CHECK(d->CreateRootSignature(0, rsb->GetBufferPointer(), rsb->GetBufferSize(), IID_PPV_ARGS(&rs)));
+
+    const D3D12_INPUT_ELEMENT_DESC layout[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    };
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+    pd.pRootSignature = rs;
+    pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+    pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask = 0xFFFFFFFF;
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.InputLayout = { layout, 3 };
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pd.SampleDesc.Count = 1;
+    ID3D12PipelineState *pso;
+    CHECK(d->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)));
+
+    D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
+    D3D12_RESOURCE_DESC image = { D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1,
+                                  DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                  D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET };
+    ID3D12Resource *target;
+    CHECK(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &image, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                     NULL, IID_PPV_ARGS(&target)));
+    D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1 };
+    ID3D12DescriptorHeap *rtvs, *srvs;
+    CHECK(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvs)));
+    d->CreateRenderTargetView(target, NULL, rtvs->GetCPUDescriptorHandleForHeapStart());
+
+    D3D12_RESOURCE_DESC small_image = image;
+    small_image.Width = 4;
+    small_image.Height = 4;
+    small_image.Flags = D3D12_RESOURCE_FLAG_NONE;
+    ID3D12Resource *texture = NULL;
+    void *mapped;
+    if (textured) {
+        CHECK(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &small_image,
+                                         D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&texture)));
+        ID3D12Resource *upload = buffer(d, D3D12_HEAP_TYPE_UPLOAD, 1024, D3D12_RESOURCE_STATE_GENERIC_READ);
+        CHECK(upload->Map(0, NULL, &mapped));
+        for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 4; x++)
+                ((UINT32 *)mapped)[y * 64 + x] = 0xFF000000u | (x * 80) | ((y * 80) << 8) | 0x400000u;
+        upload->Unmap(0, NULL);
+        D3D12_TEXTURE_COPY_LOCATION to = { texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+        D3D12_TEXTURE_COPY_LOCATION from = { upload, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+        from.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+        cl->CopyTextureRegion(&to, 0, 0, 0, &from, NULL);
+        transition(cl, texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (run_list(q, ca, cl, f, "texture upload")) return 1;
+
+        D3D12_DESCRIPTOR_HEAP_DESC sh = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
+        CHECK(d->CreateDescriptorHeap(&sh, IID_PPV_ARGS(&srvs)));
+        d->CreateShaderResourceView(texture, NULL, srvs->GetCPUDescriptorHandleForHeapStart());
+    }
+
+    /* position, colour, texture coordinate */
+    static const float vertices[3][8] = {
+        { -0.8f, -0.8f, 1, 0, 0, 1, 0, 1 },
+        { 0.0f, 0.8f, 0, 1, 0, 1, 0.5f, 0 },
+        { 0.8f, -0.8f, 0, 0, 1, 1, 1, 1 },
+    };
+    ID3D12Resource *vb = buffer(d, D3D12_HEAP_TYPE_UPLOAD, sizeof vertices, D3D12_RESOURCE_STATE_GENERIC_READ);
+    CHECK(vb->Map(0, NULL, &mapped));
+    memcpy(mapped, vertices, sizeof vertices);
+    vb->Unmap(0, NULL);
+    D3D12_VERTEX_BUFFER_VIEW view = { vb->GetGPUVirtualAddress(), sizeof vertices, sizeof vertices[0] };
+
+    D3D12_VIEWPORT viewport = { 0, 0, 64, 64, 0, 1 };
+    D3D12_RECT scissor = { 0, 0, 64, 64 };
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+    cl->SetGraphicsRootSignature(rs);
+    cl->SetPipelineState(pso);
+    if (textured) {
+        cl->SetDescriptorHeaps(1, &srvs);
+        cl->SetGraphicsRootDescriptorTable(0, srvs->GetGPUDescriptorHandleForHeapStart());
+    }
+    cl->RSSetViewports(1, &viewport);
+    cl->RSSetScissorRects(1, &scissor);
+    cl->OMSetRenderTargets(1, &rtv, FALSE, NULL);
+    cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cl->IASetVertexBuffers(0, 1, &view);
+    cl->DrawInstanced(3, 1, 0, 0);
+    if (run_list(q, ca, cl, f, "draw")) return 1;
+
+    transition(cl, target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    ID3D12Resource *down = buffer(d, D3D12_HEAP_TYPE_READBACK, 256 * 64, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION to = { down, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+    to.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 256 };
+    D3D12_TEXTURE_COPY_LOCATION from = { target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+    cl->CopyTextureRegion(&to, 0, 0, 0, &from, NULL);
+    if (run_list(q, ca, cl, f, "copy out")) return 1;
+    CHECK(down->Map(0, NULL, &mapped));
+    const UINT32 *p = (const UINT32 *)mapped;
+    printf("#### pixels: corner %08X, centre %08X\n", p[0], p[32 * 64 + 32]);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int is_compute = argc > 1 && !strcmp(argv[1], "compute");
-    UINT64 bytes = argc > 1 && !is_compute ? strtoull(argv[1], NULL, 0) : 4096;
+    int is_draw = argc > 1 && (!strcmp(argv[1], "draw") || !strcmp(argv[1], "drawtex"));
+    if (is_draw) out_mode = argv[1];
+    UINT64 bytes = argc > 1 && !is_compute && !is_draw ? strtoull(argv[1], NULL, 0) : 4096;
     InitializeCriticalSection(&cs);
     KMTFN hooks[H_COUNT] = { hook<0>, hook<1>, hook<2>, hook<3>, hook<4>, hook<5>, hook<6>, hook<7>, hook<8>, hook<9> };
     for (int i = 0; i < H_COUNT; i++)
@@ -374,6 +561,7 @@ int main(int argc, char **argv)
     CHECK(d->CreateCommandList(0, qd.Type, ca, NULL, IID_PPV_ARGS(&cl)));
     CHECK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)));
 
+    if (is_draw) return draw(d, q, ca, cl, f, !strcmp(argv[1], "drawtex"));
     if (is_compute) return compute(d, q, ca, cl, f, argc > 2 && !strcmp(argv[2], "branch"),
                                   argc > 2 && !strcmp(argv[2], "group"),
                                   argc > 2 && !strcmp(argv[2], "math") ? 8 :

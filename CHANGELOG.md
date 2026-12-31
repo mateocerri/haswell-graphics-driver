@@ -26,6 +26,7 @@ Not released yet.
 ### Hardware
 - Own command submission through D3DKMT
 - Flat triangles with our own pipeline state
+- Our own vertex shader, with colours interpolated across the triangle
 
 ### Project
 - Roadmap with progress tracking, git hooks, CI and draft releases

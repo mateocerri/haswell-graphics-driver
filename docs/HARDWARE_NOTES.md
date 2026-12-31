@@ -40,6 +40,21 @@ under Intel's driver and dumps what reaches the kernel into `captures\bin`. To
 learn a feature, write a mode whose HLSL needs it, then read the batch and the
 kernel.
 
+## Vertex and pixel shaders
+
+Learned from `capture.exe draw`, and reproduced by `draw.exe color`.
+
+- A vertex thread takes two vertices. `g0` is the header with the entry handles;
+  each following register holds one attribute as two vec4s, one per vertex.
+- It ends by writing the vertex entry: the header with `0xFF00` or'ed into dword
+  5, a zero vertex header, the position, then the attributes. Intel repeats the
+  position as the first attribute and marks it as not interpolated.
+- The pixel thread gets the barycentric coordinates in `g2` and `g3`, and from
+  `g4` on two registers of plane equations for each attribute. `pln` evaluates one
+  component.
+- With positions in clip space, the clipper and the viewport transform of the
+  setup stage must be on.
+
 ## What Intel's compiler does that ours does not
 
 The same two shaders, written in HLSL for Intel's Direct3D 12 driver and in GLSL

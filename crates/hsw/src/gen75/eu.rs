@@ -25,6 +25,8 @@ pub const SHR: u32 = 0x08;
 pub const SHL: u32 = 0x09;
 pub const CMP: u32 = 0x10;
 pub const MATH: u32 = 0x38;
+/// Plane evaluation: interpolates one attribute component.
+pub const PLN: u32 = 0x5A;
 pub const ADD: u32 = 0x40;
 pub const MUL: u32 = 0x41;
 pub const FRC: u32 = 0x43;
@@ -158,6 +160,28 @@ fn message(dw0: u32, src: u32, descriptor: u32) -> Inst {
 /// thread.
 pub fn rt_write8_eot() -> Inst {
     message(0x0560_0032, 124, 0x8803_1401)
+}
+
+/// The vertex shader's last instruction: writes the vertex entries from the
+/// header at `src` and the `registers - 1` registers after it, for two vertices,
+/// and ends the thread.
+pub fn urb_write_eot(src: u32, registers: u32) -> Inst {
+    message(0x0660_0031, src, 0x8008_4000 | (registers << 25))
+}
+
+/// `pln(8) g<dst> g<plane>.<dword> g<barycentric>`: an attribute component at
+/// each pixel. Intel's kernels hold this compacted; this is the full form of the
+/// same two-source layout.
+pub fn pln(dst: u32, plane: u32, dword: u32, barycentric: u32) -> Inst {
+    alu_typed(
+        PLN,
+        SIMD8,
+        0,
+        (F, F),
+        (dst, 0),
+        Src::Scalar(plane, dword),
+        Src::Grf(barycentric),
+    )
 }
 
 /// Untyped write of one dword per channel, stateless. Payload: header, byte
@@ -305,6 +329,22 @@ mod tests {
 
     #[test]
     fn captured_encodings() {
+        // the vertex kernel Intel emitted for a pass-through shader
+        assert_eq!(
+            alu(
+                OR,
+                SIMD1,
+                ALL_CHANNELS,
+                (122, 5),
+                Src::Scalar(122, 5),
+                Src::Imm(0xFF00)
+            ),
+            [0x00000206, 0x2F540C21, 0x00000F54, 0x0000FF00]
+        );
+        assert_eq!(
+            urb_write_eot(122, 6),
+            [0x06600031, 0x20000C20, 0x008D0F40, 0x8C084000]
+        );
         assert_eq!(
             alu(
                 AND,

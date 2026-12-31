@@ -29,6 +29,7 @@ pwsh -File tools\run-safe.ps1 target\release\spirv_test.exe --submit
 | `math_test.exe --submit` | float precision | maths |
 | `compute_test.exe 8192 --submit` | a large dispatch | compute |
 | `draw.exe triangle --submit` | pixel-exact coverage | renderer |
+| `draw.exe color --submit` | a vertex shader and interpolated colours | renderer |
 
 The programs are in `target\release\`. `tools\build-loader.cmd` builds the Khronos
 loader once.

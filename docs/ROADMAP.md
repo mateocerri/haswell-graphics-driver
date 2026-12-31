@@ -248,6 +248,22 @@ algorithms.
 
 ---
 
+## Showcase scenes
+
+One scene per major version, showing what it added. Each runs from the same
+source on our driver and on Intel's, and compares the picture and the frame time.
+Intel has OpenGL 4.3 and Direct3D 12 here but no Vulkan, so our Vulkan scenes are
+compared with the same algorithm on those.
+
+- [ ] M: scene runner that saves the picture, the difference from Intel's and the frame times
+- [ ] S: compute only (usable today): an image computed by a shader
+- [ ] M: OpenGL 3.3: textured, lit, instanced objects with depth
+- [ ] M: OpenGL 4.3: particles simulated in compute and drawn from the same buffer
+- [ ] M: OpenGL 4.6: many objects drawn with indirect multi-draw
+- [ ] M: Vulkan 1.2 and DirectX 12: the same scene recorded from several threads
+
+---
+
 ## Across all phases
 
 - [ ] Every GPU feature has a test that compares against a CPU result

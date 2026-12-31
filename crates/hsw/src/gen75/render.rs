@@ -31,6 +31,18 @@ const COLOR_CALC: u32 = 0x140;
 
 const SURFACE_STATE: u32 = 0x40; // offset in the surface area
 const VERTEX_BYTES: u32 = 32;
+/// The vertex kernel, after the pixel kernel in the shader area.
+const VERTEX_KERNEL: u32 = 0x200;
+/// SURFACE_STATE dword 0: a linear 2D image of four 32-bit integers or floats.
+const UINT_SURFACE: u32 = 0x2009_0000;
+const FLOAT_SURFACE: u32 = 0x2001_0000;
+
+/// A vertex for `draw_colored`: a position in pixels and a colour.
+#[derive(Clone, Copy, Debug)]
+pub struct Vertex {
+    pub position: [f32; 2],
+    pub color: [f32; 4],
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Topology {
@@ -52,7 +64,7 @@ pub struct Renderer<'a> {
 fn state(width: u32, height: u32) -> Vec<(u32, Vec<u32>)> {
     let binding_table = vec![0, SURFACE_STATE]; // the shader writes entry 1
     let surface = vec![
-        0x2009_0000, // 2D, R32G32B32A32_UINT, linear
+        UINT_SURFACE,
         BASE + IMAGE_AREA,
         ((height - 1) << 16) | (width - 1),
         width * 16 - 1, // pitch
@@ -105,9 +117,46 @@ fn shader(color: [u32; 4]) -> Vec<u32> {
     code
 }
 
+/// Passes position and colour through. Vertex threads take two vertices at a
+/// time: every register holds a vec4 of each.
+fn vertex_shader() -> Vec<u32> {
+    let all = |dst: u32, src: Src| eu::alu(eu::MOV, eu::SIMD8, 0, (dst, 0), src, Src::None);
+    let code = [
+        all(122, Src::Grf(0)), // message header: the entry handles
+        all(123, Src::Imm(0)), // vertex header
+        all(124, Src::Grf(1)), // position
+        all(125, Src::Grf(1)), // and again, as the first attribute
+        all(126, Src::Grf(2)), // colour
+        all(127, Src::Grf(3)), // texture coordinate
+        // enable every channel of the write
+        eu::alu(
+            eu::OR,
+            eu::SIMD1,
+            eu::ALL_CHANNELS,
+            (122, 5),
+            Src::Scalar(122, 5),
+            Src::Imm(0xFF00),
+        ),
+        eu::urb_write_eot(122, 6),
+    ];
+    code.concat()
+}
+
+/// Interpolates the colour, the second attribute, and writes it.
+fn interpolating_shader() -> Vec<u32> {
+    let code = [
+        eu::pln(124, 6, 0, 2),
+        eu::pln(125, 6, 4, 2),
+        eu::pln(126, 7, 0, 2),
+        eu::pln(127, 7, 4, 2),
+        eu::rt_write8_eot(),
+    ];
+    code.concat()
+}
+
 /// The batch that draws `count` vertices and makes the image visible to the
 /// CPU. Ends with MI_BATCH_BUFFER_END.
-fn build_batch(topology: Topology, count: u32) -> Vec<u32> {
+fn build_batch(topology: Topology, count: u32, vertex_stage: bool) -> Vec<u32> {
     let mut p = Vec::new();
     common::preamble(
         &mut p,
@@ -122,7 +171,12 @@ fn build_batch(topology: Topology, count: u32) -> Vec<u32> {
 
     // Unused vertex, hull, tessellation, domain and geometry stages.
     emit(&[0x680B_0000]);
-    emit(&[0x7810_0004, 0, 0, 0, 0x800, 0]); // VS
+    if vertex_stage {
+        // one GRF of header, two pairs of attributes from the entry
+        emit(&[0x7810_0004, VERTEX_KERNEL, 0, 0, 0x0010_1000, 0x8B80_0401]); // VS
+    } else {
+        emit(&[0x7810_0004, 0, 0, 0, 0x800, 0]); // VS off
+    }
     emit(&[0x7815_0005, 0, 0, 5, 0, 0, 0]); // CONSTANT_VS
     emit(&[0x781B_0005, 0, 0, 0, 0, 0, 0]); // HS
     emit(&[0x7819_0005, 0, 0, 5, 0, 0, 0]); // CONSTANT_HS
@@ -144,8 +198,14 @@ fn build_batch(topology: Topology, count: u32) -> Vec<u32> {
     emit(&[0x7806_0001, 0x0A00_0000, 0]); // no stencil buffer
     emit(&[0x7807_0001, 0x0A00_0000, 0]); // no hierarchical depth
     emit(&[0x7825_0000, DEPTH_STENCIL | 1]);
-    emit(&[0x7812_0002, 0x0015_0000, 0x4000_0201, 0x0003_FFE0]); // CLIP
-    emit(&[0x7813_0005, 0x0000_0001, 0x2002_0000, 0x0200_4808, 0, 0, 0]); // SF
+    if vertex_stage {
+        // positions leave the vertex shader in clip space: clip and transform
+        emit(&[0x7812_0002, 0x0005_0400, 0xDC00_0001, 0x0003_FFE0]); // CLIP
+        emit(&[0x7813_0005, 0x0000_0402, 0x2002_0800, 0x0200_4808, 0, 0, 0]); // SF
+    } else {
+        emit(&[0x7812_0002, 0x0015_0000, 0x4000_0201, 0x0003_FFE0]); // CLIP
+        emit(&[0x7813_0005, 0x0000_0001, 0x2002_0000, 0x0200_4808, 0, 0, 0]); // SF
+    }
     emit(&[
         0x781F_000C,
         0x0080_0810,
@@ -158,7 +218,7 @@ fn build_batch(topology: Topology, count: u32) -> Vec<u32> {
         0x000D_000C,
         0x000F_000E,
         0,
-        0,
+        u32::from(vertex_stage), // the first attribute is not interpolated
         0,
         0,
     ]); // SBE
@@ -166,10 +226,16 @@ fn build_batch(topology: Topology, count: u32) -> Vec<u32> {
     emit(&[0x7824_0000, BLEND | 1]);
     emit(&[0x780E_0000, COLOR_CALC | 1]);
     emit(&[0x7818_0000, 1]); // SAMPLE_MASK
-    emit(&[0x7830_0000, 0x680]); // URB allocations
-    emit(&[0x7831_0000, 0]);
-    emit(&[0x7832_0000, 0]);
-    emit(&[0x7833_0000, 0]);
+    // URB allocations; vertex shader entries are 128 bytes
+    let (vertex, others) = if vertex_stage {
+        (0x0601_0680, 0x4000_0000)
+    } else {
+        (0x680, 0)
+    };
+    emit(&[0x7830_0000, vertex]);
+    emit(&[0x7831_0000, others]);
+    emit(&[0x7832_0000, others]);
+    emit(&[0x7833_0000, others]);
     emit(&[0x7814_0001, 0x2000_0A80, 0]); // WM
     emit(&[
         0x7820_0006,
@@ -183,17 +249,30 @@ fn build_batch(topology: Topology, count: u32) -> Vec<u32> {
     ]); // PS, SIMD8 only
     emit(&[0x7817_0005, 0, 0, 5, 0, 0, 0]); // CONSTANT_PS
     emit(&[0x790D_0002, 0, 0x8888_8888, 0x8888_8888]); // MULTISAMPLE: 1x
-    emit(&[
-        0x7809_0007,
-        0x0200_0000,
-        0x2222_0000,
-        0x0200_0000,
-        0x1111_0000,
-        0x0200_0000,
-        0x1111_0000,
-        0x0200_0010,
-        0x1111_0000,
-    ]); // VERTEX_ELEMENTS
+    if vertex_stage {
+        // position (x, y, 0, 1), colour, texture coordinate
+        emit(&[
+            0x7809_0005,
+            0x0285_0000,
+            0x1123_0000,
+            0x0200_0008,
+            0x1111_0000,
+            0x0285_0018,
+            0x1123_0000,
+        ]); // VERTEX_ELEMENTS
+    } else {
+        emit(&[
+            0x7809_0007,
+            0x0200_0000,
+            0x2222_0000,
+            0x0200_0000,
+            0x1111_0000,
+            0x0200_0000,
+            0x1111_0000,
+            0x0200_0010,
+            0x1111_0000,
+        ]); // VERTEX_ELEMENTS
+    }
     emit(&[0x1100_0001, 0x7008, 0x0280_0000]);
     emit(&[0x782A_0000, SURFACE_AREA]); // BINDING_TABLE_PS
     emit(&[
@@ -254,6 +333,7 @@ impl<'a> Renderer<'a> {
 
         // SIMD8 pixel shader
         self.bo.write(SHADER_AREA as usize, &shader(color));
+        self.set_surface(UINT_SURFACE);
 
         for i in 0..count as usize {
             let one = [xy[i * 2], xy[i * 2 + 1], 1.0, 1.0].map(f32::to_bits);
@@ -261,7 +341,46 @@ impl<'a> Renderer<'a> {
             self.bo.write(offset, &one);
         }
 
-        let batch = build_batch(topology, count);
+        let batch = build_batch(topology, count, false);
+        self.dev.submit(&batch)
+    }
+
+    fn set_surface(&mut self, format: u32) {
+        self.bo
+            .write((SURFACE_AREA + SURFACE_STATE) as usize, &[format]);
+    }
+
+    /// Draws triangles through a vertex shader into the image as floats, with
+    /// the colour interpolated, or `flat` for every pixel. Waits for the GPU.
+    pub fn draw_colored(&mut self, vertices: &[Vertex], flat: Option<[f32; 4]>) -> Result {
+        let count = vertices.len() as u32;
+        if !(3..=MAX_VERTICES).contains(&count) || !count.is_multiple_of(3) {
+            return Err(format!("vertex count {count} out of range"));
+        }
+        let pixel = match flat {
+            Some(color) => shader(color.map(f32::to_bits)),
+            None => interpolating_shader(),
+        };
+        self.bo.write(SHADER_AREA as usize, &pixel);
+        self.bo
+            .write((SHADER_AREA + VERTEX_KERNEL) as usize, &vertex_shader());
+        self.set_surface(FLOAT_SURFACE);
+
+        // the viewport takes clip space, y up, to pixels, y down
+        let (w, h) = (self.width as f32, self.height as f32);
+        let viewport = [w / 2.0, -h / 2.0, 1.0, w / 2.0, h / 2.0, 0.0].map(f32::to_bits);
+        self.bo
+            .write((DYNAMIC_AREA + SF_CLIP_VP) as usize, &viewport);
+
+        for (i, v) in vertices.iter().enumerate() {
+            let [x, y] = v.position;
+            let [r, g, b, a] = v.color;
+            let data = [x / w * 2.0 - 1.0, 1.0 - y / h * 2.0, r, g, b, a, 0.0, 0.0];
+            let offset = VERTEX_AREA as usize + i * VERTEX_BYTES as usize;
+            self.bo.write(offset, &data.map(f32::to_bits));
+        }
+
+        let batch = build_batch(Topology::Triangles, count, true);
         self.dev.submit(&batch)
     }
 }

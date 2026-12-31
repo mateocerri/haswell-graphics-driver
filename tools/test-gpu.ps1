@@ -28,4 +28,6 @@ Invoke-Guarded $bin\compiler_test.exe 1000 ($Seed + 1) --wide --submit
 Invoke-Guarded $bin\compiler_test.exe 1000 ($Seed + 2) --spill --submit
 Invoke-Guarded $bin\draw.exe fill --submit
 Invoke-Guarded $bin\draw.exe triangle --submit
+Invoke-Guarded $bin\draw.exe vertex --submit
+Invoke-Guarded $bin\draw.exe color --submit
 Invoke-Guarded $bin\math_test.exe --submit
