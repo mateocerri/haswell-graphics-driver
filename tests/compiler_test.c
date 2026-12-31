@@ -60,8 +60,12 @@ static void operation(gen *g)
         imm = result ? float_bits() : rnd() % 2 ? rnd() : rnd() % 64;
     } else if (op == IR_FADD || op == IR_FMUL) {
         a = pick(g, 1); b = pick(g, 1); result = 1;
-    } else if (op == IR_U2F) {
+    } else if (op == IR_U2F || op == IR_I2F) {
         a = pick(g, 0); result = 1;
+    } else if (op == IR_F2U || op == IR_F2I) {
+        a = pick(g, 1);
+    } else if (op == IR_FLT || op == IR_FEQ) {
+        a = pick(g, 1); b = rnd() % 8 ? pick(g, 1) : a;
     } else if (op == IR_LOAD) {
         a = pick(g, 0);
     } else if (op == IR_VAR) {

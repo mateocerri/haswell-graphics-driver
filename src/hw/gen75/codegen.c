@@ -167,6 +167,16 @@ int gen75_compile(const ir_program *p, gen75_buffer in, gen75_buffer out,
             eu_alu_typed(k, EU_MUL, EU_SIMD8, 0, EU_F, EU_F, dst, 0, a, b); NEXT; break;
         case IR_U2F:
             eu_alu_typed(k, EU_MOV, EU_SIMD8, 0, EU_F, EU_UD, dst, 0, a, none); NEXT; break;
+        case IR_I2F:
+            eu_alu_typed(k, EU_MOV, EU_SIMD8, 0, EU_F, EU_D, dst, 0, a, none); NEXT; break;
+        case IR_F2U:
+            eu_alu_typed(k, EU_MOV, EU_SIMD8, 0, EU_UD, EU_F, dst, 0, a, none); NEXT; break;
+        case IR_F2I:
+            eu_alu_typed(k, EU_MOV, EU_SIMD8, 0, EU_D, EU_F, dst, 0, a, none); NEXT; break;
+        case IR_FLT:
+            eu_alu_typed(k, EU_CMP, EU_SIMD8, EU_COND(EU_LESS), EU_F, EU_F, dst, 0, a, b); NEXT; break;
+        case IR_FEQ:
+            eu_alu_typed(k, EU_CMP, EU_SIMD8, EU_COND(EU_EQUAL), EU_F, EU_F, dst, 0, a, b); NEXT; break;
         case IR_LOAD:
             /* message in TMP0 (header) and TMP1 (byte offsets) */
             k = op2(k, EU_MOV, EU_ALL_CHANNELS, TMP0, eu_grf(HEADER), none);

@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer In { uint i[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+
+/* Signed and float operations. The floats are small multiples of 0.25, so the
+ * CPU reference is exact. */
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    uint v = i[id & 255u];
+    int s = int(v);
+    float a = float(int(v >> 16u) - 32768) * 0.25;
+    float b = (id & 7u) == 0u ? a : float(int(v & 0xffffu) - 32768) * 0.5;
+    float c = a - b;
+    float m = max(abs(a), min(b, 100.0));
+
+    uint r = uint(clamp(c, 0.0, 5000.0));
+    r = r * 31u + uint(int(m));
+    r = r * 31u + uint(int(-c));
+    r = r * 31u + (a < b ? 1u : 0u) + (a >= b ? 2u : 0u) + (a != b ? 4u : 0u) +
+        (a <= b ? 8u : 0u) + (a > b ? 16u : 0u) + (a == b ? 32u : 0u);
+    r = r * 31u + uint(s >> (id & 31u));
+    r = r * 31u + uint(abs(s)) + uint(-s);
+    r = r * 31u + uint(min(s, -7)) + uint(clamp(s, -1000, 1000));
+    r = r * 31u + max(v, 1000u) + clamp(v, 5u, 77u);
+    o[id] = r;
+}

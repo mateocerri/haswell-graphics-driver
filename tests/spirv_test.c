@@ -50,11 +50,31 @@ static uint32_t full(uint32_t at)
     return input[(x % 32 + 32 * y) & 255] + x / 32;
 }
 
+static uint32_t math_reference(uint32_t id, uint32_t v)
+{
+    int32_t s = (int32_t)v;
+    float a = (float)((int)(v >> 16) - 32768) * 0.25f;
+    float b = (id & 7) == 0 ? a : (float)((int)(v & 0xffff) - 32768) * 0.5f;
+    float c = a - b, abs_a = a < 0 ? -a : a, low = b < 100 ? b : 100, m = abs_a > low ? abs_a : low;
+    uint32_t r = (uint32_t)(c < 0 ? 0 : c > 5000 ? 5000 : c);
+    r = r * 31 + (uint32_t)(int32_t)m;
+    r = r * 31 + (uint32_t)(int32_t)-c;
+    r = r * 31 + (a < b ? 1 : 0) + (a >= b ? 2 : 0) + (a != b ? 4 : 0) + (a <= b ? 8 : 0) + (a > b ? 16 : 0) +
+        (a == b ? 32 : 0);
+    r = r * 31 + (uint32_t)(s >> (id & 31));
+    r = r * 31 + (s < 0 ? 0u - v : v) + (0u - v);
+    r = r * 31 + (uint32_t)(s < -7 ? s : -7) + (uint32_t)(s < -1000 ? -1000 : s > 1000 ? 1000 : s);
+    r = r * 31 + (v > 1000 ? v : 1000) + (v < 5 ? 5 : v > 77 ? 77 : v);
+    return r;
+}
+
+static uint32_t math(uint32_t at) { return math_reference(at, input[at & 255]); }
+
 /* groups: the dispatch; values: how many results the shader writes */
 static const struct { const char *name; uint32_t (*reference)(uint32_t); UINT groups[3], values; } tests[] = {
     { "arithmetic", arithmetic, { 128, 1, 1 }, 1024 }, { "collatz", collatz, { 128, 1, 1 }, 1024 },
     { "primes", primes, { 128, 1, 1 }, 1024 }, { "grid", grid, { 3, 2, 2 }, 540 },
-    { "full", full, { 2, 1, 1 }, 1024 } };
+    { "full", full, { 2, 1, 1 }, 1024 }, { "math", math, { 16, 1, 1 }, 1024 } };
 
 static void interpret(const ir_program *p, const UINT groups[3], uint32_t *output)
 {

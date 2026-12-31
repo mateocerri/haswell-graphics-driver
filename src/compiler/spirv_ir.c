@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <spirv/unified1/spirv.h>
+#include <spirv/unified1/GLSL.std.450.h>
 #include "spirv_ir.h"
 
 #define MAX_IDS 4096
@@ -97,6 +98,54 @@ static int less_than(parser *s, int a, int b, int is_signed)
     return emit(s, IR_ULT, a, b, 0, 0);
 }
 
+static int negate(parser *s, int v) { return emit(s, IR_ADD, invert(s, v), constant(s, 1), 0, 0); }
+static int flip_sign(parser *s, int v) { return emit(s, IR_XOR, v, constant(s, 0x80000000u), 0, 0); }
+static int either(parser *s, int a, int b) { return emit(s, IR_OR, a, b, 0, 0); }
+
+/* Copies of the sign bit fill the positions the logical shift leaves empty. */
+static int arithmetic_shift(parser *s, int a, int b)
+{
+    int negative = less_than(s, a, constant(s, 0), 1);
+    int flipped = emit(s, IR_XOR, a, negative, 0, 0);
+    return emit(s, IR_XOR, emit(s, IR_SHR, flipped, b, 0, 0), negative, 0, 0);
+}
+
+/* The GLSL.std.450 instructions supported. w: the OpExtInst words. */
+static void extended(parser *s, const uint32_t *w, unsigned len)
+{
+    int x[3] = { 0, 0, 0 }, r;
+    if (len < 6 || len > 8) { fail(s, "unsupported extended instruction", len); return; }
+    for (unsigned i = 0; i < len - 5; i++) x[i] = value(s, w[5 + i]);
+    const int a = x[0], b = x[1], c = x[2];
+
+#define PICK(if_true, a, b) emit(s, IR_SELECT, a, b, if_true, 0)
+    switch (w[4]) {
+    case GLSLstd450FAbs: r = emit(s, IR_AND, a, constant(s, 0x7FFFFFFFu), 0, 0); break;
+    case GLSLstd450SAbs: r = PICK(less_than(s, a, constant(s, 0), 1), negate(s, a), a); break;
+    case GLSLstd450UMin: r = PICK(less_than(s, b, a, 0), b, a); break;
+    case GLSLstd450UMax: r = PICK(less_than(s, a, b, 0), b, a); break;
+    case GLSLstd450SMin: r = PICK(less_than(s, b, a, 1), b, a); break;
+    case GLSLstd450SMax: r = PICK(less_than(s, a, b, 1), b, a); break;
+    case GLSLstd450FMin: r = PICK(emit(s, IR_FLT, b, a, 0, 0), b, a); break;
+    case GLSLstd450FMax: r = PICK(emit(s, IR_FLT, a, b, 0, 0), b, a); break;
+    case GLSLstd450UClamp:
+    case GLSLstd450SClamp: {
+        int is_signed = w[4] == GLSLstd450SClamp;
+        int low = PICK(less_than(s, a, b, is_signed), b, a);
+        r = PICK(less_than(s, c, low, is_signed), c, low);
+        break;
+    }
+    case GLSLstd450FClamp: {
+        int low = PICK(emit(s, IR_FLT, a, b, 0, 0), b, a);
+        r = PICK(emit(s, IR_FLT, c, low, 0, 0), c, low);
+        break;
+    }
+    default: fail(s, "unsupported extended instruction", w[4]); return;
+    }
+#undef PICK
+    define(s, w[2], K_VALUE, r);
+}
+
 /* One non-branching instruction inside a function. */
 static void instruction(parser *s, unsigned op, const uint32_t *w, unsigned len)
 {
@@ -152,9 +201,19 @@ static void instruction(parser *s, unsigned op, const uint32_t *w, unsigned len)
         break;
     }
 
+    if (op == SpvOpExtInst) { extended(s, w, len); return; }
+
     /* result = f(operands) */
     NEED(4);
     a = value(s, w[3]);
+    switch (op) {
+    case SpvOpSNegate:      define(s, w[2], K_VALUE, negate(s, a)); return;
+    case SpvOpFNegate:      define(s, w[2], K_VALUE, flip_sign(s, a)); return;
+    case SpvOpConvertSToF:  define(s, w[2], K_VALUE, emit(s, IR_I2F, a, 0, 0, 0)); return;
+    case SpvOpConvertFToU:  define(s, w[2], K_VALUE, emit(s, IR_F2U, a, 0, 0, 0)); return;
+    case SpvOpConvertFToS:  define(s, w[2], K_VALUE, emit(s, IR_F2I, a, 0, 0, 0)); return;
+    default: break;
+    }
     if (op == SpvOpNot || op == SpvOpLogicalNot) { define(s, w[2], K_VALUE, invert(s, a)); return; }
     if (op == SpvOpBitcast) { define(s, w[2], K_VALUE, a); return; }
     if (op == SpvOpConvertUToF) { define(s, w[2], K_VALUE, emit(s, IR_U2F, a, 0, 0, 0)); return; }
@@ -182,6 +241,15 @@ static void instruction(parser *s, unsigned op, const uint32_t *w, unsigned len)
     case SpvOpSGreaterThanEqual:    r = invert(s, less_than(s, a, b, 1)); break;
     case SpvOpFAdd:                 r = emit(s, IR_FADD, a, b, 0, 0); break;
     case SpvOpFMul:                 r = emit(s, IR_FMUL, a, b, 0, 0); break;
+    case SpvOpFSub:                 r = emit(s, IR_FADD, a, flip_sign(s, b), 0, 0); break;
+    case SpvOpShiftRightArithmetic: r = arithmetic_shift(s, a, b); break;
+    case SpvOpFOrdEqual:            r = emit(s, IR_FEQ, a, b, 0, 0); break;
+    case SpvOpFUnordNotEqual:       r = invert(s, emit(s, IR_FEQ, a, b, 0, 0)); break;
+    case SpvOpFOrdNotEqual:         r = either(s, emit(s, IR_FLT, a, b, 0, 0), emit(s, IR_FLT, b, a, 0, 0)); break;
+    case SpvOpFOrdLessThan:         r = emit(s, IR_FLT, a, b, 0, 0); break;
+    case SpvOpFOrdGreaterThan:      r = emit(s, IR_FLT, b, a, 0, 0); break;
+    case SpvOpFOrdLessThanEqual:    r = either(s, emit(s, IR_FLT, a, b, 0, 0), emit(s, IR_FEQ, a, b, 0, 0)); break;
+    case SpvOpFOrdGreaterThanEqual: r = either(s, emit(s, IR_FLT, b, a, 0, 0), emit(s, IR_FEQ, a, b, 0, 0)); break;
     case SpvOpSelect:
         NEED(6);
         r = emit(s, IR_SELECT, b, value(s, w[5]), a, 0);

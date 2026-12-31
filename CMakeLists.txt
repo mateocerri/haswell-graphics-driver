@@ -45,7 +45,7 @@ if(EXISTS ${DEPS}/SPIRV-Headers/include AND EXISTS ${DEPS}/glslang/bin/glslang.e
     set(SHADER_DIR ${CMAKE_BINARY_DIR}/shaders)
     file(MAKE_DIRECTORY ${SHADER_DIR})
     set(SPIRV_FILES)
-    foreach(name arithmetic collatz primes grid full)
+    foreach(name arithmetic collatz primes grid full math)
         set(src ${CMAKE_SOURCE_DIR}/tests/shaders/${name}.comp)
         add_custom_command(OUTPUT ${SHADER_DIR}/${name}.spv
             COMMAND ${DEPS}/glslang/bin/glslang.exe -V --quiet ${src} -o ${SHADER_DIR}/${name}.spv

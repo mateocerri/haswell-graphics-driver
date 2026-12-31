@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-enum { EU_UD = 0, EU_F = 7 };                           /* operand types */
+enum { EU_UD = 0, EU_D = 1, EU_F = 7 };                           /* operand types */
 enum { EU_EQUAL = 1, EU_NOT_EQUAL = 2, EU_LESS = 5 };   /* comparisons */
 #define EU_COND(c) ((uint32_t)(c) << 24)                /* sets flag f0.0 */
 #define EU_PREDICATED (1u << 16)                        /* uses flag f0.0 */

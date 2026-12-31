@@ -12,7 +12,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define IR_MAX 128
+#define IR_MAX 256
 #define IR_LOOP_LIMIT 100000    /* interpreter only */
 #define IR_INPUT_DWORDS 256     /* size of the input buffer; a power of two */
 #define IR_OUTPUT_DWORDS 65536  /* size of the output buffer; a power of two */
@@ -28,6 +28,9 @@ typedef enum {
     IR_SELECT,      /* c != 0 ? a : b */
     IR_FADD, IR_FMUL,
     IR_U2F,         /* unsigned integer a to float */
+    IR_I2F,         /* signed integer a to float */
+    IR_F2U, IR_F2I, /* float a to integer: towards zero, saturating, NaN gives 0 */
+    IR_FLT, IR_FEQ, /* float a < b, a == b: all ones or zero; false with a NaN */
     IR_LOAD,        /* input[a mod IR_INPUT_DWORDS] */
     IR_VAR,         /* a variable, initialised with a */
     IR_STORE,       /* variable a = b; no value */
@@ -59,7 +62,7 @@ static inline int ir_operands(ir_op op)
 {
     switch (op) {
     case IR_ID: case IR_CONST: case IR_ELSE: case IR_ENDIF: case IR_LOOP: case IR_ENDLOOP: return 0;
-    case IR_U2F: case IR_LOAD: case IR_VAR: case IR_IF: case IR_BREAK_IF: return 1;
+    case IR_U2F: case IR_I2F: case IR_F2U: case IR_F2I: case IR_LOAD: case IR_VAR: case IR_IF: case IR_BREAK_IF: return 1;
     case IR_SELECT: return 3;
     default: return 2;
     }
@@ -99,6 +102,17 @@ static inline uint32_t ir_from_float(float f)
     uint32_t bits;
     memcpy(&bits, &f, 4);
     return bits & 0x7F800000u ? bits : bits & 0x80000000u;
+}
+
+static inline uint32_t ir_float_to_uint(float f)
+{
+    return !(f > 0) ? 0 : f >= 4294967296.0f ? ~0u : (uint32_t)f;
+}
+
+static inline uint32_t ir_float_to_int(float f)
+{
+    if (f != f) return 0;
+    return f >= 2147483648.0f ? 0x7FFFFFFFu : f <= -2147483648.0f ? 0x80000000u : (uint32_t)(int32_t)f;
 }
 
 /* Index of the instruction that ends the block containing from: the next ELSE,
@@ -143,6 +157,11 @@ static inline uint32_t ir_eval_at(const ir_program *p, const uint32_t ids[9], co
         case IR_FADD:   v[n] = ir_from_float(ir_to_float(a) + ir_to_float(b)); break;
         case IR_FMUL:   v[n] = ir_from_float(ir_to_float(a) * ir_to_float(b)); break;
         case IR_U2F:    v[n] = ir_from_float((float)a); break;
+        case IR_I2F:    v[n] = ir_from_float((float)(int32_t)a); break;
+        case IR_F2U:    v[n] = ir_float_to_uint(ir_to_float(a)); break;
+        case IR_F2I:    v[n] = ir_float_to_int(ir_to_float(a)); break;
+        case IR_FLT:    v[n] = ir_to_float(a) < ir_to_float(b) ? ~0u : 0; break;
+        case IR_FEQ:    v[n] = ir_to_float(a) == ir_to_float(b) ? ~0u : 0; break;
         case IR_LOAD:   v[n] = input[a & (IR_INPUT_DWORDS - 1)]; break;
         case IR_WRITE:  if (output) output[a & (IR_OUTPUT_DWORDS - 1)] = b; break;
         case IR_VAR:    v[n] = a; break;
