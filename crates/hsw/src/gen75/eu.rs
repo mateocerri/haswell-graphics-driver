@@ -184,6 +184,18 @@ pub fn pln(dst: u32, plane: u32, dword: u32, barycentric: u32) -> Inst {
     )
 }
 
+/// `sample(8)` of a 2D texture into the four registers from `dst`: the message
+/// is a header at `src`, then u and v. `entry` is the surface in the binding
+/// table; the sampler is the first one the header points at.
+pub fn sample8_2d(dst: u32, src: u32, entry: u32) -> Inst {
+    [
+        0x0260_0031,
+        0x2000_0C21 | (dst << 21),
+        0x008D_0000 | (src << 5),
+        0x064A_0000 | entry,
+    ]
+}
+
 /// Untyped write of one dword per channel, stateless. Payload: header, byte
 /// offsets, data, in registers from `src`.
 pub fn stateless_write(simd: u32, src: u32) -> Inst {
@@ -329,6 +341,24 @@ mod tests {
 
     #[test]
     fn captured_encodings() {
+        // the sample in Intel's textured pixel kernel, and the header dword it
+        // clears
+        assert_eq!(
+            sample8_2d(13, 10, 4),
+            [0x02600031, 0x21A00C21, 0x008D0140, 0x064A0004]
+        );
+        assert_eq!(
+            alu_typed(
+                MOV,
+                SIMD1,
+                ALL_CHANNELS,
+                (D, D),
+                (10, 2),
+                Src::Imm(0),
+                Src::None
+            ),
+            [0x00000201, 0x214800E5, 0x00000000, 0x00000000]
+        );
         // the vertex kernel Intel emitted for a pass-through shader
         assert_eq!(
             alu(

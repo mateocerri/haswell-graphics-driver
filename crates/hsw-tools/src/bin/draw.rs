@@ -1,8 +1,10 @@
 //! Render with our own state, shader and vertices, and check every pixel.
-//! Needs no captured files. usage: draw fill|triangle|vertex|color [--submit]
-//! The last two run a vertex shader, the last also interpolates colours.
+//! Needs no captured files.
+//! usage: draw fill|triangle|vertex|color|nearest|linear [--submit]
+//! From vertex on there is a vertex shader and colours are interpolated; the last
+//! two also sample a texture.
 
-use hsw::gen75::render::{Renderer, Topology, Vertex};
+use hsw::gen75::render::{Filter, Renderer, Texture, Topology, Vertex};
 use hsw::kmt::Device;
 
 const W: u32 = 256;
@@ -33,34 +35,99 @@ const COLORS: [[f32; 4]; 3] = [
     [0.0, 0.25, 1.0, 1.0],
 ];
 
-/// What a pixel centre inside `TRI` gets: the corners' colours, weighted by the
-/// areas opposite them.
-fn interpolated(x: f32, y: f32) -> [f32; 4] {
+/// Texture coordinates of the corners of `TRI`, reaching past the edges of the
+/// texture so that wrapping shows.
+const UV: [[f32; 2]; 3] = [[0.5, -0.25], [1.25, 1.25], [-0.25, 1.25]];
+/// Not square, and every texel different.
+const TEXTURE: (u32, u32) = (16, 8);
+
+fn texel(x: u32, y: u32) -> u32 {
+    (x * 16) | ((y * 32) << 8) | (((x + y) % 2 * 200 + 40) << 16) | (0xFF << 24)
+}
+
+fn texel_color(x: i32, y: i32) -> [f32; 4] {
+    let (w, h) = (TEXTURE.0 as i32, TEXTURE.1 as i32);
+    let t = texel(x.rem_euclid(w) as u32, y.rem_euclid(h) as u32);
+    t.to_le_bytes().map(|b| f32::from(b) / 255.0)
+}
+
+/// What sampling at `uv` gives, or nothing where nearest filtering is on the
+/// border of two texels and either answer is right.
+fn sampled([u, v]: [f32; 2], filter: Filter) -> Option<[f32; 4]> {
+    let (x, y) = (u * TEXTURE.0 as f32, v * TEXTURE.1 as f32);
+    if filter == Filter::Nearest {
+        let near_border = |a: f32| (a - a.round()).abs() < 0.01;
+        return (!near_border(x) && !near_border(y))
+            .then(|| texel_color(x.floor() as i32, y.floor() as i32));
+    }
+    // between the four texel centres around the point
+    let (x, y) = (x - 0.5, y - 0.5);
+    let (left, top) = (x.floor() as i32, y.floor() as i32);
+    let (fx, fy) = (x - x.floor(), y - y.floor());
+    Some(std::array::from_fn(|c| {
+        let row = |dy| {
+            texel_color(left, top + dy)[c] * (1.0 - fx) + texel_color(left + 1, top + dy)[c] * fx
+        };
+        row(0) * (1.0 - fy) + row(1) * fy
+    }))
+}
+
+/// The values of the corners at a pixel centre, weighted by the areas opposite
+/// them.
+fn interpolated<const N: usize>(values: &[[f32; N]; 3], x: f32, y: f32) -> [f32; N] {
     let corner = |i: usize| (TRI[i % 3 * 2], TRI[i % 3 * 2 + 1]);
     let area = |(ax, ay): (f32, f32), (bx, by): (f32, f32), (cx, cy): (f32, f32)| {
         (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
     };
     let whole = area(corner(0), corner(1), corner(2));
-    let mut color = [0.0; 4];
-    for (i, vertex) in COLORS.iter().enumerate() {
+    let mut result = [0.0; N];
+    for (i, vertex) in values.iter().enumerate() {
         let weight = area((x, y), corner(i + 1), corner(i + 2)) / whole;
-        for (sum, c) in color.iter_mut().zip(vertex) {
+        for (sum, c) in result.iter_mut().zip(vertex) {
             *sum += weight * c;
         }
     }
-    color
+    result
+}
+
+enum Pixels {
+    Flat([f32; 4]),
+    Interpolated,
+    Textured(Filter),
 }
 
 /// Draws `TRI` through the vertex shader and checks every pixel: returns the
 /// number that are wrong.
-fn vertex_test(renderer: &mut Renderer, flat: Option<[f32; 4]>) -> Result<i32, String> {
+fn vertex_test(renderer: &mut Renderer, pixels: &Pixels, name: &str) -> Result<i32, String> {
     let vertices: Vec<Vertex> = (0..3)
         .map(|i| Vertex {
             position: [TRI[i * 2], TRI[i * 2 + 1]],
             color: COLORS[i],
+            uv: UV[i],
         })
         .collect();
-    renderer.draw_colored(&vertices, flat)?;
+    match *pixels {
+        Pixels::Flat(color) => renderer.draw_colored(&vertices, Some(color))?,
+        Pixels::Interpolated => renderer.draw_colored(&vertices, None)?,
+        Pixels::Textured(filter) => {
+            let (width, height) = TEXTURE;
+            let texels: Vec<u32> = (0..width * height)
+                .map(|i| texel(i % width, i / width))
+                .collect();
+            let texture = Texture {
+                width,
+                height,
+                texels: &texels,
+                filter,
+            };
+            renderer.draw_textured(&vertices, &texture)?;
+        }
+    }
+    // texture filtering weighs texels with 8 bits of fraction
+    let tolerance = match pixels {
+        Pixels::Textured(Filter::Linear) => 1.0 / 128.0,
+        _ => 1.0 / 512.0,
+    };
     let px = renderer.pixels();
     let (mut covered, mut expected, mut wrong) = (0, 0, 0);
     let mut worst = 0.0f32;
@@ -74,13 +141,23 @@ fn vertex_test(renderer: &mut Renderer, flat: Option<[f32; 4]>) -> Result<i32, S
             expected += i32::from(want);
             covered += i32::from(!empty);
             wrong += i32::from(if want {
-                let color = flat.unwrap_or_else(|| interpolated(cx, cy));
-                let error = got
-                    .iter()
-                    .zip(color)
-                    .fold(0.0f32, |m, (g, c)| m.max((g - c).abs()));
+                let color = match *pixels {
+                    Pixels::Flat(color) => Some(color),
+                    Pixels::Interpolated => Some(interpolated(&COLORS, cx, cy)),
+                    Pixels::Textured(filter) => {
+                        sampled(interpolated(&UV, cx, cy), filter).map(|t| {
+                            let c = interpolated(&COLORS, cx, cy);
+                            std::array::from_fn(|i| t[i] * c[i])
+                        })
+                    }
+                };
+                let error = color.map_or(0.0, |color| {
+                    got.iter()
+                        .zip(color)
+                        .fold(0.0f32, |m, (g, c)| m.max((g - c).abs()))
+                });
                 worst = worst.max(error);
-                empty || error > 1.0 / 512.0
+                empty || error > tolerance
             } else {
                 !empty
             });
@@ -91,7 +168,6 @@ fn vertex_test(renderer: &mut Renderer, flat: Option<[f32; 4]>) -> Result<i32, S
         .iter()
         .map(|&v| (f32::from_bits(v).clamp(0.0, 1.0) * 255.0).round() as u32)
         .collect();
-    let name = if flat.is_some() { "vertex" } else { "color" };
     let _ = std::fs::write(format!("build\\{name}.bmp"), bmp(&bytes));
     Ok(wrong)
 }
@@ -124,9 +200,9 @@ fn bmp(px: &[u32]) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let modes = ["fill", "triangle", "vertex", "color"];
+    let modes = ["fill", "triangle", "vertex", "color", "nearest", "linear"];
     if args.len() < 2 || !modes.contains(&args[1].as_str()) {
-        println!("usage: draw.exe fill|triangle|vertex|color [--submit]");
+        println!("usage: draw.exe fill|triangle|vertex|color|nearest|linear [--submit]");
         std::process::exit(1);
     }
     let triangle = args[1] == "triangle";
@@ -152,9 +228,15 @@ fn main() {
         return;
     }
 
-    if args[1] == "vertex" || args[1] == "color" {
-        let flat = (args[1] == "vertex").then_some([1.0, 0.5, 0.0, 1.0]);
-        match vertex_test(&mut renderer, flat) {
+    let pixels = match args[1].as_str() {
+        "vertex" => Some(Pixels::Flat([1.0, 0.5, 0.0, 1.0])),
+        "color" => Some(Pixels::Interpolated),
+        "nearest" => Some(Pixels::Textured(Filter::Nearest)),
+        "linear" => Some(Pixels::Textured(Filter::Linear)),
+        _ => None,
+    };
+    if let Some(pixels) = pixels {
+        match vertex_test(&mut renderer, &pixels, &args[1]) {
             Ok(wrong) => std::process::exit(i32::from(wrong != 0)),
             Err(e) => {
                 eprintln!("{e}");

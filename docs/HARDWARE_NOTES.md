@@ -82,3 +82,16 @@ A dispatch can be cut into boxes and submitted piece by piece; the kernel still
 sees the right IDs in its header. Confirmed by running the whole regression with
 pieces of 96 invocations. `STATE_BASE_ADDRESS` bounds general state at 2 GB, so
 buffers are mapped below that.
+
+## Sampling textures
+
+- A SIMD8 `sample` takes a header, u and v. The header is the thread's g0 with
+  dword 2 cleared; dword 3 already points at the sampler state. Descriptor
+  `0x064A0000 | binding table entry`, four registers back.
+- `SURFACE_STATE` dword 0 `0x231D0000` samples a linear R8G8B8A8_UNORM image.
+  Direct3D's own textures are Y-tiled (`0x331D6000`): within a tile, 16 bytes of a
+  row, then the next row down.
+- Direct3D keeps the texture's surface state in its descriptor heap: the binding
+  table entry is an offset from the surface state base that reaches far beyond it.
+- A third vertex attribute arrives in planes g8 and g9, and `3DSTATE_SBE` dword 1
+  grows to `0x00C01010`.
