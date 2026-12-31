@@ -137,3 +137,9 @@ address tried above about `0x77000000`, and allocation gave up after 16 tries,
 each only the allocation's size further on. A refused address now moves the next
 try 64 MiB on, so 40 tries cross the whole window. We do not know what holds the
 region.
+
+## The driver choice stayed in the shell
+
+`tools/run-app.ps1` set `VK_DRIVER_FILES` and `PATH`, which in PowerShell stay in
+the calling shell: later programs started by hand still used this driver. The
+script now puts both back.

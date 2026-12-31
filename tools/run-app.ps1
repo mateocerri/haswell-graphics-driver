@@ -15,8 +15,14 @@ if ($admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Warning 'Elevated shell: the Vulkan loader ignores the choice of driver here.'
 }
 
-$env:VK_DRIVER_FILES = $manifest
-if (Test-Path (Join-Path $loader 'vulkan-1.dll')) { $env:PATH = "$loader;$env:PATH" }
-$path = (Resolve-Path $Exe).Path
-if ($Rest) { & $path @Rest } else { & $path }
+# a script shares its caller's environment: put it back as it was
+$before = $env:VK_DRIVER_FILES, $env:PATH
+try {
+    $env:VK_DRIVER_FILES = $manifest
+    if (Test-Path (Join-Path $loader 'vulkan-1.dll')) { $env:PATH = "$loader;$env:PATH" }
+    $path = (Resolve-Path $Exe).Path
+    if ($Rest) { & $path @Rest } else { & $path }
+} finally {
+    $env:VK_DRIVER_FILES, $env:PATH = $before
+}
 exit $LASTEXITCODE
