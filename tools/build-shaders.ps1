@@ -22,6 +22,9 @@ foreach ($name in 'arithmetic', 'collatz', 'primes', 'grid', 'full', 'math', 'bu
     Invoke-Glslang $name $name @()
 }
 Invoke-Glslang 'pixel' 'pixel' @() 'frag'
+Invoke-Glslang 'screen' 'screen' @() 'vert'
+Invoke-Glslang 'sample' 'sample' @() 'frag'
+Invoke-Glslang 'shade' 'shade' @() 'frag'
 Invoke-Glslang 'vertex' 'vertex' @() 'vert'
 Invoke-Glslang 'triangle' 'triangle_vert' @() 'vert'
 Invoke-Glslang 'triangle' 'triangle_frag' @() 'frag'

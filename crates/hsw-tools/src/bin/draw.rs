@@ -4,12 +4,13 @@
 //! From vertex on there is a vertex shader and colours are interpolated; the last
 //! two of these also sample a texture. shader runs tests/shaders/pixel.frag,
 //! compiled, and `shaders` adds tests/shaders/vertex.vert; both are compared
-//! with the interpreter.
+//! with the interpreter. `batched` checks the cases in which a batch must run
+//! before it is full.
 
 use hsw::gen75::codegen::{self, Buffer, Buffers};
 use hsw::gen75::render::{
-    Attribute, AttributeFormat, Draw, Filter, Format, Pipeline3d, Renderer, Scissor, State, Target,
-    Texture, Topology, Vertex, VertexBinding, Viewport,
+    Attribute, AttributeFormat, Draw, Filter, Format, Pipeline3d, Renderer, Sampled, Sampler,
+    Scissor, State, Target, Texture, Topology, Vertex, VertexBinding, Viewport,
 };
 use hsw::ir::{self, Program, Stage};
 use hsw::kmt::Device;
@@ -411,6 +412,176 @@ fn direct_test(dev: &mut Device, vertex: &Program, pixel: &Program) -> Result<i3
     Ok(wrong)
 }
 
+/// Triangles from `vertices` into all of a `W` by `H` target.
+fn covering<'a>(
+    target: Target,
+    vertex: &'a [u32],
+    pixel: &'a [u32],
+    textures: &'a [Sampled],
+    vertices: u32,
+    (first, count): (u32, u32),
+) -> Draw<'a> {
+    static ATTRIBUTE: std::sync::OnceLock<[Attribute; 1]> = std::sync::OnceLock::new();
+    let attributes = ATTRIBUTE.get_or_init(|| {
+        [Attribute {
+            binding: 0,
+            offset: 0,
+            format: AttributeFormat::new(0x085, 2, false),
+        }]
+    });
+    let bindings = Box::leak(Box::new([VertexBinding {
+        address: vertices,
+        bytes: 8 * (first + count),
+        stride: 8,
+        instance_rate: 0,
+    }]));
+    Draw {
+        target,
+        more_targets: [None; 3],
+        bindings,
+        constants: None,
+        pixel_constants: None,
+        attributes,
+        vertex,
+        pixel,
+        locations: 1,
+        flat: 0,
+        viewport: Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        },
+        scissor: Scissor {
+            x: 0,
+            y: 0,
+            width: W,
+            height: H,
+        },
+        topology: Topology::Triangles,
+        count,
+        first,
+        instances: 1,
+        first_instance: 0,
+        indices: None,
+        numbered: false,
+        state: State::default(),
+        textures,
+        kills: false,
+    }
+}
+
+/// What makes a batch run early: a draw that samples what another one has just
+/// drawn, and kernels that no longer fit beside those it holds.
+fn batched_test(dev: &mut Device) -> Result<i32, String> {
+    const PITCH: u32 = W * 4;
+    const FIRST_VA: u32 = 0x0200_0000;
+    const SECOND_VA: u32 = 0x0210_0000;
+    const VERTICES_VA: u32 = 0x0300_0000;
+    /// Draws of a kernel each, every one in a square of its own.
+    const SIDE: u32 = 16;
+    const FIRST: u32 = 7;
+    let mut three_d = Pipeline3d::new(dev)?;
+    let bytes = (PITCH * H) as usize;
+    let mut first = dev.alloc(FIRST_VA.into(), bytes)?;
+    let mut second = dev.alloc(SECOND_VA.into(), bytes)?;
+    let mut vertices = dev.alloc(VERTICES_VA.into(), 16 << 10)?;
+    // a triangle that covers everything, then two for each square
+    let mut data = vec![-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0];
+    for n in 0..SIDE * SIDE {
+        let at = |i: u32| i as f32 * 2.0 / SIDE as f32 - 1.0;
+        let (left, top) = (at(n % SIDE), at(n / SIDE));
+        let (right, bottom) = (at(n % SIDE + 1), at(n / SIDE + 1));
+        data.extend([left, top, right, top, left, bottom]);
+        data.extend([right, top, right, bottom, left, bottom]);
+    }
+    let data: Vec<u32> = data.iter().map(|v| v.to_bits()).collect();
+    vertices.write(0, &data);
+
+    let none: Buffers = [Buffer::default(); ir::BUFFERS];
+    let build = |p: &Program| codegen::compile(p, &none).map_err(|e| format!("{e:?}"));
+    let vertex = build(&load_shader("screen", Stage::Vertex)?)?;
+    let sample = build(&load_shader("sample", Stage::Fragment)?)?;
+    let shade = load_shader("shade", Stage::Fragment)?;
+    let shaded = |value: u32| {
+        let mut p = shade.clone();
+        for i in &mut p.inst {
+            if i.op == ir::Op::Const && i.imm == 0.25f32.to_bits() {
+                i.imm = (value as f32 / 255.0).to_bits();
+            }
+        }
+        let mut words = build(&p)?;
+        // long, never run past its end, so that fewer fill the room for them
+        words.resize(2048, 0);
+        Ok::<_, String>(words)
+    };
+    let target = |address| Target {
+        address,
+        width: W,
+        height: H,
+        pitch: PITCH,
+        format: Format::Rgba8,
+    };
+    let source = [Sampled {
+        address: FIRST_VA,
+        width: W,
+        height: H,
+        pitch: PITCH,
+        format: Format::Rgba8,
+        base_level: 0,
+        levels: 1,
+        sampler: Sampler::default(),
+    }];
+
+    // draw one image and, in the same batch, copy it by sampling it
+    first.fill(0, bytes / 4, 0);
+    second.fill(0, bytes / 4, 0);
+    let plain = shaded(200)?;
+    let draw = covering(target(FIRST_VA), &vertex, &plain, &[], VERTICES_VA, (0, 3));
+    three_d.record(dev, &draw)?;
+    let copy = covering(
+        target(SECOND_VA),
+        &vertex,
+        &sample,
+        &source,
+        VERTICES_VA,
+        (0, 3),
+    );
+    three_d.record(dev, &copy)?;
+    three_d.flush(dev)?;
+    let mut px = vec![0u32; bytes / 4];
+    second.read(0, &mut px);
+    let wrong = px.iter().filter(|&&p| p != 0xC8C8_C8C8).count();
+    println!("sampled      {wrong} pixels wrong");
+    let mut failed = wrong as i32;
+
+    // more kernels than there is room for, all different
+    first.fill(0, bytes / 4, 0);
+    let side = W / SIDE;
+    for n in 0..SIDE * SIDE {
+        // every other one the first kernel, so that draws still in the batch
+        // use what a new kernel would replace
+        let kernel = shaded(if n % 2 == 0 { FIRST } else { n })?;
+        let square = (3 + 6 * n, 6);
+        let draw = covering(target(FIRST_VA), &vertex, &kernel, &[], VERTICES_VA, square);
+        three_d.record(dev, &draw)?;
+    }
+    three_d.flush(dev)?;
+    first.read(0, &mut px);
+    let wrong = (0..W * H)
+        .filter(|&at| {
+            let n = at / W / side * SIDE + at % W / side;
+            let shade = if n % 2 == 0 { FIRST } else { n };
+            px[at as usize] != shade * 0x0101_0101
+        })
+        .count();
+    println!("kernels      {wrong} pixels wrong");
+    failed += wrong as i32;
+    Ok(failed)
+}
+
 /// A 24-bit BMP, top row first. Pixels are R, G, B, A dwords.
 fn bmp(px: &[u32]) -> Vec<u8> {
     let size = 54 + W * 3 * H;
@@ -441,10 +612,11 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let modes = [
         "fill", "triangle", "vertex", "color", "nearest", "linear", "shader", "shaders", "direct",
+        "batched",
     ];
     if args.len() < 2 || !modes.contains(&args[1].as_str()) {
         println!(
-            "usage: draw.exe fill|triangle|vertex|color|nearest|linear|shader|shaders|direct [--submit]"
+            "usage: draw.exe fill|triangle|vertex|color|nearest|linear|shader|shaders|direct|batched [--submit]"
         );
         std::process::exit(1);
     }
@@ -468,6 +640,19 @@ fn main() {
             .and_then(|v| Ok((v, load_shader("pixel", Stage::Fragment)?)))
             .and_then(|(v, f)| direct_test(&mut dev, &v, &f));
         match result {
+            Ok(wrong) => std::process::exit(i32::from(wrong != 0)),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args[1] == "batched" {
+        if !submit {
+            println!("dry run: nothing submitted");
+            return;
+        }
+        match batched_test(&mut dev) {
             Ok(wrong) => std::process::exit(i32::from(wrong != 0)),
             Err(e) => {
                 eprintln!("{e}");
