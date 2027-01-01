@@ -47,6 +47,8 @@ Not released yet.
   the frame rate of Sascha Willems' `pipelines` example
 - Vertex and fragment shaders compute and load each value once: `pipelines`
   went from 37 to 55 frames a second
+- A vertex shader's uniforms arrive in its registers instead of being read from
+  memory: `pipelines` went from 61 to 71 frames a second
 - Four render targets
 - D16 depth buffers, and D32 with stencil: the stencil test and its dynamic state
 - Fixed: a draw using `gl_VertexIndex` or `gl_InstanceIndex` overwrote one

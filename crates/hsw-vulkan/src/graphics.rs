@@ -1604,6 +1604,12 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 attributes: &attributes,
                 vertex,
                 pixel,
+                constants: codegen::constants(&pipeline.vertex, &buffers).map(|c| {
+                    (
+                        (base + u64::from(buffers[c.slot].offset)) as u32,
+                        c.registers,
+                    )
+                }),
                 textures: &textures,
                 kills: pipeline.pixel.inst.iter().any(|i| i.op == Op::Discard),
                 locations: pipeline.locations,

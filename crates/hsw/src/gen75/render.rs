@@ -4,6 +4,7 @@
 //! buffer copy on this GPU. Command names are given where identified.
 //! Port of src/hw/gen75/render.c and render.h.
 
+use super::codegen;
 use super::common;
 use super::eu::{self, Src};
 use crate::ir;
@@ -385,6 +386,8 @@ struct Pipe {
     depth: Option<[u32; 6]>,
     /// The body of 3DSTATE_STENCIL_BUFFER.
     stencil: Option<[u32; 2]>,
+    /// Registers of vertex constants, and where they are.
+    constants: (u32, u32),
     /// The index format, first and last byte, and the vertex added to each.
     indices: Option<[u32; 4]>,
     instances: u32,
@@ -399,6 +402,7 @@ impl Default for Pipe {
             front_ccw: false,
             depth: None,
             stencil: None,
+            constants: (0, 0),
             indices: None,
             instances: 1,
             first_instance: 0,
@@ -428,6 +432,17 @@ fn begin_batch(p: &mut Vec<u32>) {
         BASE + DYNAMIC_AREA,
         BASE + SHADER_AREA,
     );
+    // the URB space constants pass through, as captured: 14 KB to the vertex
+    // stage from 2 KB on, none to the others
+    for (command, space) in [
+        (0x16, 0),
+        (0x12, 0x0002_000E),
+        (0x15, 0),
+        (0x13, 0),
+        (0x14, 0),
+    ] {
+        p.extend_from_slice(&[0x7900_0000 | (command << 16), space]);
+    }
 }
 
 /// The commands of one draw. What does not change within a batch is left to the
@@ -454,7 +469,9 @@ fn draw_commands(p: &mut Vec<u32>, job: &Job, first: bool) {
     } else {
         emit(&[0x7810_0004, 0, 0, 0, 0x800, 0]); // VS off
     }
-    emit(&[0x7815_0005, 0, 0, 5, 0, 0, 0]); // CONSTANT_VS
+    // bits 4:0 of the address: how it is cached
+    let (registers, address) = pipe.constants;
+    emit(&[0x7815_0005, registers, 0, address | 5, 0, 0, 0]); // CONSTANT_VS
     emit(&[0x781B_0005, 0, 0, 0, 0, 0, 0]); // HS
     emit(&[0x7819_0005, 0, 0, 5, 0, 0, 0]); // CONSTANT_HS
     emit(&[0x781C_0002, 0, 0x427C_0000, 0x4280_0000]); // TE
@@ -1111,6 +1128,9 @@ pub struct Draw<'a> {
     /// writes to an absent one goes nowhere.
     pub more_targets: [Option<Target>; ir::MAX_TARGETS - 1],
     pub bindings: &'a [VertexBinding],
+    /// The address and registers of the vertex shader's constants, as
+    /// `codegen::constants` asks for them: a multiple of 32 bytes.
+    pub constants: Option<(u32, u32)>,
     /// By location.
     pub attributes: &'a [Attribute],
     /// Kernels from `codegen::compile`.
@@ -1284,6 +1304,11 @@ impl Pipeline3d {
         {
             return Err("unsupported vertex input".into());
         }
+        if let Some((address, registers)) = d.constants
+            && (!address.is_multiple_of(32) || registers > codegen::MAX_CONSTANT_REGISTERS)
+        {
+            return Err("unsupported vertex constants".into());
+        }
         if d.vertex.len() > PIXEL_KERNEL_DWORDS || d.pixel.len() > PIXEL_KERNEL_DWORDS {
             return Err("shader too long".into());
         }
@@ -1354,7 +1379,11 @@ impl Pipeline3d {
             .iter()
             .map(|s| (s.address, u64::from(s.pitch) * u64::from(s.height) * 2))
             .chain(d.bindings.iter().map(|b| (b.address, u64::from(b.bytes))))
-            .chain(d.indices.map(|i| (i.address, u64::from(i.bytes))));
+            .chain(d.indices.map(|i| (i.address, u64::from(i.bytes))))
+            .chain(
+                d.constants
+                    .map(|(a, registers)| (a, 32 * u64::from(registers))),
+            );
         let overlaps = reads.into_iter().any(|(address, bytes)| {
             let (from, to) = (u64::from(address), u64::from(address) + bytes);
             self.writes.iter().any(|w| from < w.end && w.start < to)
@@ -1410,6 +1439,7 @@ impl Pipeline3d {
             stencil: state
                 .stencil
                 .map(|s| [0x8A00_0000 | (2 * s.pitch - 1), s.address]),
+            constants: d.constants.map_or((0, 0), |(a, registers)| (registers, a)),
             indices: d.indices.map(|i| {
                 let format = if i.wide { 2 } else { 1 };
                 let last = i.address + i.bytes.saturating_sub(1);

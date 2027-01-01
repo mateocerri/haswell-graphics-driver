@@ -176,9 +176,9 @@ pub fn render(
         &mut framebuffer
     ));
 
-    // 16 bytes for the fragment shader
+    // 16 bytes for both shaders
     let pushed = vk::PushConstantRange {
-        stage_flags: 0x10,
+        stage_flags: 0x11,
         offset: 0,
         size: 16,
     };
@@ -271,7 +271,7 @@ pub fn render(
                 }
             }
             if let Some(value) = step.push {
-                (f.cmd_push_constants)(commands, layout, 0x10, 0, 16, value.as_ptr().cast());
+                (f.cmd_push_constants)(commands, layout, 0x11, 0, 16, value.as_ptr().cast());
             }
             (f.cmd_draw)(commands, step.vertices, 1, step.first_vertex, 0);
         }
@@ -1137,6 +1137,38 @@ fn pushed(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<usize, i32
     Ok(wrong.count())
 }
 
+/// A vertex shader's constants, which differ between two draws.
+fn constants(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<usize, i32> {
+    let draw = |vertex, value| Step {
+        add: true,
+        push: Some(value),
+        ..Step::new(vertex, "constants_frag")
+    };
+    let steps = [
+        draw("constants_half_vert", [1.0, 2.0, 3.0, 4.0]),
+        draw("constants_vert", [10.0, 20.0, 30.0, 40.0]),
+    ];
+    let scene = Scene {
+        colors: &[RGBA32F],
+        clear: [0.0; 4],
+        depth: None,
+        streams: &[],
+        attributes: &[],
+        steps: &steps,
+    };
+    let out = render(gpu, queue, command_pool, &scene)?;
+    let wrong = out[0].chunks(4).enumerate().filter(|(i, pixel)| {
+        let upper = i % (SIDE as usize) + i / (SIDE as usize) < SIDE as usize - 1;
+        let want = if upper {
+            [99.0, 88.0, 77.0, 66.0]
+        } else {
+            [90.0, 80.0, 70.0, 60.0]
+        };
+        differs(pixel, want, 1e-3)
+    });
+    Ok(wrong.count())
+}
+
 fn differs(pixel: &[u32], want: [f32; 4], tolerance: f32) -> bool {
     pixel
         .iter()
@@ -1158,6 +1190,7 @@ pub fn run(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<bool, i32
     let cases = [
         ("d16", d16(gpu, queue, command_pool)?),
         ("push", pushed(gpu, queue, command_pool)?),
+        ("constants", constants(gpu, queue, command_pool)?),
         ("stencil", stencil_case(gpu, queue, command_pool, false)?),
         ("stencil-set", stencil_case(gpu, queue, command_pool, true)?),
     ];

@@ -203,3 +203,8 @@ would remove most of the rest.
 
 `3DSTATE_DRAWING_RECTANGLE` was also re-sent with every draw of a batch, although
 the draws share it and it is not pipelined. Once a batch: 55 to 61 fps.
+
+The vertex shader's instructions then mattered little (300 useless ones added
+0.9 ms a frame); its messages did. Vertex shaders now get the buffer they read
+most by a constant index in their registers: 61 to 71 fps. Fragment shaders still
+read theirs with messages.

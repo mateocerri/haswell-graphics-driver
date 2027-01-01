@@ -204,12 +204,65 @@ fn harmless(op: Op) -> bool {
     )
 }
 
+/// Constants the hardware puts in a vertex thread's registers before it starts:
+/// the first registers of one buffer, from g1 on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Constants {
+    pub slot: usize,
+    /// Of 32 bytes each.
+    pub registers: u32,
+}
+
+/// The most registers of constants.
+pub const MAX_CONSTANT_REGISTERS: u32 = 16;
+
+/// What `compile` expects in the registers, for the caller to set up: the
+/// buffer a vertex shader reads the most elements of by a constant index. The
+/// hardware takes it from a multiple of 32 bytes.
+pub fn constants(p: &Program, buffers: &Buffers) -> Option<Constants> {
+    if p.stage != Stage::Vertex {
+        return None;
+    }
+    let mut read = vec![std::collections::BTreeSet::new(); ir::BUFFERS];
+    for (n, i) in p.inst.iter().enumerate() {
+        let slot = i.imm as usize;
+        if i.op != Op::Load || slot >= ir::BUFFERS || !buffers[slot].offset.is_multiple_of(32) {
+            continue;
+        }
+        if let (None, at) = index_at(p, n)
+            && at < buffers[slot].dwords.min(8 * MAX_CONSTANT_REGISTERS)
+        {
+            read[slot].insert(at);
+        }
+    }
+    let (slot, elements) = read.iter().enumerate().max_by_key(|(_, e)| e.len())?;
+    let last = elements.last()?;
+    Some(Constants {
+        slot,
+        registers: last / 8 + 1,
+    })
+}
+
+/// The element a load reads, if it is among the constants in registers.
+fn pushed(p: &Program, at: usize, constants: Option<Constants>) -> Option<u32> {
+    let c = constants?;
+    let i = p.inst[at];
+    if i.op != Op::Load || i.imm as usize != c.slot {
+        return None;
+    }
+    match index_at(p, at) {
+        (None, element) if element < 8 * c.registers => Some(element),
+        _ => None,
+    }
+}
+
 /// The accesses that can be merged, by instruction: up to four reads, or four
 /// writes, of one buffer at consecutive elements.
-fn groups(p: &Program, buffers: &Buffers) -> Vec<Option<Member>> {
+fn groups(p: &Program, buffers: &Buffers, constants: Option<Constants>) -> Vec<Option<Member>> {
     let mut out: Vec<Option<Member>> = vec![None; p.inst.len()];
     for (n, first) in p.inst.iter().enumerate() {
-        if !matches!(first.op, Op::Load | Op::Write) || out[n].is_some() {
+        let in_registers = |at| pushed(p, at, constants).is_some();
+        if !matches!(first.op, Op::Load | Op::Write) || out[n].is_some() || in_registers(n) {
             continue;
         }
         let slot = first.imm as usize;
@@ -225,6 +278,9 @@ fn groups(p: &Program, buffers: &Buffers) -> Vec<Option<Member>> {
                 break;
             }
             let next = offset.wrapping_add(members.len() as u32);
+            if in_registers(m) {
+                continue;
+            }
             if i.op == first.op && i.imm == first.imm && index_at(p, m) == (base, next) {
                 members.push(m);
             } else if !harmless(i.op) {
@@ -598,12 +654,15 @@ fn attempt(
         .inst
         .iter()
         .any(|i| i.op == Op::Input && i.imm >= 4 * ir::SYSTEM_LOCATION);
+    let constants = constants(p, buffers);
+    // a vertex shader's constants come before its attributes
+    let pushed_registers = constants.map_or(0, |c| c.registers);
     let payload = match p.stage {
         Stage::Fragment => PLANES + 2 * locations(Op::Input, 0),
-        Stage::Vertex => 1 + attributes + u32::from(numbered),
+        Stage::Vertex => 1 + pushed_registers + attributes + u32::from(numbered),
         Stage::Compute => LOCAL + 3 * (simd / 8),
     };
-    let merged = groups(p, buffers);
+    let merged = groups(p, buffers, constants);
     let longest = |op: Op| {
         let of = p.inst.iter().zip(&merged).filter(|(i, _)| i.op == op);
         of.filter_map(|(_, m)| m.map(|m| m.of)).max().unwrap_or(0)
@@ -784,7 +843,7 @@ fn attempt(
         match i.op {
             Op::Input if vertex => {
                 let location = (i.imm / 4).min(attributes);
-                let from = Src::Halves(1 + location, i.imm % 4);
+                let from = Src::Halves(1 + pushed_registers + location, i.imm % 4);
                 e.op(eu::MOV, 0, dst, from, Src::None);
             }
             Op::Input => {
@@ -933,6 +992,11 @@ fn attempt(
                     e.code.push(send);
                 }
                 let from = Src::Grf(message + length + component);
+                e.op(eu::MOV, 0, dst, from, Src::None);
+            }
+            Op::Load if pushed(p, n, constants).is_some() => {
+                let element = pushed(p, n, constants).unwrap_or(0);
+                let from = Src::Scalar(1 + element / 8, element % 8);
                 e.op(eu::MOV, 0, dst, from, Src::None);
             }
             Op::Load | Op::Write | Op::Atomic | Op::Cmpxchg => {

@@ -198,6 +198,20 @@ too, and the render target write without a header writes only covered ones.
 mask, `3DSTATE_PS` dword 2 bit 30, for shaders that sample or take derivatives;
 it changed nothing in that test, and we leave it clear.
 
+## Constants in registers
+
+From `capture.exe drawconst`, a vertex shader reading root constants.
+
+- `3DSTATE_CONSTANT_VS` `0x78150005`: dword 1 the registers (32 bytes each) of
+  buffer 0, dword 3 its address, a multiple of 32, with the cache control in bits
+  4:0. The address is a GPU address, not an offset from the dynamic state base,
+  because of `INSTPM` bit 6, which the preamble sets.
+- The URB space they pass through: `3DSTATE_PUSH_CONSTANT_ALLOC_VS`
+  `0x79120000, 0x0002000E`, the same command for PS, GS, HS and DS with 0.
+- The thread gets them from g1 on, before its vertex data.
+- A constant buffer bound as a descriptor Intel's driver does not push: its
+  shader reads the whole of it in one block message.
+
 ## Several draws in a batch
 
 Intel's batches hold several draws (`capture.exe drawd16`). The preamble, the
