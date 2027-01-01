@@ -22,6 +22,8 @@
  *        capture.exe drawd16            draw with a D16 depth buffer
  *        capture.exe drawfour           draw into four render targets
  *        capture.exe drawfourkill       the same, discarding
+ *        capture.exe drawconstboth      and in both
+ *        capture.exe drawconstps        the same in the pixel shader
  *        capture.exe drawconst          a vertex shader reading root constants
  *        capture.exe drawkill           draw with a pixel shader that discards
  *        capture.exe drawderiv          draw with a pixel shader taking derivatives
@@ -453,6 +455,10 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         "V vs(float2 position : POSITION, float4 color : COLOR, float2 uv : TEXCOORD)\n"
         "{ V v; v.position = float4(position + k[0].xy, 0.5, 1);\n"
         "  v.color = color * k[1] + k[2] * k[3] + k[4] * k[5] + k[6] * k[7]; v.uv = uv; return v; }\n";
+    static const char constps_hlsl[] =
+        "struct V { float4 position : SV_Position; float4 color : COLOR; float2 uv : TEXCOORD; };\n"
+        "cbuffer K { float4 k[8]; };\n"
+        "float4 ps(V v) : SV_Target { return v.color * k[1] + k[2] * k[3] + k[4] * k[5] + k[6] * k[7]; }\n";
     const D3D_SHADER_MACRO macros[] = { { state == 7 ? "KILL" : state == 8 ? "DERIV" : "TEXTURED", "1" }, { state == 5 ? "TWO" : state == 6 ? "BIAS" : "ONE", "1" }, { NULL, NULL } };
     static const char four_hlsl[] =
         "struct V { float4 position : SV_Position; float4 color : COLOR; float2 uv : TEXCOORD; };\n"
@@ -465,9 +471,9 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         "  O o; o.a = v.color; o.b = v.color.gbra; o.c = v.color * 0.5; o.d = float4(v.uv, 0, 1); return o; }\n";
     const D3D_SHADER_MACRO cut[] = { { "CUT", "1" }, { NULL, NULL } };
     ID3DBlob *vs, *ps, *rsb, *err = NULL;
-    const char *vs_source = state == 3 ? ids_hlsl : state == 13 ? const_hlsl : hlsl;
+    const char *vs_source = state == 3 ? ids_hlsl : state == 13 || state == 15 ? const_hlsl : hlsl;
     CHECK(D3DCompile(vs_source, strlen(vs_source), NULL, NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, &err));
-    const char *ps_source = (state == 11 || state == 12) ? four_hlsl : hlsl;
+    const char *ps_source = (state == 11 || state == 12) ? four_hlsl : state >= 14 ? constps_hlsl : hlsl;
     CHECK(D3DCompile(ps_source, strlen(ps_source), NULL, state == 12 ? cut : textured || state == 7 || state == 8 ? macros : NULL, NULL, "ps", "ps_5_0", 0, 0, &ps, &err));
 
     D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
@@ -491,10 +497,10 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     samplers[1].AddressU = samplers[1].AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     D3D12_ROOT_SIGNATURE_DESC rsd = { textured ? 1u : 0u, &param, textured ? (state == 5 ? 2u : 1u) : 0u, samplers,
                                       D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
-    if (state == 13) {
+    if (state >= 13) {
         param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         param.Constants = { 0, 0, 32 };
-        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        param.ShaderVisibility = state == 13 ? D3D12_SHADER_VISIBILITY_VERTEX : state == 14 ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_ALL;
         rsd.NumParameters = 1;
     }
     ID3D12RootSignature *rs;
@@ -635,7 +641,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
     cl->SetGraphicsRootSignature(rs);
     cl->SetPipelineState(pso);
-    if (state == 13) {
+    if (state >= 13) {
         // values to find in a capture; only k[1] changes what is drawn
         float k[32];
         for (int i = 0; i < 32; i++) k[i] = i < 4 ? 0.0f : i < 8 ? 1.0f : 1e-6f * (float)i;
@@ -712,7 +718,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
 int main(int argc, char **argv)
 {
     int is_compute = argc > 1 && !strcmp(argv[1], "compute");
-    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : argc > 1 && !strcmp(argv[1], "drawbias") ? 6 : argc > 1 && !strcmp(argv[1], "drawkill") ? 7 : argc > 1 && !strcmp(argv[1], "drawderiv") ? 8 : argc > 1 && !strcmp(argv[1], "drawstencil") ? 9 : argc > 1 && !strcmp(argv[1], "drawd16") ? 10 : argc > 1 && !strcmp(argv[1], "drawfour") ? 11 : argc > 1 && !strcmp(argv[1], "drawfourkill") ? 12 : argc > 1 && !strcmp(argv[1], "drawconst") ? 13 : 0;
+    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : argc > 1 && !strcmp(argv[1], "drawbias") ? 6 : argc > 1 && !strcmp(argv[1], "drawkill") ? 7 : argc > 1 && !strcmp(argv[1], "drawderiv") ? 8 : argc > 1 && !strcmp(argv[1], "drawstencil") ? 9 : argc > 1 && !strcmp(argv[1], "drawd16") ? 10 : argc > 1 && !strcmp(argv[1], "drawfour") ? 11 : argc > 1 && !strcmp(argv[1], "drawfourkill") ? 12 : argc > 1 && !strcmp(argv[1], "drawconst") ? 13 : argc > 1 && !strcmp(argv[1], "drawconstps") ? 14 : argc > 1 && !strcmp(argv[1], "drawconstboth") ? 15 : 0;
     int is_draw = state || (argc > 1 && (!strcmp(argv[1], "draw") || !strcmp(argv[1], "drawtex")));
     if (is_draw) out_mode = argv[1];
     UINT64 bytes = argc > 1 && !is_compute && !is_draw ? strtoull(argv[1], NULL, 0) : 4096;

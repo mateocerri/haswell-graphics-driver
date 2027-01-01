@@ -1169,6 +1169,33 @@ fn constants(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<usize, 
     Ok(wrong.count())
 }
 
+/// The same in both shaders, the pixel shader's inputs after its constants.
+fn constants_both(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<usize, i32> {
+    let draw = |vertex, value| Step {
+        add: true,
+        push: Some(value),
+        ..Step::new(vertex, "constants_both_frag")
+    };
+    let steps = [
+        draw("constants_half_vert", [1.0, 2.0, 3.0, 4.0]),
+        draw("constants_vert", [10.0, 20.0, 30.0, 40.0]),
+    ];
+    let scene = Scene {
+        colors: &[RGBA32F],
+        clear: [0.0; 4],
+        depth: None,
+        streams: &[],
+        attributes: &[],
+        steps: &steps,
+    };
+    let out = render(gpu, queue, command_pool, &scene)?;
+    let wrong = out[0].chunks(4).enumerate().filter(|(i, pixel)| {
+        let upper = i % (SIDE as usize) + i / (SIDE as usize) < SIDE as usize - 1;
+        differs(pixel, [if upper { 110.0 } else { 100.0 }; 4], 1e-3)
+    });
+    Ok(wrong.count())
+}
+
 fn differs(pixel: &[u32], want: [f32; 4], tolerance: f32) -> bool {
     pixel
         .iter()
@@ -1191,6 +1218,7 @@ pub fn run(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<bool, i32
         ("d16", d16(gpu, queue, command_pool)?),
         ("push", pushed(gpu, queue, command_pool)?),
         ("constants", constants(gpu, queue, command_pool)?),
+        ("constants-2", constants_both(gpu, queue, command_pool)?),
         ("stencil", stencil_case(gpu, queue, command_pool, false)?),
         ("stencil-set", stencil_case(gpu, queue, command_pool, true)?),
     ];

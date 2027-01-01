@@ -1377,6 +1377,13 @@ fn half(value: f32) -> u16 {
 
 /// Runs one command. The GPU is idle between them: draws are waited for, and the
 /// rest is done by the CPU.
+/// Where the hardware takes a shader's constants from, and how many registers.
+fn in_registers(program: &Program, buffers: &Buffers) -> Option<(u32, u32)> {
+    let c = codegen::constants(program, buffers)?;
+    let address = Pipeline3d::BUFFER_BASE + u64::from(buffers[c.slot].offset);
+    Some((address as u32, c.registers))
+}
+
 pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
     match *work {
         Work::DrawIndirect {
@@ -1604,12 +1611,8 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 attributes: &attributes,
                 vertex,
                 pixel,
-                constants: codegen::constants(&pipeline.vertex, &buffers).map(|c| {
-                    (
-                        (base + u64::from(buffers[c.slot].offset)) as u32,
-                        c.registers,
-                    )
-                }),
+                constants: in_registers(&pipeline.vertex, &buffers),
+                pixel_constants: in_registers(&pipeline.pixel, &buffers),
                 textures: &textures,
                 kills: pipeline.pixel.inst.iter().any(|i| i.op == Op::Discard),
                 locations: pipeline.locations,

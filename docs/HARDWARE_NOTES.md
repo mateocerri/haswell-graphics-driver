@@ -209,6 +209,10 @@ From `capture.exe drawconst`, a vertex shader reading root constants.
 - The URB space they pass through: `3DSTATE_PUSH_CONSTANT_ALLOC_VS`
   `0x79120000, 0x0002000E`, the same command for PS, GS, HS and DS with 0.
 - The thread gets them from g1 on, before its vertex data.
+- `3DSTATE_CONSTANT_PS` `0x78170005` has the same form. `3DSTATE_PS` dword 4 bit
+  11 turns the constants on; they start at the dispatch GRF start register, and
+  the setup data follows them.
+- With both shaders using them: PS space `0x00020003`, VS `0x00050003`.
 - A constant buffer bound as a descriptor Intel's driver does not push: its
   shader reads the whole of it in one block message.
 

@@ -388,6 +388,7 @@ struct Pipe {
     stencil: Option<[u32; 2]>,
     /// Registers of vertex constants, and where they are.
     constants: (u32, u32),
+    pixel_constants: (u32, u32),
     /// The index format, first and last byte, and the vertex added to each.
     indices: Option<[u32; 4]>,
     instances: u32,
@@ -403,6 +404,7 @@ impl Default for Pipe {
             depth: None,
             stencil: None,
             constants: (0, 0),
+            pixel_constants: (0, 0),
             indices: None,
             instances: 1,
             first_instance: 0,
@@ -432,15 +434,17 @@ fn begin_batch(p: &mut Vec<u32>) {
         BASE + DYNAMIC_AREA,
         BASE + SHADER_AREA,
     );
-    // the URB space constants pass through, as captured: 14 KB to the vertex
-    // stage from 2 KB on, none to the others
-    for (command, space) in [
-        (0x16, 0),
-        (0x12, 0x0002_000E),
+    // the URB space constants pass through, as captured for a draw whose two
+    // shaders read some: offset and size for pixel, then vertex, then none for
+    // the stages not used
+    let spaces = [
+        (0x16, 0x0002_0003),
+        (0x12, 0x0005_0003),
         (0x15, 0),
         (0x13, 0),
         (0x14, 0),
-    ] {
+    ];
+    for (command, space) in spaces {
         p.extend_from_slice(&[0x7900_0000 | (command << 16), space]);
     }
 }
@@ -555,12 +559,14 @@ fn draw_commands(p: &mut Vec<u32>, job: &Job, first: bool) {
         // different paths
         0x0408_0000,
         0,
-        0x6580_1401,
+        // bit 11: constants in registers
+        0x6580_1401 | (u32::from(pipe.pixel_constants.0 != 0) << 11),
         0x0004_0000,
         0,
         0,
     ]); // PS, SIMD8 only
-    emit(&[0x7817_0005, 0, 0, 5, 0, 0, 0]); // CONSTANT_PS
+    let (registers, address) = pipe.pixel_constants;
+    emit(&[0x7817_0005, registers, 0, address | 5, 0, 0, 0]); // CONSTANT_PS
     if first {
         emit(&[0x790D_0002, 0, 0x8888_8888, 0x8888_8888]); // MULTISAMPLE: 1x
     }
@@ -1131,6 +1137,8 @@ pub struct Draw<'a> {
     /// The address and registers of the vertex shader's constants, as
     /// `codegen::constants` asks for them: a multiple of 32 bytes.
     pub constants: Option<(u32, u32)>,
+    /// The same for the pixel shader.
+    pub pixel_constants: Option<(u32, u32)>,
     /// By location.
     pub attributes: &'a [Attribute],
     /// Kernels from `codegen::compile`.
@@ -1304,10 +1312,11 @@ impl Pipeline3d {
         {
             return Err("unsupported vertex input".into());
         }
-        if let Some((address, registers)) = d.constants
-            && (!address.is_multiple_of(32) || registers > codegen::MAX_CONSTANT_REGISTERS)
-        {
-            return Err("unsupported vertex constants".into());
+        let pushed = d.constants.into_iter().chain(d.pixel_constants);
+        if pushed.into_iter().any(|(address, registers)| {
+            !address.is_multiple_of(32) || registers > codegen::MAX_CONSTANT_REGISTERS
+        }) {
+            return Err("unsupported constants".into());
         }
         if d.vertex.len() > PIXEL_KERNEL_DWORDS || d.pixel.len() > PIXEL_KERNEL_DWORDS {
             return Err("shader too long".into());
@@ -1382,6 +1391,8 @@ impl Pipeline3d {
             .chain(d.indices.map(|i| (i.address, u64::from(i.bytes))))
             .chain(
                 d.constants
+                    .into_iter()
+                    .chain(d.pixel_constants)
                     .map(|(a, registers)| (a, 32 * u64::from(registers))),
             );
         let overlaps = reads.into_iter().any(|(address, bytes)| {
@@ -1440,6 +1451,9 @@ impl Pipeline3d {
                 .stencil
                 .map(|s| [0x8A00_0000 | (2 * s.pitch - 1), s.address]),
             constants: d.constants.map_or((0, 0), |(a, registers)| (registers, a)),
+            pixel_constants: d
+                .pixel_constants
+                .map_or((0, 0), |(a, registers)| (registers, a)),
             indices: d.indices.map(|i| {
                 let format = if i.wide { 2 } else { 1 };
                 let last = i.address + i.bytes.saturating_sub(1);

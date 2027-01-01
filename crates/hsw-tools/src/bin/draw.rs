@@ -336,6 +336,7 @@ fn direct_test(dev: &mut Device, vertex: &Program, pixel: &Program) -> Result<i3
             flat: 0,
             textures: &[],
             constants: None,
+            pixel_constants: None,
             more_targets: [None; 3],
             kills: false,
             target: Target {

@@ -47,6 +47,7 @@ Not released yet.
   the frame rate of Sascha Willems' `pipelines` example
 - Vertex and fragment shaders compute and load each value once: `pipelines`
   went from 37 to 55 frames a second
+- Fragment shaders too get their most read uniforms in registers
 - A vertex shader's uniforms arrive in its registers instead of being read from
   memory: `pipelines` went from 61 to 71 frames a second
 - Four render targets

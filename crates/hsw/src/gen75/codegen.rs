@@ -204,8 +204,9 @@ fn harmless(op: Op) -> bool {
     )
 }
 
-/// Constants the hardware puts in a vertex thread's registers before it starts:
-/// the first registers of one buffer, from g1 on.
+/// Constants the hardware puts in a thread's registers before it starts: the
+/// first registers of one buffer, from g1 on in a vertex thread and in a pixel
+/// thread from g4 on, where the inputs' planes then move up.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Constants {
     pub slot: usize,
@@ -217,10 +218,10 @@ pub struct Constants {
 pub const MAX_CONSTANT_REGISTERS: u32 = 16;
 
 /// What `compile` expects in the registers, for the caller to set up: the
-/// buffer a vertex shader reads the most elements of by a constant index. The
+/// buffer a graphics shader reads the most elements of by a constant index. The
 /// hardware takes it from a multiple of 32 bytes.
 pub fn constants(p: &Program, buffers: &Buffers) -> Option<Constants> {
-    if p.stage != Stage::Vertex {
+    if p.stage == Stage::Compute {
         return None;
     }
     let mut read = vec![std::collections::BTreeSet::new(); ir::BUFFERS];
@@ -658,7 +659,7 @@ fn attempt(
     // a vertex shader's constants come before its attributes
     let pushed_registers = constants.map_or(0, |c| c.registers);
     let payload = match p.stage {
-        Stage::Fragment => PLANES + 2 * locations(Op::Input, 0),
+        Stage::Fragment => PLANES + pushed_registers + 2 * locations(Op::Input, 0),
         Stage::Vertex => 1 + pushed_registers + attributes + u32::from(numbered),
         Stage::Compute => LOCAL + 3 * (simd / 8),
     };
@@ -848,7 +849,7 @@ fn attempt(
             }
             Op::Input => {
                 let (location, component) = (i.imm / 4, i.imm % 4);
-                let plane = PLANES + 2 * location + component / 2;
+                let plane = PLANES + pushed_registers + 2 * location + component / 2;
                 e.code
                     .push(eu::pln(dst, plane, (component % 2) * 4, BARYCENTRICS));
             }
@@ -996,7 +997,8 @@ fn attempt(
             }
             Op::Load if pushed(p, n, constants).is_some() => {
                 let element = pushed(p, n, constants).unwrap_or(0);
-                let from = Src::Scalar(1 + element / 8, element % 8);
+                let first = if vertex { 1 } else { PLANES };
+                let from = Src::Scalar(first + element / 8, element % 8);
                 e.op(eu::MOV, 0, dst, from, Src::None);
             }
             Op::Load | Op::Write | Op::Atomic | Op::Cmpxchg => {
