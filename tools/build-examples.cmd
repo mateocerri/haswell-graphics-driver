@@ -36,6 +36,7 @@ for %%e in (renderheadless computeheadless) do (
 rem Windowed triangle: base framework plus Dear ImGui (overlay) and KTX headers. Not run here: it needs the GPU.
 cl /nologo /std:c++20 /O2 /EHsc /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /DVK_USE_PLATFORM_WIN32_KHR ^
    /DVK_EXAMPLE_SHADERS_DIR=\"third_party/sascha-examples/shaders/\" ^
+   /DVK_EXAMPLE_ASSETS_DIR=\"third_party/sascha-examples/assets/\" ^
    /Ithird_party\Vulkan-Headers\include /Ithird_party\glm /I%SRC%\base /I%SRC%\external\ktx\include ^
    %SRC%\examples\triangle\triangle.cpp ^
    %SRC%\base\vulkanexamplebase.cpp %SRC%\base\VulkanBuffer.cpp %SRC%\base\VulkanDebug.cpp ^
