@@ -171,7 +171,6 @@ pub(super) unsafe extern "system" fn cmd_set_line_width(_: CommandsHandle, _: f3
 pub(super) unsafe extern "system" fn cmd_set_depth_bias(_: CommandsHandle, _: f32, _: f32, _: f32) {
 }
 pub(super) unsafe extern "system" fn cmd_set_depth_bounds(_: CommandsHandle, _: f32, _: f32) {}
-pub(super) unsafe extern "system" fn cmd_set_stencil(_: CommandsHandle, _: u32, _: u32) {}
 
 /// There are no multisampled images to resolve.
 pub(super) unsafe extern "system" fn cmd_resolve_image(

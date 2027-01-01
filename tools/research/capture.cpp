@@ -18,6 +18,8 @@
  *        capture.exe drawids            vertex and instance numbers, a per-instance input
  *        capture.exe drawsampler        drawtex with other filters and address modes
  *        capture.exe drawsampler2       drawtex sampling through two samplers
+ *        capture.exe drawstencil        draw with a D32S8 buffer and the stencil test
+ *        capture.exe drawd16            draw with a D16 depth buffer
  *        capture.exe drawkill           draw with a pixel shader that discards
  *        capture.exe drawderiv          draw with a pixel shader taking derivatives
  *        capture.exe drawbias           drawtex with a level-of-detail bias in the shader
@@ -444,7 +446,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     ID3DBlob *vs, *ps, *rsb, *err = NULL;
     const char *vs_source = state == 3 ? ids_hlsl : hlsl;
     CHECK(D3DCompile(vs_source, strlen(vs_source), NULL, NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, &err));
-    CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, textured || state >= 7 ? macros : NULL, NULL, "ps", "ps_5_0", 0, 0, &ps, &err));
+    CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, textured || state == 7 || state == 8 ? macros : NULL, NULL, "ps", "ps_5_0", 0, 0, &ps, &err));
 
     D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
     D3D12_ROOT_PARAMETER param = {};
@@ -507,6 +509,26 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         pd.DepthStencilState.DepthWriteMask = state == 1 ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
         pd.DepthStencilState.DepthFunc = state == 1 ? D3D12_COMPARISON_FUNC_LESS : D3D12_COMPARISON_FUNC_GREATER_EQUAL;
         pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    }
+    if (state == 9) {
+        D3D12_DEPTH_STENCIL_DESC *z = &pd.DepthStencilState;
+        z->DepthEnable = TRUE;
+        z->DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        z->DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        z->StencilEnable = TRUE;
+        z->StencilReadMask = 0x5A;
+        z->StencilWriteMask = 0xA5;
+        z->FrontFace = { D3D12_STENCIL_OP_REPLACE, D3D12_STENCIL_OP_INCR_SAT, D3D12_STENCIL_OP_INVERT,
+                         D3D12_COMPARISON_FUNC_EQUAL };
+        z->BackFace = { D3D12_STENCIL_OP_DECR, D3D12_STENCIL_OP_ZERO, D3D12_STENCIL_OP_INCR,
+                        D3D12_COMPARISON_FUNC_NOT_EQUAL };
+        pd.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    }
+    if (state == 10) {
+        pd.DepthStencilState.DepthEnable = TRUE;
+        pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        pd.DSVFormat = DXGI_FORMAT_D16_UNORM;
     }
     ID3D12PipelineState *pso;
     CHECK(d->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)));
@@ -576,9 +598,10 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     cl->RSSetScissorRects(1, &scissor);
     D3D12_CPU_DESCRIPTOR_HANDLE dsv = {};
     D3D12_INDEX_BUFFER_VIEW indices = {};
-    if (state == 1 || state == 2) {
+    if (state == 1 || state == 2 || state >= 9) {
         D3D12_RESOURCE_DESC depth = image;
-        depth.Format = DXGI_FORMAT_D32_FLOAT;
+        depth.Format = state == 9 ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                     : state == 10 ? DXGI_FORMAT_D16_UNORM : DXGI_FORMAT_D32_FLOAT;
         depth.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         ID3D12Resource *depth_buffer;
         CHECK(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &depth, D3D12_RESOURCE_STATE_DEPTH_WRITE,
@@ -588,7 +611,9 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         CHECK(d->CreateDescriptorHeap(&dh, IID_PPV_ARGS(&dsvs)));
         dsv = dsvs->GetCPUDescriptorHandleForHeapStart();
         d->CreateDepthStencilView(depth_buffer, NULL, dsv);
-        cl->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, state == 1 ? 1.0f : 0.25f, 0, 0, NULL);
+        cl->ClearDepthStencilView(dsv, state == 9 ? D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL : D3D12_CLEAR_FLAG_DEPTH,
+                                  state == 2 ? 0.25f : 1.0f, 0x11, 0, NULL);
+        if (state == 9) cl->OMSetStencilRef(0x33);
         const float black[4] = { 0, 0, 0, 0 };
         cl->ClearRenderTargetView(rtv, black, 0, NULL);
 
@@ -603,7 +628,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         indices.SizeInBytes = state == 1 ? sizeof half : sizeof full;
         indices.Format = state == 1 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
     }
-    cl->OMSetRenderTargets(1, &rtv, FALSE, state == 1 || state == 2 ? &dsv : NULL);
+    cl->OMSetRenderTargets(1, &rtv, FALSE, state == 1 || state == 2 || state >= 9 ? &dsv : NULL);
     cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl->IASetVertexBuffers(0, 1, &view);
     if (state == 3) {
@@ -635,7 +660,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
 int main(int argc, char **argv)
 {
     int is_compute = argc > 1 && !strcmp(argv[1], "compute");
-    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : argc > 1 && !strcmp(argv[1], "drawbias") ? 6 : argc > 1 && !strcmp(argv[1], "drawkill") ? 7 : argc > 1 && !strcmp(argv[1], "drawderiv") ? 8 : 0;
+    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : argc > 1 && !strcmp(argv[1], "drawbias") ? 6 : argc > 1 && !strcmp(argv[1], "drawkill") ? 7 : argc > 1 && !strcmp(argv[1], "drawderiv") ? 8 : argc > 1 && !strcmp(argv[1], "drawstencil") ? 9 : argc > 1 && !strcmp(argv[1], "drawd16") ? 10 : 0;
     int is_draw = state || (argc > 1 && (!strcmp(argv[1], "draw") || !strcmp(argv[1], "drawtex")));
     if (is_draw) out_mode = argv[1];
     UINT64 bytes = argc > 1 && !is_compute && !is_draw ? strtoull(argv[1], NULL, 0) : 4096;

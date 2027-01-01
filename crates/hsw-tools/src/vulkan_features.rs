@@ -22,6 +22,11 @@ pub struct Step {
     pub depth: Option<(u32, bool)>,
     /// Front and back faces.
     pub stencil: Option<[Stencil; 2]>,
+    /// The masks and references of `stencil` are set by commands, and the
+    /// pipeline is given others.
+    pub dynamic: bool,
+    /// Added to what is there instead of replacing it.
+    pub add: bool,
 }
 
 impl Step {
@@ -34,6 +39,8 @@ impl Step {
             first_vertex: 0,
             depth: None,
             stencil: None,
+            dynamic: false,
+            add: false,
         }
     }
 }
@@ -247,6 +254,13 @@ pub fn render(
         }
         for (step, &pipeline) in scene.steps.iter().zip(&pipelines) {
             (f.cmd_bind_pipeline)(commands, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            if let (true, Some(faces)) = (step.dynamic, step.stencil) {
+                for (face, s) in [(1, faces[0]), (2, faces[1])] {
+                    (f.cmd_set_stencil_compare_mask)(commands, face, s[4]);
+                    (f.cmd_set_stencil_write_mask)(commands, face, s[5]);
+                    (f.cmd_set_stencil_reference)(commands, face, s[6]);
+                }
+            }
             (f.cmd_draw)(commands, step.vertices, 1, step.first_vertex, 0);
         }
         (f.cmd_end_render_pass)(commands);
@@ -405,7 +419,12 @@ fn pipeline(
         alpha_to_coverage_enable: 0,
         alpha_to_one_enable: 0,
     };
-    let stencil = step.stencil.unwrap_or([[0; 7]; 2]);
+    let mut stencil = step.stencil.unwrap_or([[0; 7]; 2]);
+    if step.dynamic {
+        for face in &mut stencil {
+            face[4..].fill(0x5A);
+        }
+    }
     let depth_state = vk::PipelineDepthStencilStateCreateInfo {
         s_type: 25,
         next: null(),
@@ -422,12 +441,12 @@ fn pipeline(
     };
     let targets = vec![
         vk::PipelineColorBlendAttachmentState {
-            blend_enable: 0,
+            blend_enable: u32::from(step.add),
             src_color: 1,
-            dst_color: 0,
+            dst_color: u32::from(step.add),
             color_op: 0,
             src_alpha: 1,
-            dst_alpha: 0,
+            dst_alpha: u32::from(step.add),
             alpha_op: 0,
             color_write_mask: 0xF,
         };
@@ -443,6 +462,18 @@ fn pipeline(
         attachments: targets.as_ptr(),
         blend_constants: [0.0; 4],
     };
+    let states = [
+        vk::DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+        vk::DYNAMIC_STATE_STENCIL_WRITE_MASK,
+        vk::DYNAMIC_STATE_STENCIL_REFERENCE,
+    ];
+    let dynamic = vk::PipelineDynamicStateCreateInfo {
+        s_type: 27,
+        next: null(),
+        flags: 0,
+        state_count: 3,
+        states: states.as_ptr(),
+    };
     let info = vk::GraphicsPipelineCreateInfo {
         s_type: vk::structure_type::GRAPHICS_PIPELINE_CREATE_INFO,
         next: null(),
@@ -457,7 +488,7 @@ fn pipeline(
         multisample: &multisample,
         depth_stencil: &depth_state,
         color_blend: &blend,
-        dynamic: null(),
+        dynamic: if step.dynamic { &dynamic } else { null() },
         layout,
         render_pass: pass,
         subpass: 0,
@@ -745,6 +776,270 @@ fn derivatives(gpu: &Gpu, queue: *mut c_void, command_pool: u64, half: bool) -> 
     Ok(wrong.count())
 }
 
+/* ---- depth and stencil ---- */
+
+/// A draw of the stencil case: what it covers, at which depth, facing which
+/// way, and its tests.
+struct Mark {
+    vertex: &'static str,
+    fragment: &'static str,
+    half: bool,
+    back: bool,
+    z: f32,
+    color: [f32; 4],
+    depth: Option<(u32, bool)>,
+    stencil: [Stencil; 2],
+}
+
+// VkStencilOp
+const KEEP: u32 = 0;
+const ZERO: u32 = 1;
+const REPLACE: u32 = 2;
+const INCREMENT_CLAMP: u32 = 3;
+const DECREMENT_CLAMP: u32 = 4;
+const INVERT: u32 = 5;
+const INCREMENT_WRAP: u32 = 6;
+const DECREMENT_WRAP: u32 = 7;
+// VkCompareOp
+const NEVER: u32 = 0;
+const EQUAL: u32 = 2;
+const GREATER: u32 = 4;
+const NOT_EQUAL: u32 = 5;
+const ALWAYS: u32 = 7;
+
+fn compares(op: u32, a: f32, b: f32) -> bool {
+    match op {
+        NEVER => false,
+        LESS => a < b,
+        EQUAL => a == b,
+        3 => a <= b,
+        GREATER => a > b,
+        NOT_EQUAL => a != b,
+        6 => a >= b,
+        _ => true,
+    }
+}
+
+/// VkStencilOpState: fail, pass, depth fail, compare, compare mask, write mask,
+/// reference. Five draws that reach every operation.
+fn marks() -> [Mark; 5] {
+    let blue = [0.0, 0.0, 1.0, 0.0];
+    let alpha = [0.0, 0.0, 0.0, 1.0];
+    let green = [0.0, 1.0, 0.0, 1.0];
+    let both = |s: Stencil| [s, s];
+    let mark = |vertex, half, back, z, depth, stencil| Mark {
+        vertex,
+        fragment: "green_frag",
+        half,
+        back,
+        z,
+        color: green,
+        depth,
+        stencil,
+    };
+    [
+        // the upper half takes 0x33 and depth 0.5
+        Mark {
+            fragment: "blue_frag",
+            color: blue,
+            ..mark(
+                "half_vert",
+                true,
+                false,
+                0.5,
+                Some((LESS, true)),
+                both([KEEP, REPLACE, KEEP, ALWAYS, 0xFF, 0xFF, 0x33]),
+            )
+        },
+        // there it passes and counts up; elsewhere it wraps down
+        mark(
+            "quad_near_vert",
+            false,
+            false,
+            0.3,
+            Some((LESS, false)),
+            both([
+                DECREMENT_WRAP,
+                INCREMENT_CLAMP,
+                KEEP,
+                EQUAL,
+                0xFF,
+                0xFF,
+                0x33,
+            ]),
+        ),
+        // a back face, which takes the other face's state: depth fails in the
+        // upper half, and passes below it
+        mark(
+            "back_vert",
+            false,
+            true,
+            0.5,
+            Some((LESS, false)),
+            [
+                [KEEP, KEEP, KEEP, NEVER, 0xFF, 0xFF, 0],
+                [ZERO, INCREMENT_WRAP, INVERT, LESS, 0xFF, 0xFF, 0x10],
+            ],
+        ),
+        // under masks: only bits 4 to 7 are compared and bits 0 to 5 written
+        Mark {
+            fragment: "alpha_frag",
+            color: alpha,
+            ..mark(
+                "half_near_vert",
+                true,
+                false,
+                0.3,
+                None,
+                both([INVERT, DECREMENT_CLAMP, KEEP, NOT_EQUAL, 0xF0, 0x3F, 0xC5]),
+            )
+        },
+        // fails everywhere but where the bits 1 are set
+        mark(
+            "quad_vert",
+            false,
+            false,
+            0.5,
+            None,
+            both([REPLACE, KEEP, KEEP, GREATER, 0x0F, 0xFF, 0x07]),
+        ),
+    ]
+}
+
+/// The colour a pixel ends with: the marks in green, blue and alpha, and in red
+/// its stencil value.
+fn marked(x: usize, y: usize) -> [f32; 4] {
+    let upper = x + y < SIDE as usize - 1;
+    let (mut stencil, mut z, mut color) = (5u8, 1.0f32, [0.0; 4]);
+    for m in marks() {
+        if m.half && !upper {
+            continue;
+        }
+        let s = m.stencil[usize::from(m.back)];
+        let [fail, pass, depth_fail, compare, read, write, reference] = s;
+        let test = compares(
+            compare,
+            (reference & read) as f32,
+            (u32::from(stencil) & read) as f32,
+        );
+        let deep = m.depth.is_none_or(|(op, _)| compares(op, m.z, z));
+        let op = match (test, deep) {
+            (false, _) => fail,
+            (true, false) => depth_fail,
+            (true, true) => pass,
+        };
+        let new = match op {
+            ZERO => 0,
+            REPLACE => reference as u8,
+            INCREMENT_CLAMP => stencil.saturating_add(1),
+            DECREMENT_CLAMP => stencil.saturating_sub(1),
+            INVERT => !stencil,
+            INCREMENT_WRAP => stencil.wrapping_add(1),
+            DECREMENT_WRAP => stencil.wrapping_sub(1),
+            _ => stencil,
+        };
+        stencil = (stencil & !(write as u8)) | (new & write as u8);
+        if test && deep {
+            color = m.color;
+            if m.depth.is_some_and(|d| d.1) {
+                z = m.z;
+            }
+        }
+    }
+    color[0] = f32::from(stencil);
+    color
+}
+
+const BITS: [&str; 8] = [
+    "bit0_frag",
+    "bit1_frag",
+    "bit2_frag",
+    "bit3_frag",
+    "bit4_frag",
+    "bit5_frag",
+    "bit6_frag",
+    "bit7_frag",
+];
+
+fn stencil_case(
+    gpu: &Gpu,
+    queue: *mut c_void,
+    command_pool: u64,
+    dynamic: bool,
+) -> Result<usize, i32> {
+    let mut steps: Vec<Step> = marks()
+        .iter()
+        .map(|m| Step {
+            depth: m.depth,
+            stencil: Some(m.stencil),
+            dynamic,
+            ..Step::new(m.vertex, m.fragment)
+        })
+        .collect();
+    // each bit of the stencil value adds its weight to red
+    for (bit, fragment) in BITS.iter().enumerate() {
+        let weight = 1 << bit;
+        let face = [KEEP, KEEP, KEEP, EQUAL, weight, 0, 0xFF];
+        steps.push(Step {
+            stencil: Some([face, face]),
+            add: true,
+            ..Step::new("quad_vert", fragment)
+        });
+    }
+    let scene = Scene {
+        colors: &[RGBA32F],
+        clear: [0.0; 4],
+        depth: Some((vk::FORMAT_D32_SFLOAT_S8_UINT, 1.0, 5)),
+        streams: &[],
+        attributes: &[],
+        steps: &steps,
+    };
+    let out = render(gpu, queue, command_pool, &scene)?;
+    let wrong = out[0].chunks(4).enumerate().filter(|(i, pixel)| {
+        let want = marked(i % SIDE as usize, i / SIDE as usize);
+        differs(pixel, want, 0.0)
+    });
+    let wrong: Vec<_> = wrong.collect();
+    if let Some((i, pixel)) = wrong.first() {
+        let want = marked(i % SIDE as usize, i / SIDE as usize);
+        let got = [0, 1, 2, 3].map(|c| f32::from_bits(pixel[c]));
+        println!("pixel {i}: got {got:?}, want {want:?}");
+    }
+    Ok(wrong.len())
+}
+
+/// A 16-bit depth buffer: a near half, then everything behind it.
+fn d16(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<usize, i32> {
+    let scene = Scene {
+        colors: &[RGBA32F],
+        clear: [0.0; 4],
+        depth: Some((vk::FORMAT_D16_UNORM, 1.0, 0)),
+        streams: &[],
+        attributes: &[],
+        steps: &[
+            Step {
+                depth: Some((LESS, true)),
+                ..Step::new("half_near_vert", "blue_frag")
+            },
+            Step {
+                depth: Some((LESS, true)),
+                ..Step::new("quad_vert", "green_frag")
+            },
+        ],
+    };
+    let out = render(gpu, queue, command_pool, &scene)?;
+    let wrong = out[0].chunks(4).enumerate().filter(|(i, pixel)| {
+        let upper = i % (SIDE as usize) + i / (SIDE as usize) < SIDE as usize - 1;
+        let want = if upper {
+            [0.0, 0.0, 1.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0, 1.0]
+        };
+        differs(pixel, want, 0.0)
+    });
+    Ok(wrong.count())
+}
+
 fn differs(pixel: &[u32], want: [f32; 4], tolerance: f32) -> bool {
     pixel
         .iter()
@@ -763,12 +1058,22 @@ pub fn run(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<bool, i32
         println!("{name:<12} {wrong} pixels wrong");
         failed |= wrong != 0;
     }
+    let cases = [
+        ("d16", d16(gpu, queue, command_pool)?),
+        ("stencil", stencil_case(gpu, queue, command_pool, false)?),
+        ("stencil-set", stencil_case(gpu, queue, command_pool, true)?),
+    ];
+    for (name, wrong) in cases {
+        println!("{name:<12} {wrong} pixels wrong");
+        failed |= wrong != 0;
+    }
     Ok(failed)
 }
 
 /// One round for the recycling test.
 pub fn recycle(gpu: &Gpu, queue: *mut c_void, command_pool: u64, n: usize) -> Result<usize, i32> {
     match n % 4 {
+        1 => return stencil_case(gpu, queue, command_pool, n % 8 == 1),
         0 => return discarding(gpu, queue, command_pool),
         2 => return derivatives(gpu, queue, command_pool, true),
         _ => {}

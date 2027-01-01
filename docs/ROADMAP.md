@@ -122,7 +122,7 @@ The largest shared piece. Each step starts by capturing what Intel's driver send
 
 ### M3.2 Pixels
 - [x] L: pixel shaders from SPIR-V, including derivatives and discard
-- [ ] M: depth and stencil, including hierarchical depth (partial: depth only, no stencil yet)
+- [ ] M: depth and stencil, including hierarchical depth (partial: D16, D32 and D32 with stencil; no hierarchical depth, and no partial clears or copies to buffers)
 - [x] M: blending and colour masks
 - [ ] M: several render targets
 - [ ] M: multisampling and resolve

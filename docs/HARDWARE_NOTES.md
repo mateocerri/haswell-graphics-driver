@@ -198,6 +198,22 @@ too, and the render target write without a header writes only covered ones.
 mask, `3DSTATE_PS` dword 2 bit 30, for shaders that sample or take derivatives;
 it changed nothing in that test, and we leave it clear.
 
+## Stencil and 16-bit depth
+
+From `capture.exe drawstencil` and `drawd16`.
+
+- `3DSTATE_DEPTH_BUFFER` dword 1: the format in bits 20:18 is D32_FLOAT 1 or
+  D16_UNORM 5, repeated in `3DSTATE_SF` dword 1 bits 14:12; bit 27 says stencil
+  is written.
+- Stencil is a buffer of its own, a byte a pixel, W-tiled (64 by 64):
+  `3DSTATE_STENCIL_BUFFER` `0x78060001, 0x8A000000 | (2 * pitch - 1), address`.
+- `DEPTH_STENCIL_STATE` dword 0: test 31, front function 30:28, fail 27:25, depth
+  fail 24:22, pass 21:19, writes 18, two sides 15, back function 14:12 and ops
+  11:3. Dword 1: front compare and write masks, back compare and write masks,
+  from the top byte down. The ops: 0 keep, 1 zero, 2 replace, 3 increment and
+  clamp, 4 decrement and clamp, 5 increment, 6 decrement, 7 invert.
+- The references are in `COLOR_CALC_STATE` dword 0: front 31:24, back 23:16.
+
 ## Depth, blending, culling, indices and instancing
 
 From `capture.exe drawstate`, `drawstate2` and `drawids`, which vary every

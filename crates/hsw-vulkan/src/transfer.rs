@@ -26,6 +26,7 @@ const _: () = {
 /// VK_IMAGE_ASPECT_COLOR_BIT and VK_IMAGE_ASPECT_DEPTH_BIT.
 const COLOR: u32 = 1;
 const DEPTH: u32 = 2;
+const STENCIL: u32 = 4;
 
 #[derive(Clone)]
 pub(super) enum Transfer {
@@ -198,12 +199,16 @@ pub(super) unsafe extern "system" fn cmd_clear_depth_stencil_image(
     image: u64,
     _: u32,
     value: *const [u32; 2],
-    _: u32,
-    _: *const c_void,
+    range_count: u32,
+    ranges: *const c_void,
 ) {
+    // VkImageSubresourceRange: aspects, then levels and layers
+    let ranges = slice(ranges.cast::<[u32; 5]>(), range_count);
+    let aspects = ranges.iter().fold(0, |all, r| all | r[0]);
     let work = Work::ClearDepth {
         image: image as *const Image,
-        depth: f32::from_bits((*value)[0]),
+        depth: (aspects & DEPTH != 0).then(|| f32::from_bits((*value)[0])),
+        stencil: (aspects & STENCIL != 0).then_some((*value)[1] as u8),
         area: graphics::WHOLE,
     };
     (*commands).object.list.push(Command::Graphics(work));
@@ -229,10 +234,11 @@ pub(super) unsafe extern "system" fn cmd_clear_attachments(
                     area,
                 }));
             }
-            if a.aspect & DEPTH != 0 {
+            if a.aspect & (DEPTH | STENCIL) != 0 {
                 c.list.push(Command::Graphics(Work::ClearDepth {
                     image: bound.depth,
-                    depth: f32::from_bits(a.value[0]),
+                    depth: (a.aspect & DEPTH != 0).then(|| f32::from_bits(a.value[0])),
+                    stencil: (a.aspect & STENCIL != 0).then_some(a.value[1] as u8),
                     area,
                 }));
             }

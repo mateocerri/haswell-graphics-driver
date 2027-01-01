@@ -1,14 +1,15 @@
 //! Images, render passes and the graphics pipeline.
 //!
-//! One colour attachment in a linear image with an optional D32 depth buffer,
-//! vertex and fragment shaders that may read buffers, and triangles. Stencil,
-//! sampling and writes from graphics shaders are not there yet, and asking for
+//! One colour attachment in a linear image with an optional depth and stencil
+//! buffer, vertex and fragment shaders that may read buffers and textures, and
+//! triangles. Writes from graphics shaders are not there yet, and asking for
 //! them fails.
 
 use hsw::gen75::mip;
 use hsw::gen75::render::{
-    Attribute, AttributeFormat, Blend, BlendFactor, BlendOp, Compare, Cull, Depth, Draw, Format,
-    Indices, Scissor, State, Target, Topology, VertexBinding, Viewport,
+    Attribute, AttributeFormat, Blend, BlendFactor, BlendOp, Compare, Cull, Depth, DepthFormat,
+    Draw, Face, Format, Indices, Scissor, State, Stencil, StencilOp, Target, Topology,
+    VertexBinding, Viewport,
 };
 
 use super::sampler;
@@ -17,10 +18,22 @@ use super::*;
 /// Vertex buffer binding numbers.
 pub(super) const VERTEX_BINDINGS: usize = 16;
 
-/// The colour format, or none for a D32 depth buffer, which the GPU tiles.
+/// Whether a VkFormat holds depth.
+pub(super) fn is_depth(format: u32) -> bool {
+    matches!(
+        format,
+        vk::FORMAT_D16_UNORM | vk::FORMAT_D32_SFLOAT | vk::FORMAT_D32_SFLOAT_S8_UINT
+    )
+}
+
+/// A colour image, or a depth buffer, which the GPU tiles, with the stencil
+/// buffer after it if the format has one.
 #[derive(Clone, Copy)]
 pub(super) struct Image {
+    /// None for depth.
     pub format: Option<Format>,
+    /// The VkFormat of a depth image.
+    depth_format: u32,
     pub width: u32,
     pub height: u32,
     pub pitch: u32,
@@ -33,12 +46,36 @@ pub(super) struct Image {
 
 impl Image {
     pub fn size(&self) -> u64 {
+        self.main_size() + self.stencil_size()
+    }
+
+    /// The colours or the depths.
+    fn main_size(&self) -> u64 {
         // a tiled buffer holds whole tiles of 32 rows
         let rows = match self.format {
             Some(_) => self.rows,
             None => self.rows.next_multiple_of(32),
         };
         u64::from(self.pitch) * u64::from(rows)
+    }
+
+    /// Bytes across a row of stencil tiles, if there is a stencil buffer.
+    fn stencil_pitch(&self) -> Option<u32> {
+        (self.depth_format == vk::FORMAT_D32_SFLOAT_S8_UINT)
+            .then(|| self.width.next_multiple_of(64))
+    }
+
+    fn stencil_size(&self) -> u64 {
+        let rows = self.height.next_multiple_of(64);
+        self.stencil_pitch()
+            .map_or(0, |pitch| u64::from(pitch) * u64::from(rows))
+    }
+
+    fn depth_kind(&self) -> DepthFormat {
+        match self.depth_format {
+            vk::FORMAT_D16_UNORM => DepthFormat::D16Unorm,
+            _ => DepthFormat::D32Float,
+        }
     }
 
     /// Where its first pixel is, for the CPU; nothing if it has no memory or
@@ -94,7 +131,9 @@ pub(super) struct View {
 /// those are cleared.
 pub(super) struct RenderPass {
     subpasses: Vec<(usize, Option<usize>)>,
-    clears: Vec<bool>,
+    /// Of each attachment: whether its colour or depth is cleared, and its
+    /// stencil.
+    clears: Vec<(bool, bool)>,
 }
 
 pub(super) struct Framebuffer {
@@ -134,6 +173,10 @@ pub(super) struct GraphicsPipeline {
     keep: u32,
     /// Absent if set by commands.
     blend_constants: Option<[f32; 4]>,
+    /// The stencil test's faces, and which of their compare masks, write masks
+    /// and references commands set.
+    stencil: Option<[Face; 2]>,
+    dynamic_stencil: [bool; 3],
     /// The test and whether it writes; nothing without a depth test.
     depth: Option<(Compare, bool)>,
     /// Which bindings step once an instance.
@@ -151,6 +194,8 @@ pub(super) struct Bound {
     /// The index buffer, its offset, and whether it holds 32-bit indices.
     indices: (*const Buffer, u64, bool),
     blend_constants: [f32; 4],
+    /// Compare masks, write masks and references, front and back.
+    stencil: [[u8; 2]; 3],
     buffers: [(*const Buffer, u64); VERTEX_BINDINGS],
     viewport: Option<Viewport>,
     scissor: Option<Scissor>,
@@ -167,6 +212,7 @@ impl Default for Bound {
             set: NO_SETS,
             indices: (ptr::null(), 0, false),
             blend_constants: [0.0; 4],
+            stencil: [[0; 2]; 3],
             buffers: [(ptr::null(), 0); VERTEX_BINDINGS],
             viewport: None,
             scissor: None,
@@ -190,7 +236,8 @@ pub(super) enum Work {
     },
     ClearDepth {
         image: *const Image,
-        depth: f32,
+        depth: Option<f32>,
+        stencil: Option<u8>,
         area: Scissor,
     },
     Draw {
@@ -271,17 +318,25 @@ pub(super) unsafe extern "system" fn create_image(
         None => 1,
     };
     let plain = plain && (1..=most).contains(&i.mip_levels);
-    if !plain || (color.is_none() && i.format != vk::FORMAT_D32_SFLOAT) {
+    if !plain || (color.is_none() && !is_depth(i.format)) {
         return vk::ERROR_FEATURE_NOT_PRESENT;
     }
     // tiling is opaque to the application: every image is linear
     let (across, rows) = mip::total(width, height, i.mip_levels);
     let pitch = match color {
         Some(format) => (across * format.bytes()).next_multiple_of(64),
-        None => (width * 4).next_multiple_of(128),
+        None => {
+            let texel = if i.format == vk::FORMAT_D16_UNORM {
+                2
+            } else {
+                4
+            };
+            (width * texel).next_multiple_of(128)
+        }
     };
     *out = handle(Image {
         format: color,
+        depth_format: if color.is_none() { i.format } else { 0 },
         width,
         height,
         pitch,
@@ -354,7 +409,7 @@ pub(super) unsafe extern "system" fn create_image_view(
     let image = (*info).image as *const Image;
     let same = match (*image).format {
         Some(of_image) => format((*info).format) == Some(of_image),
-        None => (*info).format == vk::FORMAT_D32_SFLOAT,
+        None => (*info).format == (*image).depth_format,
     };
     if !same {
         return vk::ERROR_FEATURE_NOT_PRESENT;
@@ -410,16 +465,17 @@ pub(super) unsafe extern "system" fn create_render_pass(
         let depth = depth.map(|d| d.attachment).filter(|&d| d != !0);
         let color = colors[0].attachment as usize;
         let depth = depth.map(|d| d as usize);
-        if !is(color, |f| format(f).is_some())
-            || !depth.is_none_or(|d| is(d, |f| f == vk::FORMAT_D32_SFLOAT))
-        {
+        if !is(color, |f| format(f).is_some()) || !depth.is_none_or(|d| is(d, is_depth)) {
             return vk::ERROR_FEATURE_NOT_PRESENT;
         }
         subpasses.push((color, depth));
     }
     let clears = attachments
         .iter()
-        .map(|a| a.load_op == vk::ATTACHMENT_LOAD_OP_CLEAR)
+        .map(|a| {
+            let clears = |op| op == vk::ATTACHMENT_LOAD_OP_CLEAR;
+            (clears(a.load_op), clears(a.stencil_load_op))
+        })
         .collect();
     *out = handle(RenderPass { subpasses, clears });
     vk::SUCCESS
@@ -584,6 +640,30 @@ fn blend(a: &vk::PipelineColorBlendAttachmentState) -> Option<Blend> {
     })
 }
 
+/// VkStencilOpState: fail, pass, depth fail, compare, compare mask, write mask,
+/// reference.
+fn face(s: &[u32; 7]) -> Face {
+    let op = |op: u32| match op {
+        1 => StencilOp::Zero,
+        2 => StencilOp::Replace,
+        3 => StencilOp::IncrementClamp,
+        4 => StencilOp::DecrementClamp,
+        5 => StencilOp::Invert,
+        6 => StencilOp::Increment,
+        7 => StencilOp::Decrement,
+        _ => StencilOp::Keep,
+    };
+    Face {
+        fail: op(s[0]),
+        pass: op(s[1]),
+        depth_fail: op(s[2]),
+        compare: compare(s[3]),
+        read_mask: s[4] as u8,
+        write_mask: s[5] as u8,
+        reference: s[6] as u8,
+    }
+}
+
 fn compare(op: u32) -> Compare {
     // in the order of VkCompareOp
     const TESTS: [Compare; 8] = [
@@ -675,10 +755,13 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
     // VK_FRONT_FACE_COUNTER_CLOCKWISE
     let front_ccw = raster.front_face == 0;
 
-    let mut depth = None;
+    let (mut depth, mut stencil) = (None, None);
     if let Some(d) = i.depth_stencil.as_ref() {
-        if d.stencil_test_enable != 0 || d.depth_bounds_test_enable != 0 {
-            return Err("stencil and depth bounds are not supported".into());
+        if d.depth_bounds_test_enable != 0 {
+            return Err("depth bounds are not supported".into());
+        }
+        if d.stencil_test_enable != 0 {
+            stencil = Some([face(&d.front), face(&d.back)]);
         }
         if d.depth_test_enable != 0 {
             depth = Some((compare(d.depth_compare_op), d.depth_write_enable != 0));
@@ -731,13 +814,16 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
         });
     }
 
-    let mut dynamic = [false; 3];
+    let mut dynamic = [false; 6];
     if let Some(d) = i.dynamic.as_ref() {
         for &state in slice(d.states, d.state_count) {
             match state {
                 vk::DYNAMIC_STATE_VIEWPORT => dynamic[0] = true,
                 vk::DYNAMIC_STATE_SCISSOR => dynamic[1] = true,
                 vk::DYNAMIC_STATE_BLEND_CONSTANTS => dynamic[2] = true,
+                vk::DYNAMIC_STATE_STENCIL_COMPARE_MASK => dynamic[3] = true,
+                vk::DYNAMIC_STATE_STENCIL_WRITE_MASK => dynamic[4] = true,
+                vk::DYNAMIC_STATE_STENCIL_REFERENCE => dynamic[5] = true,
                 // line width, depth bias and bounds, stencil: nothing uses them
                 2 | 3 | 5..=8 => {}
                 _ => return Err("unsupported dynamic state".into()),
@@ -773,6 +859,8 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
         blend: blending,
         keep,
         blend_constants: (!dynamic[2]).then_some(constants),
+        stencil,
+        dynamic_stencil: [dynamic[3], dynamic[4], dynamic[5]],
         depth,
         per_instance,
     })
@@ -838,10 +926,13 @@ pub(super) unsafe extern "system" fn cmd_begin_render_pass(
     let values = slice(i.clear_values, i.clear_value_count);
     for (at, value) in values.iter().enumerate() {
         let view = framebuffer.views.get(at).and_then(|v| v.as_ref());
-        let (Some(view), Some(true)) = (view, pass.clears.get(at)) else {
+        let (Some(view), Some(&(main, stencil))) = (view, pass.clears.get(at)) else {
             continue;
         };
         let image = view.image;
+        if !main && !(stencil && (*image).format.is_none()) {
+            continue;
+        }
         let work = match (*image).format {
             Some(_) => Work::Clear {
                 image,
@@ -851,7 +942,8 @@ pub(super) unsafe extern "system" fn cmd_begin_render_pass(
             },
             None => Work::ClearDepth {
                 image,
-                depth: f32::from_bits(value[0]),
+                depth: main.then(|| f32::from_bits(value[0])),
+                stencil: stencil.then_some(value[1] as u8),
                 area,
             },
         };
@@ -951,6 +1043,40 @@ pub(super) unsafe extern "system" fn cmd_bind_index_buffer(
 ) {
     // VK_INDEX_TYPE_UINT32
     (*commands).object.bound.indices = (buffer as *const Buffer, offset, index_type == 1);
+}
+
+/// `faces`: front 1, back 2.
+unsafe fn set_stencil(commands: CommandsHandle, what: usize, faces: u32, value: u32) {
+    let bound = &mut (*commands).object.bound;
+    for face in 0..2 {
+        if faces >> face & 1 != 0 {
+            bound.stencil[what][face] = value as u8;
+        }
+    }
+}
+
+pub(super) unsafe extern "system" fn cmd_set_stencil_compare_mask(
+    commands: CommandsHandle,
+    faces: u32,
+    mask: u32,
+) {
+    set_stencil(commands, 0, faces, mask);
+}
+
+pub(super) unsafe extern "system" fn cmd_set_stencil_write_mask(
+    commands: CommandsHandle,
+    faces: u32,
+    mask: u32,
+) {
+    set_stencil(commands, 1, faces, mask);
+}
+
+pub(super) unsafe extern "system" fn cmd_set_stencil_reference(
+    commands: CommandsHandle,
+    faces: u32,
+    reference: u32,
+) {
+    set_stencil(commands, 2, faces, reference);
 }
 
 pub(super) unsafe extern "system" fn cmd_set_blend_constants(
@@ -1284,7 +1410,12 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 ptr::copy_nonoverlapping(row.as_ptr(), pixels.add(at), row.len());
             }
         }
-        Work::ClearDepth { image, depth, area } => {
+        Work::ClearDepth {
+            image,
+            depth,
+            stencil,
+            area,
+        } => {
             let image = image.as_ref()?;
             let pixels = image.pixels()?;
             // every word gets the same value, so the tiling does not matter;
@@ -1297,8 +1428,21 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 eprintln!("hsw-umd: a depth buffer can only be cleared whole");
                 return None;
             }
-            for at in (0..image.size() as usize).step_by(4) {
-                pixels.add(at).cast::<f32>().write_unaligned(depth);
+            if let Some(depth) = depth {
+                let words = match image.depth_kind() {
+                    DepthFormat::D32Float => depth.to_bits(),
+                    DepthFormat::D16Unorm => {
+                        let d = u32::from((depth.clamp(0.0, 1.0) * 65535.0).round() as u16);
+                        d << 16 | d
+                    }
+                };
+                for at in (0..image.main_size() as usize).step_by(4) {
+                    pixels.add(at).cast::<u32>().write_unaligned(words);
+                }
+            }
+            if let Some(stencil) = stencil {
+                let from = pixels.add(image.main_size() as usize);
+                ptr::write_bytes(from, stencil, image.stencil_size() as usize);
             }
         }
         Work::Draw {
@@ -1377,6 +1521,43 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 }
                 a.binding = numbers[number]?;
             }
+            let buffer = bound.attachments.depth.as_ref();
+            let stencil = match (pipeline.stencil, buffer) {
+                (Some(mut faces), Some(z)) if z.stencil_pitch().is_some() => {
+                    // what commands set instead of the pipeline
+                    let [compare, write, reference] = pipeline.dynamic_stencil;
+                    for (side, face) in faces.iter_mut().enumerate() {
+                        if compare {
+                            face.read_mask = bound.stencil[0][side];
+                        }
+                        if write {
+                            face.write_mask = bound.stencil[1][side];
+                        }
+                        if reference {
+                            face.reference = bound.stencil[2][side];
+                        }
+                    }
+                    Some(Stencil {
+                        address: z.address()? + z.main_size() as u32,
+                        pitch: z.stencil_pitch()?,
+                        front: faces[0],
+                        back: faces[1],
+                    })
+                }
+                _ => None,
+            };
+            // a stencil test alone still needs the depth buffer bound
+            let test = pipeline.depth.or(stencil.map(|_| (Compare::Always, false)));
+            let depth = match (test, buffer) {
+                (Some((compare, write)), Some(z)) => Some(Depth {
+                    format: z.depth_kind(),
+                    address: z.address()?,
+                    pitch: z.pitch,
+                    compare,
+                    write,
+                }),
+                _ => None,
+            };
             let draw = Draw {
                 target: image.target()?,
                 bindings: &bindings,
@@ -1422,15 +1603,8 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                     blend: pipeline.blend,
                     keep: pipeline.keep,
                     blend_constants: pipeline.blend_constants.unwrap_or(bound.blend_constants),
-                    depth: match (pipeline.depth, bound.attachments.depth.as_ref()) {
-                        (Some((compare, write)), Some(z)) => Some(Depth {
-                            address: z.address()?,
-                            pitch: z.pitch,
-                            compare,
-                            write,
-                        }),
-                        _ => None,
-                    },
+                    depth,
+                    stencil,
                 },
             };
             gpu.draw(&draw)

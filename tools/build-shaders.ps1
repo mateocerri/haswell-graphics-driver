@@ -36,6 +36,13 @@ Invoke-Glslang 'quad' 'quad_near_vert' @('-DDEPTH=0.3') 'vert'
 Invoke-Glslang 'quad' 'half_vert' @('-DHALF') 'vert'
 Invoke-Glslang 'discard' 'discard_frag' @() 'frag'
 Invoke-Glslang 'green' 'green_frag' @() 'frag'
+Invoke-Glslang 'quad' 'back_vert' @('-DBACK') 'vert'
+Invoke-Glslang 'quad' 'half_near_vert' @('-DHALF', '-DDEPTH=0.3') 'vert'
+Invoke-Glslang 'solid' 'blue_frag' @('-DCOLOR=vec4(0.0, 0.0, 1.0, 0.0)') 'frag'
+Invoke-Glslang 'solid' 'alpha_frag' @('-DCOLOR=vec4(0.0, 0.0, 0.0, 1.0)') 'frag'
+foreach ($bit in 0..7) {
+    Invoke-Glslang 'solid' "bit${bit}_frag" @("-DCOLOR=vec4($(1 -shl $bit).0, 0.0, 0.0, 0.0)") 'frag'
+}
 Invoke-Glslang 'derivative' 'derivative_frag' @() 'frag'
 Invoke-Glslang 'textured' 'textured_vert' @() 'vert'
 Invoke-Glslang 'textured' 'textured_frag' @() 'frag'

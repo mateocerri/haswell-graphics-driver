@@ -628,7 +628,9 @@ unsafe extern "system" fn get_format_properties(
         | vk::FORMAT_R16G16B16A16_SFLOAT
         | vk::FORMAT_R8G8_UNORM
         | vk::FORMAT_R8_UNORM => [color, color, vertex],
-        vk::FORMAT_D32_SFLOAT => [0, vk::FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT, 0],
+        depth if graphics::is_depth(depth) => {
+            [0, vk::FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT, 0]
+        }
         _ => [0, 0, vertex],
     });
 }
@@ -1617,9 +1619,9 @@ fn find(name: &[u8]) -> *const c_void {
         b"vkCmdSetLineWidth" => cmd_set_line_width,
         b"vkCmdSetDepthBias" => cmd_set_depth_bias,
         b"vkCmdSetDepthBounds" => cmd_set_depth_bounds,
-        b"vkCmdSetStencilCompareMask" => cmd_set_stencil,
-        b"vkCmdSetStencilWriteMask" => cmd_set_stencil,
-        b"vkCmdSetStencilReference" => cmd_set_stencil,
+        b"vkCmdSetStencilCompareMask" => cmd_set_stencil_compare_mask,
+        b"vkCmdSetStencilWriteMask" => cmd_set_stencil_write_mask,
+        b"vkCmdSetStencilReference" => cmd_set_stencil_reference,
         b"vkCreateImage" => create_image,
         b"vkDestroyImage" => destroy_image,
         b"vkGetImageMemoryRequirements" => get_image_memory_requirements,

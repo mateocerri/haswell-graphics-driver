@@ -356,6 +356,8 @@ struct Pipe {
     front_ccw: bool,
     /// The body of 3DSTATE_DEPTH_BUFFER.
     depth: Option<[u32; 6]>,
+    /// The body of 3DSTATE_STENCIL_BUFFER.
+    stencil: Option<[u32; 2]>,
     /// The index format, first and last byte, and the vertex added to each.
     indices: Option<[u32; 4]>,
     instances: u32,
@@ -369,6 +371,7 @@ impl Default for Pipe {
             cull: Cull::None as u32,
             front_ccw: false,
             depth: None,
+            stencil: None,
             indices: None,
             instances: 1,
             first_instance: 0,
@@ -422,7 +425,8 @@ fn build_batch(job: &Job) -> Vec<u32> {
     emit(&[0x7A00_0003, 0x0100_2000, 0, 0, 0]);
     emit(&[0x7805_0005]); // DEPTH_BUFFER
     emit(&pipe.depth.unwrap_or([0xE000_0000, 0, 0, 5, 0, 0]));
-    emit(&[0x7806_0001, 0x0A00_0000, 0]); // no stencil buffer
+    emit(&[0x7806_0001]); // STENCIL_BUFFER
+    emit(&pipe.stencil.unwrap_or([0x0A00_0000, 0]));
     emit(&[0x7807_0001, 0x0A00_0000, 0]); // no hierarchical depth
     emit(&[0x7825_0000, DEPTH_STENCIL | 1]);
     if vertex_stage {
@@ -430,8 +434,8 @@ fn build_batch(job: &Job) -> Vec<u32> {
         let ccw = u32::from(pipe.front_ccw);
         let clip = 0x0004_0400 | (pipe.cull << 16) | (ccw << 20);
         emit(&[0x7812_0002, clip, 0xDC00_0001, 0x0003_FFE0]); // CLIP
-        // bit 12: the depth buffer is D32_FLOAT
-        let format = u32::from(pipe.depth.is_some()) << 12;
+        // bits 14:12: the depth buffer's format
+        let format = pipe.depth.map_or(0, |d| (d[0] >> 18 & 7) << 12);
         let sf = 0x0000_0402 | format | ccw;
         let cull = 0x0002_0800 | (pipe.cull << 29);
         emit(&[0x7813_0005, sf, cull, 0x0200_4808, 0, 0, 0]); // SF
@@ -885,14 +889,95 @@ pub enum Compare {
     GreaterEqual = 7,
 }
 
-/// A D32_FLOAT depth buffer as large as the target. It is tiled: the pitch is a
-/// multiple of 128 and the rows of 32. Its memory starts on a page.
+/// How depths are stored, as the hardware numbers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepthFormat {
+    D32Float = 1,
+    D16Unorm = 5,
+}
+
+impl DepthFormat {
+    pub fn bytes(self) -> u32 {
+        match self {
+            DepthFormat::D32Float => 4,
+            DepthFormat::D16Unorm => 2,
+        }
+    }
+}
+
+/// A depth buffer as large as the target. It is tiled: the pitch is a multiple
+/// of 128 and the rows of 32. Its memory starts on a page.
 #[derive(Clone, Copy, Debug)]
 pub struct Depth {
+    pub format: DepthFormat,
     pub address: u32,
     pub pitch: u32,
     pub compare: Compare,
     pub write: bool,
+}
+
+/// What becomes of a pixel's stencil value, as the hardware numbers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StencilOp {
+    #[default]
+    Keep = 0,
+    Zero = 1,
+    Replace = 2,
+    IncrementClamp = 3,
+    DecrementClamp = 4,
+    Increment = 5,
+    Decrement = 6,
+    Invert = 7,
+}
+
+/// The stencil test of the triangles that face one way.
+#[derive(Clone, Copy, Debug)]
+pub struct Face {
+    /// `reference compare stored`, both under `read_mask`.
+    pub compare: Compare,
+    /// When that fails, when the depth test then does, and when both pass.
+    pub fail: StencilOp,
+    pub depth_fail: StencilOp,
+    pub pass: StencilOp,
+    pub read_mask: u8,
+    pub write_mask: u8,
+    pub reference: u8,
+}
+
+/// A stencil buffer of a byte a pixel, tiled in 64 by 64 (the W tiling), as
+/// large as the target, which comes with a depth buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct Stencil {
+    pub address: u32,
+    /// Bytes a row of tiles is wide, a multiple of 64.
+    pub pitch: u32,
+    pub front: Face,
+    pub back: Face,
+}
+
+impl Stencil {
+    /// DEPTH_STENCIL_STATE dwords 0 and 1: both faces, writes on.
+    fn words(&self) -> [u32; 2] {
+        let (f, b) = (self.front, self.back);
+        let front = ((f.compare as u32) << 28)
+            | ((f.fail as u32) << 25)
+            | ((f.depth_fail as u32) << 22)
+            | ((f.pass as u32) << 19);
+        let back = ((b.compare as u32) << 12)
+            | ((b.fail as u32) << 9)
+            | ((b.depth_fail as u32) << 6)
+            | ((b.pass as u32) << 3);
+        let masks = [f.read_mask, f.write_mask, b.read_mask, b.write_mask];
+        [
+            (1 << 31) | (1 << 18) | (1 << 15) | front | back,
+            u32::from_be_bytes(masks),
+        ]
+    }
+
+    /// COLOR_CALC_STATE dword 0: the reference values.
+    fn references(&self) -> u32 {
+        u32::from_be_bytes([self.front.reference, self.back.reference, 0, 0])
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -917,6 +1002,8 @@ pub struct State {
     pub blend_constants: [f32; 4],
     /// No depth test without one.
     pub depth: Option<Depth>,
+    /// No stencil test without one, which needs `depth` too.
+    pub stencil: Option<Stencil>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1081,12 +1168,21 @@ impl Pipeline3d {
         }
         let state = &d.state;
         if let Some(z) = state.depth
-            && (z.pitch < t.width * 4
+            && (z.pitch < t.width * z.format.bytes()
                 || z.pitch > 0x4_0000
                 || !z.pitch.is_multiple_of(128)
                 || !z.address.is_multiple_of(4096))
         {
             return Err("unsupported depth buffer".into());
+        }
+        if let Some(st) = state.stencil
+            && (state.depth.is_none()
+                || st.pitch < t.width
+                || st.pitch > 0x1_0000
+                || !st.pitch.is_multiple_of(64)
+                || !st.address.is_multiple_of(4096))
+        {
+            return Err("unsupported stencil buffer".into());
         }
 
         self.bo.write(SHADER_AREA as usize, d.pixel);
@@ -1142,10 +1238,14 @@ impl Pipeline3d {
         let depth_state = state.depth.map_or(0, |z| {
             0x8000_0000 | ((z.compare as u32) << 27) | (u32::from(z.write) << 26)
         });
+        let [stencil, masks] = state.stencil.map_or([0, 0], |s| s.words());
         self.bo.write(
             (DYNAMIC_AREA + DEPTH_STENCIL) as usize,
-            &[0, 0, depth_state],
+            &[stencil, masks, depth_state],
         );
+        let references = state.stencil.map_or(0, |s| s.references());
+        self.bo
+            .write((DYNAMIC_AREA + COLOR_CALC) as usize, &[references]);
         let range = [v.min_depth.min(v.max_depth), v.min_depth.max(v.max_depth)];
         self.bo
             .write((DYNAMIC_AREA + CC_VP) as usize, &range.map(f32::to_bits));
@@ -1153,11 +1253,17 @@ impl Pipeline3d {
             kills: d.kills,
             cull: state.cull as u32,
             front_ccw: state.front_ccw,
-            // 2D, writable, D32_FLOAT, not hierarchical
+            // 2D, writable, not hierarchical; bit 27: stencil is written
             depth: state.depth.map(|z| {
                 let size = ((t.height - 1) << 18) | ((t.width - 1) << 4);
-                [0x3004_0000 | (z.pitch - 1), z.address, size, 5, 0, 0]
+                let stencil = u32::from(state.stencil.is_some()) << 27;
+                let first = 0x3000_0000 | stencil | ((z.format as u32) << 18);
+                [first | (z.pitch - 1), z.address, size, 5, 0, 0]
             }),
+            // the pitch field counts two rows of the W tiling
+            stencil: state
+                .stencil
+                .map(|s| [0x8A00_0000 | (2 * s.pitch - 1), s.address]),
             indices: d.indices.map(|i| {
                 let format = if i.wide { 2 } else { 1 };
                 let last = i.address + i.bytes.saturating_sub(1);
@@ -1214,6 +1320,40 @@ impl Pipeline3d {
 #[cfg(test)]
 mod sampler_tests {
     use super::*;
+
+    /// As `capture.exe drawstencil` recorded Intel's driver.
+    #[test]
+    fn stencil_state() {
+        let face = |compare, fail, depth_fail, pass, reference| Face {
+            compare,
+            fail,
+            depth_fail,
+            pass,
+            read_mask: 0x5A,
+            write_mask: 0xA5,
+            reference,
+        };
+        let stencil = Stencil {
+            address: 0,
+            pitch: 64,
+            front: face(
+                Compare::Equal,
+                StencilOp::Replace,
+                StencilOp::IncrementClamp,
+                StencilOp::Invert,
+                0x33,
+            ),
+            back: face(
+                Compare::NotEqual,
+                StencilOp::Decrement,
+                StencilOp::Zero,
+                StencilOp::Increment,
+                0x33,
+            ),
+        };
+        assert_eq!(stencil.words(), [0xB4FC_EC68, 0x5AA5_5AA5]);
+        assert_eq!(stencil.references(), 0x3333_0000);
+    }
 
     #[test]
     fn matches_the_captured_sampler_state() {

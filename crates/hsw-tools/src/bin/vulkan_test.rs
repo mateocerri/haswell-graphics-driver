@@ -302,6 +302,9 @@ functions! {
     cmd_bind_index_buffer = c"vkCmdBindIndexBuffer" : PfnCmdBindIndexBuffer,
     cmd_set_viewport = c"vkCmdSetViewport" : PfnCmdSetViewport,
     cmd_set_scissor = c"vkCmdSetScissor" : PfnCmdSetScissor,
+    cmd_set_stencil_compare_mask = c"vkCmdSetStencilCompareMask" : PfnCmdSetStencil,
+    cmd_set_stencil_write_mask = c"vkCmdSetStencilWriteMask" : PfnCmdSetStencil,
+    cmd_set_stencil_reference = c"vkCmdSetStencilReference" : PfnCmdSetStencil,
     cmd_copy_image_to_buffer = c"vkCmdCopyImageToBuffer" : PfnCmdCopyImageToBuffer,
     destroy_pipeline_layout = c"vkDestroyPipelineLayout" : PfnDestroyPipelineLayout,
 }

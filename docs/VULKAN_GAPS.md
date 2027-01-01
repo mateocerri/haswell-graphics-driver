@@ -12,10 +12,11 @@ hit them.
    dynamic buffers; immutable samplers.
 4. Images: array layers, multisampling, 1D, 3D and cube; views in another
    format; drawing into a level other than the first.
-5. Most of the other mandatory formats; D16 and depth with stencil.
+5. Most of the other mandatory formats; clearing part of a depth or stencil
+   image, and copying one to or from a buffer.
 6. Limits under the minimum: colour attachments, viewports, stage interface
    components.
-7. Pipelines: lines and points, polygon modes, depth bias and clamp, stencil,
+7. Pipelines: lines and points, polygon modes, depth bias and clamp,
    logic ops, dual source blending.
 8. Shaders: integer values between stages, 8/16/64-bit types where required.
 9. Query pools (occlusion, timestamps) and buffer views.
@@ -24,4 +25,4 @@ Sascha Willems' `texture`, `descriptorsets` and `pipelines` examples run without
 errors; their pictures have not been compared with another driver's.
 
 Some commands also ignore what they cannot do: a first viewport, scissor or set
-other than 0, and the line width, depth bias, depth bounds and stencil setters.
+other than 0, and the line width, depth bias, depth bounds setters.

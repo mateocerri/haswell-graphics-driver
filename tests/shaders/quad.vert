@@ -14,6 +14,10 @@ void main() {
     float far = 4.0;
 #endif
     vec2 corner = vec2(float(gl_VertexIndex == 1) * far - 1.0, float(gl_VertexIndex == 2) * far - 1.0);
+#ifdef BACK
+    // the other way round: a back face
+    corner = corner.yx;
+#endif
     gl_Position = vec4(corner, DEPTH, 1.0);
     uv = corner * 0.5 + 0.5;
 }
