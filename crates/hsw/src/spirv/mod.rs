@@ -54,7 +54,7 @@ enum Kind {
     /// A global block in this IR buffer.
     Buffer(u32),
     /// A sampled image, or its variable; the texture unit.
-    Texture(u32),
+    Texture(u32), // its binding
     /// An invocation id vector; the `Op::Id` component of x.
     IdVector(u32),
     LocalIndex,
@@ -525,11 +525,9 @@ impl<'w> Translator<'w> {
                             let Some(binding) = binding else {
                                 return unsupported("texture without a binding", w[2]);
                             };
-                            if self.p.textures.len() == ir::MAX_TEXTURES {
-                                return unsupported("too many textures", w[2]);
-                            }
-                            self.p.textures.push(binding);
-                            Some(Kind::Texture(self.p.textures.len() as u32 - 1))
+                            // it gets a unit when first sampled: one declared and
+                            // never used needs no descriptor
+                            Some(Kind::Texture(binding))
                         }
                         (STORAGE_CLASS_PUSH_CONSTANT, _) => {
                             Some(Kind::Buffer(ir::PUSH_BUFFER as u32))

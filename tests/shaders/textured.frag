@@ -4,6 +4,8 @@ layout(location = 0) out vec4 result;
 
 layout(set = 0, binding = 0) uniform sampler2D first;
 layout(set = 1, binding = 3) uniform sampler2D second;
+// never sampled, so never written: it must not be asked for
+layout(set = 0, binding = 1) uniform sampler2D unused;
 
 // BIAS, if defined, is added to the level of detail
 #ifdef BIAS

@@ -64,9 +64,19 @@ impl Translator<'_> {
                 Some(value)
             }
         };
-        let Kind::Texture(unit) = self.id(w[3])?.kind else {
+        let Kind::Texture(binding) = self.id(w[3])?.kind else {
             return unsupported("unsupported sampled image", w[3]);
         };
+        let unit = match self.p.textures.iter().position(|&b| b == binding) {
+            Some(unit) => unit,
+            None => {
+                if self.p.textures.len() == crate::ir::MAX_TEXTURES {
+                    return unsupported("too many textures", w[3]);
+                }
+                self.p.textures.push(binding);
+                self.p.textures.len() - 1
+            }
+        } as u32;
         let Kind::Value(at) = &self.id(w[4])?.kind else {
             return unsupported("unsupported texture coordinate", w[4]);
         };

@@ -381,8 +381,8 @@ impl Translator<'_> {
 
     pub(super) fn load(&mut self, w: &[u32]) -> Result {
         // loading a sampled image keeps naming the same unit
-        if let Kind::Texture(unit) = self.id(w[3])?.kind {
-            return self.define(w[2], Kind::Texture(unit));
+        if let Kind::Texture(binding) = self.id(w[3])?.kind {
+            return self.define(w[2], Kind::Texture(binding));
         }
         let n = self.flat(w[1]);
         if n == 0 {
