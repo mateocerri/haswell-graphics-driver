@@ -1,6 +1,6 @@
 //! Images, render passes and the graphics pipeline.
 //!
-//! One colour attachment in a linear image with an optional depth and stencil
+//! Colour attachments in linear images with an optional depth and stencil
 //! buffer, vertex and fragment shaders that may read buffers and textures, and
 //! triangles. Writes from graphics shaders are not there yet, and asking for
 //! them fails.
@@ -130,7 +130,8 @@ pub(super) struct View {
 /// Where each subpass's attachments are among the framebuffer's, and which of
 /// those are cleared.
 pub(super) struct RenderPass {
-    subpasses: Vec<(usize, Option<usize>)>,
+    /// The colour attachments of each, `usize::MAX` for none, and its depth.
+    subpasses: Vec<([usize; ir::MAX_TARGETS], Option<usize>)>,
     /// Of each attachment: whether its colour or depth is cleared, and its
     /// stencil.
     clears: Vec<(bool, bool)>,
@@ -143,7 +144,7 @@ pub(super) struct Framebuffer {
 /// The images a render pass draws into.
 #[derive(Clone, Copy)]
 pub(super) struct Attachments {
-    pub color: *const Image,
+    pub color: [*const Image; ir::MAX_TARGETS],
     pub depth: *const Image,
 }
 
@@ -206,7 +207,7 @@ impl Default for Bound {
         Bound {
             pipeline: ptr::null(),
             attachments: Attachments {
-                color: ptr::null(),
+                color: [ptr::null(); ir::MAX_TARGETS],
                 depth: ptr::null(),
             },
             set: NO_SETS,
@@ -454,7 +455,7 @@ pub(super) unsafe extern "system" fn create_render_pass(
     let mut subpasses = Vec::new();
     for subpass in slice(i.subpasses, i.subpass_count) {
         let colors = slice(subpass.color_attachments, subpass.color_attachment_count);
-        if colors.len() != 1
+        if !(1..=ir::MAX_TARGETS).contains(&colors.len())
             || subpass.input_attachment_count != 0
             || !subpass.resolve_attachments.is_null()
         {
@@ -463,9 +464,21 @@ pub(super) unsafe extern "system" fn create_render_pass(
         let depth = subpass.depth_stencil_attachment.as_ref();
         // VK_ATTACHMENT_UNUSED
         let depth = depth.map(|d| d.attachment).filter(|&d| d != !0);
-        let color = colors[0].attachment as usize;
+        let mut color = [usize::MAX; ir::MAX_TARGETS];
+        for (to, from) in color.iter_mut().zip(colors) {
+            // VK_ATTACHMENT_UNUSED, but for the first, which sizes the draws
+            if from.attachment != !0 {
+                *to = from.attachment as usize;
+            }
+        }
         let depth = depth.map(|d| d as usize);
-        if !is(color, |f| format(f).is_some()) || !depth.is_none_or(|d| is(d, is_depth)) {
+        let mut present = color
+            .iter()
+            .enumerate()
+            .filter(|(n, at)| *n == 0 || **at != usize::MAX);
+        if !present.all(|(_, &at)| is(at, |f| format(f).is_some()))
+            || !depth.is_none_or(|d| is(d, is_depth))
+        {
             return vk::ERROR_FEATURE_NOT_PRESENT;
         }
         subpasses.push((color, depth));
@@ -664,6 +677,20 @@ fn face(s: &[u32; 7]) -> Face {
     }
 }
 
+/// A blend attachment's state, to compare it with another.
+fn words(a: &vk::PipelineColorBlendAttachmentState) -> [u32; 8] {
+    [
+        a.blend_enable,
+        a.src_color,
+        a.dst_color,
+        a.color_op,
+        a.src_alpha,
+        a.dst_alpha,
+        a.alpha_op,
+        a.color_write_mask,
+    ]
+}
+
 fn compare(op: u32) -> Compare {
     // in the order of VkCompareOp
     const TESTS: [Compare; 8] = [
@@ -774,7 +801,11 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
             return Err("logic operations are not supported".into());
         }
         constants = state.blend_constants;
-        if let Some(a) = slice(state.attachments, state.attachment_count).first() {
+        let targets = slice(state.attachments, state.attachment_count);
+        if targets.windows(2).any(|w| words(&w[0]) != words(&w[1])) {
+            return Err("independent blend is not supported".into());
+        }
+        if let Some(a) = targets.first() {
             keep = !a.color_write_mask & 0xF;
             if a.blend_enable != 0 {
                 blending = Some(blend(a).ok_or("unsupported blending")?);
@@ -905,7 +936,7 @@ unsafe fn attachments_of(
     };
     let used = pass.subpasses.get(subpass);
     Attachments {
-        color: used.map_or(ptr::null(), |s| image(s.0)),
+        color: used.map_or([ptr::null(); ir::MAX_TARGETS], |s| s.0.map(image)),
         depth: used.and_then(|s| s.1).map_or(ptr::null(), image),
     }
 }
@@ -966,7 +997,7 @@ pub(super) unsafe extern "system" fn cmd_end_render_pass(commands: CommandsHandl
     let c = &mut (*commands).object;
     c.pass = (ptr::null(), ptr::null(), 0);
     c.bound.attachments = Attachments {
-        color: ptr::null(),
+        color: [ptr::null(); ir::MAX_TARGETS],
         depth: ptr::null(),
     };
 }
@@ -1098,7 +1129,7 @@ unsafe fn record_draw(
     if count == 0 || instances == 0 {
         return;
     }
-    let target = !c.bound.attachments.color.is_null() || c.continues_pass;
+    let target = !c.bound.attachments.color[0].is_null() || c.continues_pass;
     let bound = !c.bound.pipeline.is_null() && target;
     if !bound || (indexed.is_some() && c.bound.indices.0.is_null()) {
         c.status = vk::ERROR_FEATURE_NOT_PRESENT;
@@ -1493,7 +1524,13 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 }
             };
             let (_, vertex, pixel) = &kernels[at];
-            let image = bound.attachments.color.as_ref()?;
+            let image = bound.attachments.color[0].as_ref()?;
+            let mut more_targets = [None; ir::MAX_TARGETS - 1];
+            for (to, &from) in more_targets.iter_mut().zip(&bound.attachments.color[1..]) {
+                if let Some(from) = from.as_ref() {
+                    *to = Some(from.target()?);
+                }
+            }
             let mut textures = Vec::new();
             for &binding in &pipeline.pixel.textures {
                 let at = bound_at(&bound.set, pipeline.sets, binding as usize)?;
@@ -1560,6 +1597,7 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
             };
             let draw = Draw {
                 target: image.target()?,
+                more_targets,
                 bindings: &bindings,
                 attributes: &attributes,
                 vertex,

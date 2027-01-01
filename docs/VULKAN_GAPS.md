@@ -14,7 +14,7 @@ hit them.
    format; drawing into a level other than the first.
 5. Most of the other mandatory formats; clearing part of a depth or stencil
    image, and copying one to or from a buffer.
-6. Limits under the minimum: colour attachments, viewports, stage interface
+6. Limits under the minimum: viewports, stage interface
    components.
 7. Pipelines: lines and points, polygon modes, depth bias and clamp,
    logic ops, dual source blending.

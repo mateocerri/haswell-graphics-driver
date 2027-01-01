@@ -531,7 +531,7 @@ unsafe extern "system" fn get_properties(_: PhysicalHandle, out: *mut u8) {
     word(at::LIMITS_MAXFRAMEBUFFERHEIGHT, MAX_IMAGE);
     word(at::LIMITS_MAXFRAMEBUFFERLAYERS, 1);
     word(at::LIMITS_FRAMEBUFFERCOLORSAMPLECOUNTS, 1);
-    word(at::LIMITS_MAXCOLORATTACHMENTS, 1);
+    word(at::LIMITS_MAXCOLORATTACHMENTS, ir::MAX_TARGETS as u32);
     word(at::LIMITS_MAXDRAWINDEXEDINDEXVALUE, !0);
     word(at::LIMITS_MAXUNIFORMBUFFERRANGE, 1 << 16);
     word(
@@ -563,7 +563,10 @@ unsafe extern "system" fn get_properties(_: PhysicalHandle, out: *mut u8) {
     word(at::LIMITS_MAXVERTEXINPUTBINDINGSTRIDE, 2048);
     word(at::LIMITS_MAXVERTEXOUTPUTCOMPONENTS, 4 * locations);
     word(at::LIMITS_MAXFRAGMENTINPUTCOMPONENTS, 4 * locations);
-    word(at::LIMITS_MAXFRAGMENTOUTPUTATTACHMENTS, 1);
+    word(
+        at::LIMITS_MAXFRAGMENTOUTPUTATTACHMENTS,
+        ir::MAX_TARGETS as u32,
+    );
     long(at::LIMITS_MINSTORAGEBUFFEROFFSETALIGNMENT, 4);
     long(at::LIMITS_NONCOHERENTATOMSIZE, 64);
 }

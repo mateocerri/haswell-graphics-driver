@@ -34,6 +34,8 @@ const COLOR_CALC: u32 = 0x140;
 // offsets in the surface area, after the binding table
 const SURFACE_STATE: u32 = 0x80;
 const TEXTURE_STATE: u32 = 0xA0; // and 32 bytes on for each unit after the first
+/// The surfaces of render targets 1 and on, after the textures'.
+const MORE_TARGET_STATE: u32 = TEXTURE_STATE + 32 * ir::MAX_TEXTURES as u32;
 /// The widest and tallest texture `TEXTURE_AREA` holds.
 pub const MAX_TEXTURE: u32 = 64;
 /// SURFACE_STATE dword 0: a linear 2D image of R8G8B8A8_UNORM, to be sampled.
@@ -185,10 +187,12 @@ pub struct Renderer<'a> {
 
 /// The state that does not change between draws, as (byte offset, dwords).
 fn state(width: u32, height: u32) -> Vec<(u32, Vec<u32>)> {
-    // shaders write entry 1 and sample entry 2
+    // shaders write entry 1 and, after the textures at entry 2, the other targets
     let mut binding_table = vec![0, SURFACE_STATE];
     let units = 0..ir::MAX_TEXTURES as u32;
     binding_table.extend(units.map(|unit| TEXTURE_STATE + 32 * unit));
+    let more = 0..ir::MAX_TARGETS as u32 - 1;
+    binding_table.extend(more.map(|n| MORE_TARGET_STATE + 32 * n));
     let surface = vec![
         UINT_SURFACE,
         BASE + IMAGE_AREA,
@@ -1036,6 +1040,9 @@ pub struct Viewport {
 #[derive(Clone, Copy, Debug)]
 pub struct Draw<'a> {
     pub target: Target,
+    /// Render targets 1 and on, as large as `target`. What the pixel shader
+    /// writes to an absent one goes nowhere.
+    pub more_targets: [Option<Target>; ir::MAX_TARGETS - 1],
     pub bindings: &'a [VertexBinding],
     /// By location.
     pub attributes: &'a [Attribute],
@@ -1108,12 +1115,15 @@ impl Pipeline3d {
     /// Draws and waits for the GPU. The addresses must be mapped on `dev`.
     pub fn draw(&mut self, dev: &mut Device, d: &Draw) -> Result {
         let t = d.target;
-        let row = t.width.checked_mul(t.format.bytes());
-        let fits = (1..=MAX_SIZE).contains(&t.width)
-            && (1..=MAX_SIZE).contains(&t.height)
-            && row.is_some_and(|row| t.pitch >= row && t.pitch <= 0x4_0000)
-            && t.address.is_multiple_of(t.format.bytes());
-        if !fits {
+        let fits = |t: &Target| {
+            let row = t.width.checked_mul(t.format.bytes());
+            (1..=MAX_SIZE).contains(&t.width)
+                && (1..=MAX_SIZE).contains(&t.height)
+                && row.is_some_and(|row| t.pitch >= row && t.pitch <= 0x4_0000)
+                && t.address.is_multiple_of(t.format.bytes())
+        };
+        let same = |o: &Target| fits(o) && (o.width, o.height) == (t.width, t.height);
+        if !fits(&t) || !d.more_targets.iter().flatten().all(same) {
             return Err("unsupported render target".into());
         }
         if d.bindings.len() > MAX_ATTRIBUTES
@@ -1188,18 +1198,29 @@ impl Pipeline3d {
         self.bo.write(SHADER_AREA as usize, d.pixel);
         self.bo
             .write((SHADER_AREA + VERTEX_KERNEL) as usize, d.vertex);
-        let surface = [
-            0x2001_0000 | ((t.format as u32) << 18),
-            t.address,
-            ((t.height - 1) << 16) | (t.width - 1),
-            t.pitch - 1,
-            0,
-            0x0005_0000,
-            0,
-            0x0977_0000,
-        ];
+        let size = ((t.height - 1) << 16) | (t.width - 1);
+        let surface = |o: &Target| {
+            let first = 0x2001_0000 | ((o.format as u32) << 18);
+            [
+                first,
+                o.address,
+                size,
+                o.pitch - 1,
+                0,
+                0x0005_0000,
+                0,
+                0x0977_0000,
+            ]
+        };
         self.bo
-            .write((SURFACE_AREA + SURFACE_STATE) as usize, &surface);
+            .write((SURFACE_AREA + SURFACE_STATE) as usize, &surface(&t));
+        for (n, target) in d.more_targets.iter().enumerate() {
+            // SURFTYPE_NULL: writes are dropped
+            let nowhere = [0xE000_0000, 0, size, 0, 0, 0, 0, 0];
+            let words = target.as_ref().map_or(nowhere, surface);
+            let at = (SURFACE_AREA + MORE_TARGET_STATE) as usize + n * 32;
+            self.bo.write(at, &words);
+        }
         let v = d.viewport;
         let viewport = [
             v.width / 2.0,
@@ -1230,8 +1251,10 @@ impl Pipeline3d {
         if elements.is_empty() {
             elements = vec![0x0200_0000, 0x2222_0000]; // there must be one
         }
+        // an entry a target, all alike
+        let blend = [blend_state(state); ir::MAX_TARGETS];
         self.bo
-            .write((DYNAMIC_AREA + BLEND) as usize, &blend_state(state));
+            .write((DYNAMIC_AREA + BLEND) as usize, blend.as_flattened());
         let constants = state.blend_constants.map(f32::to_bits);
         self.bo
             .write((DYNAMIC_AREA + COLOR_CALC + 8) as usize, &constants);

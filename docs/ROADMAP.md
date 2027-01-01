@@ -24,7 +24,7 @@ size, so this shows movement, not how much work is left.
 | Phase 0: bring-up | 6 / 6 | `##########` |
 | Phase 1: shader compiler | 12 / 23 | `#####.....` |
 | Phase 2: driver foundations | 0 / 9 | `..........` |
-| Phase 3: 3D pipeline | 6 / 21 | `##........` |
+| Phase 3: 3D pipeline | 7 / 21 | `###.......` |
 | Phase 4: on screen | 2 / 4 | `#####.....` |
 | Phase 5: Vulkan 1.0 | 0 / 9 | `..........` |
 | Phase 6: Vulkan 1.1 and 1.2 | 0 / 3 | `..........` |
@@ -33,7 +33,7 @@ size, so this shows movement, not how much work is left.
 | Phase 9: feature levels 12_0 to 12_2 | 0 / 2 | `..........` |
 | Phase 10: performance, compiler | 1 / 11 | `..........` |
 | Phase 11: performance, driver and 3D | 1 / 6 | `#.........` |
-| **All** | 28 / 108 | `##........` |
+| **All** | 29 / 108 | `##........` |
 <!-- progress:end -->
 
 ## Overview
@@ -124,7 +124,7 @@ The largest shared piece. Each step starts by capturing what Intel's driver send
 - [x] L: pixel shaders from SPIR-V, including derivatives and discard
 - [ ] M: depth and stencil, including hierarchical depth (partial: D16, D32 and D32 with stencil; no hierarchical depth, and no partial clears or copies to buffers)
 - [x] M: blending and colour masks
-- [ ] M: several render targets
+- [x] M: several render targets (four; no independent blend)
 - [ ] M: multisampling and resolve
 
 ### M3.3 Images

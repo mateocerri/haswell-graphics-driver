@@ -228,7 +228,11 @@ pub(super) unsafe extern "system" fn cmd_clear_attachments(
             let bound = c.bound.attachments;
             if a.aspect & COLOR != 0 {
                 c.list.push(Command::Graphics(Work::Clear {
-                    image: bound.color,
+                    image: bound
+                        .color
+                        .get(a.color_attachment as usize)
+                        .copied()
+                        .unwrap_or(std::ptr::null()),
                     level: 0,
                     color: a.value.map(f32::from_bits),
                     area,

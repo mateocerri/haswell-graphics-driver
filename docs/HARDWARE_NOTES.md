@@ -198,6 +198,21 @@ too, and the render target write without a header writes only covered ones.
 mask, `3DSTATE_PS` dword 2 bit 30, for shaders that sample or take derivatives;
 it changed nothing in that test, and we leave it clear.
 
+## Several render targets
+
+From `capture.exe drawfour` and `drawfourkill`.
+
+- A render target write per target, in order, each naming its binding table
+  entry; only the last one ends the thread. `BLEND_STATE` has an entry a target.
+- The first is the headerless write. The others carry a header: g0 and g1 as the
+  thread got them, bit 11 of dword 0 ("target 0's alpha is here"), the target's
+  number in dword 2, then target 0's alpha, then the colour. SIMD8 descriptors:
+  `0x08030400` without the header, `0x0E0B0400` with it, plus `0x80001000`
+  on the last one.
+- After `discard`, predication is enough for the headerless write. A write with
+  a header takes its pixels from the low word of the header's dword 15 (the
+  thread's g1.7), so the live mask has to be stored there.
+
 ## Stencil and 16-bit depth
 
 From `capture.exe drawstencil` and `drawd16`.

@@ -175,3 +175,10 @@ doing nothing: number 256, 4 KiB into the kernel. The vertex kernel started at
 `SHADER_AREA + 0xF000`, 4 KiB short of the vertex area, where a numbered draw
 writes four dwords of bases: one instruction's worth of zeros. The areas moved
 apart, and a compile-time assertion keeps them so.
+
+## Discarded pixels written to targets 1 to 3
+
+With four render targets, `discard` held for the first and not for the others,
+although every write was predicated. The writes after the first carry a header,
+and the render cache takes the pixel mask from it. A capture of Intel's driver
+doing the same draw stores the live mask in the header before those writes.

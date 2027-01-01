@@ -335,6 +335,7 @@ fn direct_test(dev: &mut Device, vertex: &Program, pixel: &Program) -> Result<i3
         &Draw {
             flat: 0,
             textures: &[],
+            more_targets: [None; 3],
             kills: false,
             target: Target {
                 address: IMAGE_VA,

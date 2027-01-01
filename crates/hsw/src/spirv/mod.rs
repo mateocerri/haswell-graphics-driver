@@ -308,8 +308,11 @@ impl<'w> Translator<'w> {
             return unsupported("only float vectors between stages", w[2]);
         }
         let location = self.id(w[2])?.location.unwrap_or(0);
+        let target = !input && self.p.stage == Stage::Fragment;
         let most = if attribute {
             ir::MAX_ATTRIBUTES
+        } else if target {
+            ir::MAX_TARGETS as u32
         } else {
             ir::MAX_LOCATIONS
         };
@@ -331,6 +334,7 @@ impl<'w> Translator<'w> {
         if !input {
             let slot = match self.p.stage {
                 Stage::Vertex if !block => 1 + location,
+                Stage::Fragment => location,
                 _ => 0,
             };
             // of the block, only the position goes anywhere
@@ -491,7 +495,8 @@ impl<'w> Translator<'w> {
                             None
                         }
                         (STORAGE_CLASS_OUTPUT, None)
-                            if (fragment && location == Some(0))
+                            if (fragment
+                                && location.is_some_and(|l| l < ir::MAX_TARGETS as u32))
                                 || (vertex && (location.is_some() || per_vertex)) =>
                         {
                             outputs.push(at);

@@ -20,6 +20,8 @@
  *        capture.exe drawsampler2       drawtex sampling through two samplers
  *        capture.exe drawstencil        draw with a D32S8 buffer and the stencil test
  *        capture.exe drawd16            draw with a D16 depth buffer
+ *        capture.exe drawfour           draw into four render targets
+ *        capture.exe drawfourkill       the same, discarding
  *        capture.exe drawkill           draw with a pixel shader that discards
  *        capture.exe drawderiv          draw with a pixel shader taking derivatives
  *        capture.exe drawbias           drawtex with a level-of-detail bias in the shader
@@ -419,7 +421,9 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         "Texture2D t : register(t0); SamplerState s : register(s0); SamplerState s1 : register(s1);\n"
         "float4 ps(V v) : SV_Target\n"
         "{\n"
-        "#if defined(KILL)\n"
+        "#if defined(FOUR)\n"
+        "  return v.color;\n"
+        "#elif defined(KILL)\n"
         "  clip(v.color.x - 0.5);\n"
         "  return v.color;\n"
         "#elif defined(DERIV)\n"
@@ -443,10 +447,21 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         "{ V v; v.position = float4(position + shift, 0.5, 1); v.color = color * (vertex + 1) * (instance + 1);\n"
         "  v.uv = uv; return v; }\n";
     const D3D_SHADER_MACRO macros[] = { { state == 7 ? "KILL" : state == 8 ? "DERIV" : "TEXTURED", "1" }, { state == 5 ? "TWO" : state == 6 ? "BIAS" : "ONE", "1" }, { NULL, NULL } };
+    static const char four_hlsl[] =
+        "struct V { float4 position : SV_Position; float4 color : COLOR; float2 uv : TEXCOORD; };\n"
+        "struct O { float4 a : SV_Target0; float4 b : SV_Target1; float4 c : SV_Target2; float4 d : SV_Target3; };\n"
+        "O ps(V v)\n"
+        "{\n"
+        "#ifdef CUT\n"
+        "  clip(v.color.r - v.color.g);\n"
+        "#endif\n"
+        "  O o; o.a = v.color; o.b = v.color.gbra; o.c = v.color * 0.5; o.d = float4(v.uv, 0, 1); return o; }\n";
+    const D3D_SHADER_MACRO cut[] = { { "CUT", "1" }, { NULL, NULL } };
     ID3DBlob *vs, *ps, *rsb, *err = NULL;
     const char *vs_source = state == 3 ? ids_hlsl : hlsl;
     CHECK(D3DCompile(vs_source, strlen(vs_source), NULL, NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, &err));
-    CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, textured || state == 7 || state == 8 ? macros : NULL, NULL, "ps", "ps_5_0", 0, 0, &ps, &err));
+    const char *ps_source = state >= 11 ? four_hlsl : hlsl;
+    CHECK(D3DCompile(ps_source, strlen(ps_source), NULL, state == 12 ? cut : textured || state == 7 || state == 8 ? macros : NULL, NULL, "ps", "ps_5_0", 0, 0, &ps, &err));
 
     D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
     D3D12_ROOT_PARAMETER param = {};
@@ -530,6 +545,15 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
         pd.DSVFormat = DXGI_FORMAT_D16_UNORM;
     }
+    if (state >= 11) {
+        pd.NumRenderTargets = 4;
+        pd.BlendState.IndependentBlendEnable = TRUE;
+        for (int i = 0; i < 4; i++) {
+            pd.RTVFormats[i] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            pd.BlendState.RenderTarget[i] = pd.BlendState.RenderTarget[0];
+        }
+        pd.BlendState.RenderTarget[2].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
+    }
     ID3D12PipelineState *pso;
     CHECK(d->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)));
 
@@ -540,10 +564,18 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     ID3D12Resource *target;
     CHECK(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &image, D3D12_RESOURCE_STATE_RENDER_TARGET,
                                      NULL, IID_PPV_ARGS(&target)));
-    D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1 };
+    D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4 };
     ID3D12DescriptorHeap *rtvs, *srvs;
     CHECK(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvs)));
     d->CreateRenderTargetView(target, NULL, rtvs->GetCPUDescriptorHandleForHeapStart());
+    D3D12_CPU_DESCRIPTOR_HANDLE all[4] = { rtvs->GetCPUDescriptorHandleForHeapStart() };
+    for (int i = 1; i < 4; i++) {
+        ID3D12Resource *other;
+        CHECK(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &image, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                         NULL, IID_PPV_ARGS(&other)));
+        all[i].ptr = all[0].ptr + i * d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        d->CreateRenderTargetView(other, NULL, all[i]);
+    }
 
     D3D12_RESOURCE_DESC small_image = image;
     small_image.Width = 4;
@@ -598,7 +630,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     cl->RSSetScissorRects(1, &scissor);
     D3D12_CPU_DESCRIPTOR_HANDLE dsv = {};
     D3D12_INDEX_BUFFER_VIEW indices = {};
-    if (state == 1 || state == 2 || state >= 9) {
+    if (state == 1 || state == 2 || state == 9 || state == 10) {
         D3D12_RESOURCE_DESC depth = image;
         depth.Format = state == 9 ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT
                      : state == 10 ? DXGI_FORMAT_D16_UNORM : DXGI_FORMAT_D32_FLOAT;
@@ -628,7 +660,8 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         indices.SizeInBytes = state == 1 ? sizeof half : sizeof full;
         indices.Format = state == 1 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
     }
-    cl->OMSetRenderTargets(1, &rtv, FALSE, state == 1 || state == 2 || state >= 9 ? &dsv : NULL);
+    if (state >= 11) cl->OMSetRenderTargets(4, all, FALSE, NULL);
+    else cl->OMSetRenderTargets(1, &rtv, FALSE, state == 1 || state == 2 || state == 9 || state == 10 ? &dsv : NULL);
     cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl->IASetVertexBuffers(0, 1, &view);
     if (state == 3) {
@@ -660,7 +693,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
 int main(int argc, char **argv)
 {
     int is_compute = argc > 1 && !strcmp(argv[1], "compute");
-    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : argc > 1 && !strcmp(argv[1], "drawbias") ? 6 : argc > 1 && !strcmp(argv[1], "drawkill") ? 7 : argc > 1 && !strcmp(argv[1], "drawderiv") ? 8 : argc > 1 && !strcmp(argv[1], "drawstencil") ? 9 : argc > 1 && !strcmp(argv[1], "drawd16") ? 10 : 0;
+    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : argc > 1 && !strcmp(argv[1], "drawbias") ? 6 : argc > 1 && !strcmp(argv[1], "drawkill") ? 7 : argc > 1 && !strcmp(argv[1], "drawderiv") ? 8 : argc > 1 && !strcmp(argv[1], "drawstencil") ? 9 : argc > 1 && !strcmp(argv[1], "drawd16") ? 10 : argc > 1 && !strcmp(argv[1], "drawfour") ? 11 : argc > 1 && !strcmp(argv[1], "drawfourkill") ? 12 : 0;
     int is_draw = state || (argc > 1 && (!strcmp(argv[1], "draw") || !strcmp(argv[1], "drawtex")));
     if (is_draw) out_mode = argv[1];
     UINT64 bytes = argc > 1 && !is_compute && !is_draw ? strtoull(argv[1], NULL, 0) : 4096;

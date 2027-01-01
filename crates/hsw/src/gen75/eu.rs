@@ -194,6 +194,30 @@ pub fn ddy(dst: u32, src: u32) -> Inst {
     ]
 }
 
+/// Puts the pixel mask in the flag back where a render target write's header
+/// has it: the low word of its second register's dword 7. Such a write follows
+/// the header, not a predicate.
+pub fn store_pixel_mask(header: u32) -> Inst {
+    // load_pixel_mask() the other way round
+    let dst = 0x2000_0109 | ((header + 1) << 21) | (28 << 16);
+    [0x0000_0201, dst, 0x0000_0600, 0]
+}
+
+/// The binding table entries of render targets: target 0's, and the first of
+/// those of the others, after the textures'.
+pub const RT_ENTRY: u32 = 1;
+pub const MORE_RT_ENTRIES: u32 = 2 + crate::ir::MAX_TEXTURES as u32;
+
+/// A render target write, SIMD8, to the binding table entry, from g`src` on.
+/// Without a header: four registers of colour, and target 0. With one: the
+/// header's two, the alpha of target 0, then the colour, and the target's number
+/// in the header. The `last` one of a thread's writes ends it.
+pub fn rt_write8(src: u32, entry: u32, header: bool, last: bool) -> Inst {
+    let shape = if header { 0x0E0B_0400 } else { 0x0803_0400 };
+    let end = if last { 0x8000_1000 } else { 0 };
+    message(0x0560_0032, src, shape | end | entry)
+}
+
 /// The vertex shader's last instruction: writes the vertex entries from the
 /// header at `src` and the `registers - 1` registers after it, for two vertices,
 /// and ends the thread.
@@ -519,6 +543,13 @@ mod tests {
             rt_write8_eot(),
             [0x05600032, 0x20000C20, 0x008D0F80, 0x88031401]
         );
+        // from `capture.exe drawfour`
+        let captured =
+            |src: u32, descriptor: u32| [0x05600032, 0x20000C20, 0x008D0000 | src << 5, descriptor];
+        assert_eq!(rt_write8(120, 4, false, false), captured(120, 0x08030404));
+        assert_eq!(rt_write8(121, 6, true, false), captured(121, 0x0E0B0406));
+        assert_eq!(rt_write8(121, 7, true, true), captured(121, 0x8E0B1407));
+        assert_eq!(rt_write8(124, 1, false, true), rt_write8_eot());
         // from `capture.exe drawderiv`
         assert_eq!(
             ddx(126, 5),

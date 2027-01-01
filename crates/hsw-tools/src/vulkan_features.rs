@@ -1040,6 +1040,56 @@ fn d16(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<usize, i32> {
     Ok(wrong.count())
 }
 
+/* ---- several render targets ---- */
+
+/// Draws with `fragment`, which writes the first `written` of its four colours,
+/// into `targets` attachments, and counts the wrong pixels of each.
+fn several_targets(
+    gpu: &Gpu,
+    queue: *mut c_void,
+    command_pool: u64,
+    fragment: &'static str,
+    (targets, written): (usize, usize),
+) -> Result<usize, i32> {
+    let clear = [0.5, 0.25, 0.125, 0.0];
+    let scene = Scene {
+        colors: &[RGBA32F; 4][..targets],
+        clear,
+        depth: None,
+        streams: &[],
+        attributes: &[],
+        steps: &[Step::new("quad_vert", fragment)],
+    };
+    let out = render(gpu, queue, command_pool, &scene)?;
+    let mut wrong = 0;
+    for (n, words) in out.iter().enumerate() {
+        let bad = words.chunks(4).enumerate().filter(|(i, pixel)| {
+            let (u, v) = centre(*i);
+            let cut = fragment == "targets_cut_frag" && u < 0.5;
+            let want = match n {
+                _ if n >= written || cut => clear,
+                0 => [u, v, 0.25, 1.0],
+                1 => [v, u, 0.5, 2.0],
+                2 => [1.0 - u, 1.0 - v, 0.75, 3.0],
+                _ => [u * v, u + v, 1.0, 4.0],
+            };
+            differs(pixel, want, 1e-5)
+        });
+        wrong += bad.count();
+    }
+    Ok(wrong)
+}
+
+/// Name, shader, and how many attachments and outputs.
+const TARGETS: [(&str, &str, (usize, usize)); 4] = [
+    ("four-targets", "targets_frag", (4, 4)),
+    ("cut-targets", "targets_cut_frag", (4, 4)),
+    // attachments nothing writes keep what they had
+    ("two-written", "targets_two_frag", (4, 2)),
+    // outputs with no attachment go nowhere
+    ("two-bound", "targets_frag", (2, 4)),
+];
+
 fn differs(pixel: &[u32], want: [f32; 4], tolerance: f32) -> bool {
     pixel
         .iter()
@@ -1067,11 +1117,20 @@ pub fn run(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<bool, i32
         println!("{name:<12} {wrong} pixels wrong");
         failed |= wrong != 0;
     }
+    for (name, fragment, counts) in TARGETS {
+        let wrong = several_targets(gpu, queue, command_pool, fragment, counts)?;
+        println!("{name:<12} {wrong} pixels wrong");
+        failed |= wrong != 0;
+    }
     Ok(failed)
 }
 
 /// One round for the recycling test.
 pub fn recycle(gpu: &Gpu, queue: *mut c_void, command_pool: u64, n: usize) -> Result<usize, i32> {
+    if n % 8 == 3 {
+        let (_, fragment, counts) = TARGETS[n / 8 % TARGETS.len()];
+        return several_targets(gpu, queue, command_pool, fragment, counts);
+    }
     match n % 4 {
         1 => return stencil_case(gpu, queue, command_pool, n % 8 == 1),
         0 => return discarding(gpu, queue, command_pool),

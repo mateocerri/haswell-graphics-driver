@@ -43,6 +43,7 @@ Not released yet.
   Vulkan requires
 - `discard` in fragment shaders
 - Derivatives: `dFdx`, `dFdy` and `fwidth`
+- Four render targets
 - D16 depth buffers, and D32 with stencil: the stencil test and its dynamic state
 - Fixed: a draw using `gl_VertexIndex` or `gl_InstanceIndex` overwrote one
   instruction of a vertex shader longer than 4 KiB

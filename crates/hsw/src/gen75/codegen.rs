@@ -40,6 +40,9 @@ const LOCAL: u32 = 3;
 const END: u32 = 127;
 const LAST: u32 = 126;
 const COLOUR: u32 = 124;
+/// With several render targets, the message of each but the first: its header,
+/// the first one's alpha, and from `COLOUR` its own colour.
+const TARGET_MESSAGE: u32 = COLOUR - 3;
 /// Texture unit 0 in the binding table of a pixel kernel.
 const TEXTURE_ENTRY: u32 = 2;
 /// Plane coefficients of location 0 in a fragment thread.
@@ -416,6 +419,30 @@ impl Emitter<'_> {
         Src::Grf(at)
     }
 
+    /// The header and colours of the write to a target after the first, whose
+    /// colours are kept from g`colour`.
+    fn target_message(&mut self, target: u32, colour: u32) {
+        let header = TARGET_MESSAGE;
+        for register in 0..2 {
+            self.mov_all(eu::SIMD8, header + register, 0, Src::Grf(register));
+        }
+        // bit 11: the first target's alpha is in the message
+        self.code.push(eu::alu(
+            eu::OR,
+            eu::SIMD1,
+            eu::ALL_CHANNELS,
+            (header, 0),
+            Src::Scalar(0, 0),
+            Src::Imm(0x800),
+        ));
+        self.mov_all(eu::SIMD1, header, 2, Src::Imm(target));
+        self.mov_all(eu::SIMD8, header + 2, 0, Src::Grf(colour + 3));
+        for c in 0..4 {
+            let from = Src::Grf(colour + 4 * target + c);
+            self.mov_all(eu::SIMD8, COLOUR + c, 0, from);
+        }
+    }
+
     fn spill(&mut self, slot: u32) {
         let r = self.r;
         self.code
@@ -538,6 +565,12 @@ pub fn user_inputs(p: &Program) -> u32 {
     own.filter(|&n| n <= ir::SYSTEM_LOCATION).max().unwrap_or(0)
 }
 
+/// One more than the highest output slot a program writes, at least one.
+fn outputs_written(p: &Program) -> u32 {
+    let written = p.inst.iter().filter(|i| i.op == Op::Output);
+    written.map(|i| i.imm / 4 + 1).max().unwrap_or(1)
+}
+
 /// One attempt, with the values in `spills` kept in memory.
 fn attempt(
     p: &Program,
@@ -576,8 +609,15 @@ fn attempt(
         of.filter_map(|(_, m)| m.map(|m| m.of)).max().unwrap_or(0)
     };
     let mut r = Layout::new(simd, payload, longest(Op::Write));
+    // the targets the shader writes, and where their colours are kept until the
+    // end: a single one is built where it is sent from
+    let targets = outputs_written(p);
+    let colour = match targets {
+        1 => COLOUR,
+        _ => TARGET_MESSAGE - 4 * targets,
+    };
     if fragment {
-        r.last = COLOUR - 1;
+        r.last = colour - 1;
     } else if vertex {
         r.last = urb - 1;
     }
@@ -646,8 +686,8 @@ fn attempt(
         e.mov_all(eu::SIMD8, r.spill_header, 0, Src::Grf(0));
     }
     if fragment {
-        for c in 0..4 {
-            e.mov_all(eu::SIMD8, COLOUR + c, 0, Src::Imm(0));
+        for c in 0..4 * targets {
+            e.mov_all(eu::SIMD8, colour + c, 0, Src::Imm(0));
         }
         if kills {
             e.mov_all(eu::SIMD8, live, 0, Src::Imm(!0));
@@ -763,7 +803,7 @@ fn attempt(
                     e.mov_all(eu::SIMD1, register, half + i.imm % 4, from);
                 }
             }
-            Op::Output => e.op(eu::MOV, 0, COLOUR + i.imm, a, Src::None),
+            Op::Output => e.op(eu::MOV, 0, colour + i.imm, a, Src::None),
             Op::Id => {
                 let src = match i.imm {
                     0..=2 => Src::Grf(r.id + i.imm * w),
@@ -1060,9 +1100,10 @@ fn attempt(
     }
 
     if graphics {
-        let end = match (fragment, kills) {
-            (true, false) => eu::rt_write8_eot(),
-            (true, true) => {
+        if !fragment {
+            e.code.push(eu::urb_write_eot(urb, urb_length));
+        } else {
+            if kills {
                 // the flag keeps the pixels started and not discarded, and
                 // only those are written
                 e.code.push(eu::load_pixel_mask());
@@ -1073,13 +1114,26 @@ fn attempt(
                     Src::Grf(live),
                     Src::Imm(0),
                 );
-                let mut write = eu::rt_write8_eot();
-                write[0] |= eu::PREDICATED;
-                write
             }
-            (false, _) => eu::urb_write_eot(urb, urb_length),
-        };
-        e.code.push(end);
+            let predicate = if kills { eu::PREDICATED } else { 0 };
+            for target in 0..targets {
+                let last = target + 1 == targets;
+                let mut write = if target == 0 {
+                    eu::rt_write8(colour, eu::RT_ENTRY, false, last)
+                } else {
+                    e.target_message(target, colour);
+                    if kills {
+                        e.code.push(eu::store_pixel_mask(TARGET_MESSAGE));
+                    }
+                    let entry = eu::MORE_RT_ENTRIES + target - 1;
+                    eu::rt_write8(TARGET_MESSAGE, entry, true, last)
+                };
+                if target == 0 {
+                    write[0] |= predicate;
+                }
+                e.code.push(write);
+            }
+        }
         return Ok(e.code.into_iter().flatten().collect());
     }
     if !p.has_writes() {
@@ -1126,7 +1180,7 @@ pub fn compile_limited(
     }
     let outputs = match p.stage {
         Stage::Vertex => 4 * ir::MAX_SLOTS as u32,
-        _ => 4,
+        _ => 4 * ir::MAX_TARGETS as u32,
     };
     // a vertex shader has one location more, for the vertex's and instance's numbers
     let inputs = 4 * match p.stage {

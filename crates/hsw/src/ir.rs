@@ -15,6 +15,8 @@ pub const MAX_ATTRIBUTES: u32 = 16;
 pub const MAX_LOCATIONS: u32 = 6;
 /// Output slots: the position and the locations.
 pub const MAX_SLOTS: usize = 1 + MAX_LOCATIONS as usize;
+/// Render targets a fragment shader can write: its output slots.
+pub const MAX_TARGETS: usize = 4;
 /// The location after the attributes, in a vertex shader, where the numbers
 /// of the vertex and the instance come: the base of each in components 0 and 1,
 /// and what the hardware counts from them in 2 and 3.
