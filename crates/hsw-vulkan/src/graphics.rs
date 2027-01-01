@@ -170,6 +170,7 @@ pub(super) struct GraphicsPipeline {
     scissor: Option<Scissor>,
     cull: Cull,
     front_ccw: bool,
+    wireframe: bool,
     blend: Option<Blend>,
     keep: u32,
     /// Absent if set by commands.
@@ -759,6 +760,8 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
 
     let assembly = i.input_assembly.as_ref().ok_or("no input assembly")?;
     let topology = match assembly.topology {
+        vk::PRIMITIVE_TOPOLOGY_LINE_LIST => Topology::Lines,
+        vk::PRIMITIVE_TOPOLOGY_LINE_STRIP => Topology::LineStrip,
         vk::PRIMITIVE_TOPOLOGY_TRIANGLE_LIST => Topology::Triangles,
         vk::PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP => Topology::Strip,
         vk::PRIMITIVE_TOPOLOGY_TRIANGLE_FAN => Topology::Fan,
@@ -766,11 +769,14 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
     };
     let raster = i.rasterization.as_ref().ok_or("no rasterization state")?;
     if raster.rasterizer_discard_enable != 0
-        || raster.polygon_mode != 0
+        // VK_POLYGON_MODE_FILL and LINE
+        || raster.polygon_mode > 1
         || raster.depth_bias_enable != 0
         || raster.depth_clamp_enable != 0
     {
-        return Err("unsupported rasterization: only filled triangles".into());
+        return Err(
+            "unsupported rasterization: not drawing points, discard, depth bias or clamp".into(),
+        );
     }
     if let Some(samples) = i.multisample.as_ref()
         && samples.rasterization_samples != 1
@@ -887,6 +893,7 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
         scissor: fixed_scissor,
         cull,
         front_ccw,
+        wireframe: raster.polygon_mode == 1,
         blend: blending,
         keep,
         blend_constants: (!dynamic[2]).then_some(constants),
@@ -1649,6 +1656,7 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 state: State {
                     cull: pipeline.cull,
                     front_ccw: pipeline.front_ccw,
+                    wireframe: pipeline.wireframe,
                     blend: pipeline.blend,
                     keep: pipeline.keep,
                     blend_constants: pipeline.blend_constants.unwrap_or(bound.blend_constants),

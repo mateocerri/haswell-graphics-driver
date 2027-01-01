@@ -47,6 +47,8 @@ Not released yet.
   the frame rate of Sascha Willems' `pipelines` example
 - Vertex and fragment shaders compute and load each value once: `pipelines`
   went from 37 to 55 frames a second
+- Line lists, line strips and wireframe (`fillModeNonSolid`, for lines; points
+  and wider lines are not supported)
 - The draws of one submission run without the CPU waiting between their batches
 - Fragment shaders too get their most read uniforms in registers
 - A vertex shader's uniforms arrive in its registers instead of being read from

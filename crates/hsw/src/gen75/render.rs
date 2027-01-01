@@ -180,6 +180,10 @@ impl Sampler {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Topology {
     /// three vertices per triangle
+    /// two vertices per line
+    Lines = 0x02,
+    /// each vertex after the first ends a line from the one before
+    LineStrip = 0x03,
     Triangles = 0x04,
     Strip = 0x05,
     Fan = 0x06,
@@ -387,6 +391,7 @@ struct Pipe {
     /// 0 both sides, 1 neither, 2 front, 3 back.
     cull: u32,
     front_ccw: bool,
+    wireframe: bool,
     /// The body of 3DSTATE_DEPTH_BUFFER.
     depth: Option<[u32; 6]>,
     /// The body of 3DSTATE_STENCIL_BUFFER.
@@ -406,6 +411,7 @@ impl Default for Pipe {
             kills: false,
             cull: Cull::None as u32,
             front_ccw: false,
+            wireframe: false,
             depth: None,
             stencil: None,
             constants: (0, 0),
@@ -513,7 +519,9 @@ fn draw_commands(p: &mut Vec<u32>, job: &Job, first: bool) {
         emit(&[0x7812_0002, clip, 0xDC00_0001, 0x0003_FFE0]); // CLIP
         // bits 14:12: the depth buffer's format
         let format = pipe.depth.map_or(0, |d| (d[0] >> 18 & 7) << 12);
-        let sf = 0x0000_0402 | format | ccw;
+        // bits 6:3: how front and back faces are filled, 1 being their edges
+        let fill = if pipe.wireframe { 0x28 } else { 0 };
+        let sf = 0x0000_0402 | format | fill | ccw;
         let cull = 0x0002_0800 | (pipe.cull << 29);
         emit(&[0x7813_0005, sf, cull, 0x0200_4808, 0, 0, 0]); // SF
     } else {
@@ -1103,6 +1111,8 @@ pub struct State {
     pub depth: Option<Depth>,
     /// No stencil test without one, which needs `depth` too.
     pub stencil: Option<Stencil>,
+    /// Only the edges of triangles, as lines of one pixel.
+    pub wireframe: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1477,6 +1487,7 @@ impl Pipeline3d {
             kills: d.kills,
             cull: state.cull as u32,
             front_ccw: state.front_ccw,
+            wireframe: state.wireframe,
             // 2D, writable, not hierarchical; bit 27: stencil is written
             depth: state.depth.map(|z| {
                 let size = ((t.height - 1) << 18) | ((t.width - 1) << 4);

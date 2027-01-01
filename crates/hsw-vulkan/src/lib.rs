@@ -606,6 +606,9 @@ unsafe extern "system" fn get_properties(_: PhysicalHandle, out: *mut u8) {
 
 unsafe extern "system" fn get_features(_: PhysicalHandle, out: *mut u8) {
     ptr::write_bytes(out, 0, vk::properties::FEATURES_SIZE);
+    // fillModeNonSolid, the fourteenth VkBool32. Lines only: filling with
+    // points is refused when the pipeline is made.
+    out.add(13 * 4).cast::<u32>().write(1);
 }
 
 unsafe extern "system" fn get_memory_properties(

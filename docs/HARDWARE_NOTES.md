@@ -198,6 +198,15 @@ too, and the render target write without a header writes only covered ones.
 mask, `3DSTATE_PS` dword 2 bit 30, for shaders that sample or take derivatives;
 it changed nothing in that test, and we leave it clear.
 
+## Lines and wireframe
+
+From `capture.exe drawwire`, `drawlines` and `drawlinelist`.
+
+- `3DPRIMITIVE` topology 2 is a line list and 3 a line strip; no state changes.
+- Wireframe: `3DSTATE_SF` dword 1 goes from `0x402` to `0x42A`, the fill mode of
+  front faces (bits 6:5) and back faces (bits 4:3) being 1.
+- The line width stays 0 in `3DSTATE_SF` dword 2: lines of one pixel.
+
 ## Constants in registers
 
 From `capture.exe drawconst`, a vertex shader reading root constants.

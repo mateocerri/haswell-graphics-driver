@@ -22,6 +22,9 @@
  *        capture.exe drawd16            draw with a D16 depth buffer
  *        capture.exe drawfour           draw into four render targets
  *        capture.exe drawfourkill       the same, discarding
+ *        capture.exe drawwire           triangle edges only
+ *        capture.exe drawlines          a line strip
+ *        capture.exe drawlinelist       lines by pairs
  *        capture.exe drawconstboth      and in both
  *        capture.exe drawconstps        the same in the pixel shader
  *        capture.exe drawconst          a vertex shader reading root constants
@@ -473,7 +476,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     ID3DBlob *vs, *ps, *rsb, *err = NULL;
     const char *vs_source = state == 3 ? ids_hlsl : state == 13 || state == 15 ? const_hlsl : hlsl;
     CHECK(D3DCompile(vs_source, strlen(vs_source), NULL, NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, &err));
-    const char *ps_source = (state == 11 || state == 12) ? four_hlsl : state >= 14 ? constps_hlsl : hlsl;
+    const char *ps_source = (state == 11 || state == 12) ? four_hlsl : state == 14 || state == 15 ? constps_hlsl : hlsl;
     CHECK(D3DCompile(ps_source, strlen(ps_source), NULL, state == 12 ? cut : textured || state == 7 || state == 8 ? macros : NULL, NULL, "ps", "ps_5_0", 0, 0, &ps, &err));
 
     D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
@@ -497,7 +500,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     samplers[1].AddressU = samplers[1].AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     D3D12_ROOT_SIGNATURE_DESC rsd = { textured ? 1u : 0u, &param, textured ? (state == 5 ? 2u : 1u) : 0u, samplers,
                                       D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
-    if (state >= 13) {
+    if (state >= 13 && state <= 15) {
         param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         param.Constants = { 0, 0, 32 };
         param.ShaderVisibility = state == 13 ? D3D12_SHADER_VISIBILITY_VERTEX : state == 14 ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_ALL;
@@ -573,6 +576,8 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         }
         pd.BlendState.RenderTarget[2].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
     }
+    if (state == 16) pd.RasterizerState.FillMode = D3D12_FILL_MODE_WIREFRAME;
+    if (state == 17 || state == 18) pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
     ID3D12PipelineState *pso;
     CHECK(d->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)));
 
@@ -641,7 +646,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
     cl->SetGraphicsRootSignature(rs);
     cl->SetPipelineState(pso);
-    if (state >= 13) {
+    if (state >= 13 && state <= 15) {
         // values to find in a capture; only k[1] changes what is drawn
         float k[32];
         for (int i = 0; i < 32; i++) k[i] = i < 4 ? 0.0f : i < 8 ? 1.0f : 1e-6f * (float)i;
@@ -687,7 +692,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
     }
     if ((state == 11 || state == 12)) cl->OMSetRenderTargets(4, all, FALSE, NULL);
     else cl->OMSetRenderTargets(1, &rtv, FALSE, state == 1 || state == 2 || state == 9 || state == 10 ? &dsv : NULL);
-    cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cl->IASetPrimitiveTopology(state == 17 ? D3D_PRIMITIVE_TOPOLOGY_LINESTRIP : state == 18 ? D3D_PRIMITIVE_TOPOLOGY_LINELIST : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl->IASetVertexBuffers(0, 1, &view);
     if (state == 3) {
         D3D12_VERTEX_BUFFER_VIEW shifts = { vb->GetGPUVirtualAddress(), 32, 8 };
@@ -718,7 +723,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
 int main(int argc, char **argv)
 {
     int is_compute = argc > 1 && !strcmp(argv[1], "compute");
-    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : argc > 1 && !strcmp(argv[1], "drawbias") ? 6 : argc > 1 && !strcmp(argv[1], "drawkill") ? 7 : argc > 1 && !strcmp(argv[1], "drawderiv") ? 8 : argc > 1 && !strcmp(argv[1], "drawstencil") ? 9 : argc > 1 && !strcmp(argv[1], "drawd16") ? 10 : argc > 1 && !strcmp(argv[1], "drawfour") ? 11 : argc > 1 && !strcmp(argv[1], "drawfourkill") ? 12 : argc > 1 && !strcmp(argv[1], "drawconst") ? 13 : argc > 1 && !strcmp(argv[1], "drawconstps") ? 14 : argc > 1 && !strcmp(argv[1], "drawconstboth") ? 15 : 0;
+    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : argc > 1 && !strcmp(argv[1], "drawbias") ? 6 : argc > 1 && !strcmp(argv[1], "drawkill") ? 7 : argc > 1 && !strcmp(argv[1], "drawderiv") ? 8 : argc > 1 && !strcmp(argv[1], "drawstencil") ? 9 : argc > 1 && !strcmp(argv[1], "drawd16") ? 10 : argc > 1 && !strcmp(argv[1], "drawfour") ? 11 : argc > 1 && !strcmp(argv[1], "drawfourkill") ? 12 : argc > 1 && !strcmp(argv[1], "drawconst") ? 13 : argc > 1 && !strcmp(argv[1], "drawconstps") ? 14 : argc > 1 && !strcmp(argv[1], "drawconstboth") ? 15 : argc > 1 && !strcmp(argv[1], "drawwire") ? 16 : argc > 1 && !strcmp(argv[1], "drawlines") ? 17 : argc > 1 && !strcmp(argv[1], "drawlinelist") ? 18 : 0;
     int is_draw = state || (argc > 1 && (!strcmp(argv[1], "draw") || !strcmp(argv[1], "drawtex")));
     if (is_draw) out_mode = argv[1];
     UINT64 bytes = argc > 1 && !is_compute && !is_draw ? strtoull(argv[1], NULL, 0) : 4096;

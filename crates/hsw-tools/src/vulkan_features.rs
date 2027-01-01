@@ -29,6 +29,9 @@ pub struct Step {
     pub add: bool,
     /// Pushed to the fragment shader before the draw.
     pub push: Option<[f32; 4]>,
+    /// VkPrimitiveTopology and VkPolygonMode.
+    pub topology: u32,
+    pub polygon_mode: u32,
 }
 
 impl Step {
@@ -44,6 +47,8 @@ impl Step {
             dynamic: false,
             add: false,
             push: None,
+            topology: vk::PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            polygon_mode: 0,
         }
     }
 }
@@ -378,7 +383,7 @@ fn pipeline(
         s_type: vk::structure_type::PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         next: null(),
         flags: 0,
-        topology: vk::PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        topology: step.topology,
         primitive_restart_enable: 0,
     };
     let viewport = vk::Viewport {
@@ -410,7 +415,7 @@ fn pipeline(
         flags: 0,
         depth_clamp_enable: 0,
         rasterizer_discard_enable: 0,
-        polygon_mode: 0,
+        polygon_mode: step.polygon_mode,
         cull_mode: 0,
         // clockwise
         front_face: 1,
@@ -1196,6 +1201,59 @@ fn constants_both(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<us
     Ok(wrong.count())
 }
 
+/// Lines by pairs, a strip and the edges of a triangle. A pixel whose centre is
+/// on one, away from its ends, is drawn; one further than a pixel from all is
+/// not; the rest depend on the rule for lines.
+fn lines(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<usize, i32> {
+    let draw = |first_vertex, vertices, topology, polygon_mode| Step {
+        first_vertex,
+        vertices,
+        topology,
+        polygon_mode,
+        add: true,
+        ..Step::new("lines_vert", "lines_frag")
+    };
+    let steps = [
+        draw(0, 4, vk::PRIMITIVE_TOPOLOGY_LINE_LIST, 0),
+        draw(4, 3, vk::PRIMITIVE_TOPOLOGY_LINE_STRIP, 0),
+        draw(7, 3, vk::PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 1),
+    ];
+    let scene = Scene {
+        colors: &[RGBA32F],
+        clear: [0.0; 4],
+        depth: None,
+        streams: &[],
+        attributes: &[],
+        steps: &steps,
+    };
+    let out = render(gpu, queue, command_pool, &scene)?;
+    const SEGMENTS: [[f32; 4]; 7] = [
+        [5.5, 10.5, 40.5, 10.5],
+        [8.5, 20.5, 30.5, 42.5],
+        [50.5, 5.5, 50.5, 40.5],
+        [50.5, 40.5, 60.5, 50.5],
+        [4.5, 48.5, 44.5, 48.5],
+        [44.5, 48.5, 4.5, 62.5],
+        [4.5, 62.5, 4.5, 48.5],
+    ];
+    let wrong = out[0].chunks(4).enumerate().filter(|(i, pixel)| {
+        let x = (i % SIDE as usize) as f32 + 0.5;
+        let y = (i / SIDE as usize) as f32 + 0.5;
+        let (mut on, mut near) = (false, false);
+        for [ax, ay, bx, by] in SEGMENTS {
+            let (dx, dy) = (bx - ax, by - ay);
+            let along = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            let away = (x - ax - along * dx).hypot(y - ay - along * dy);
+            let from_ends = (x - ax).hypot(y - ay).min((x - bx).hypot(y - by));
+            on |= away < 0.1 && from_ends > 1.5;
+            near |= away <= 1.0;
+        }
+        let drawn = pixel[0] != 0;
+        (on && !drawn) || (!near && drawn)
+    });
+    Ok(wrong.count())
+}
+
 fn differs(pixel: &[u32], want: [f32; 4], tolerance: f32) -> bool {
     pixel
         .iter()
@@ -1217,6 +1275,7 @@ pub fn run(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<bool, i32
     let cases = [
         ("d16", d16(gpu, queue, command_pool)?),
         ("push", pushed(gpu, queue, command_pool)?),
+        ("lines", lines(gpu, queue, command_pool)?),
         ("constants", constants(gpu, queue, command_pool)?),
         ("constants-2", constants_both(gpu, queue, command_pool)?),
         ("stencil", stencil_case(gpu, queue, command_pool, false)?),
