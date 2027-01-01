@@ -1,30 +1,29 @@
-# hsw-umd
+# Haswell graphics driver (hsw-umd)
 
 An experimental user-mode graphics driver for Intel Haswell GPUs on Windows.
 
 This project is for educational purposes. It is not affiliated with or endorsed by
 Intel. Licensed under the [MIT License](LICENSE).
 
-**It is not a usable driver yet.** It cannot run any game or application. What works
-today:
+**It is not a usable driver yet.** It is not conformant, and most programs ask for
+something that is missing. What works today:
 
 - submitting its own GPU commands through Intel's kernel driver
-- drawing flat-coloured 2D triangles into an image, with its own pipeline state,
-  vertices and pixel shader
-- running compute shaders
-- compiling SPIR-V compute shaders, written in GLSL, to Haswell machine code and
-  running them: maths, control flow and functions, vectors, matrices, structs and arrays, shared
-  memory, barriers and atomics, with every result checked against the CPU. Images
-  are missing
-- the start of a Vulkan driver: compute programs run on it, with up to 64 storage
-  buffers, push constants, workgroups of up to 1024 invocations and 3D dispatches.
-  It is not conformant and reports Vulkan 1.0. It works both loaded directly and
-  through the Khronos loader
-- the first Vulkan graphics: offscreen triangles with vertex and fragment shaders
-  into a colour image with a depth buffer, blending, culling, vertex and index
-  buffers, instancing, uniform buffers and push constants, copied back and
-  compared pixel by pixel. No stencil,
-  textures or window yet
+- compiling SPIR-V compute, vertex and fragment shaders to Haswell machine code,
+  with compute results checked against the CPU
+- a partial Vulkan 1.0 driver, loaded directly or through the Khronos loader:
+  compute, and 3D with depth and stencil, blending, four render targets,
+  mipmapped 2D textures, indexed, instanced and indirect draws, lines and
+  wireframe
+- windows, presented through GDI
+- several third-party examples, among them Sascha Willems' `triangle`, `texture`,
+  `descriptorsets` and `pipelines`. Their pictures have not been compared with
+  another driver's
+
+Missing, among other things: multisampling, tiled surfaces, most formats,
+geometry and tessellation shaders, and queries. See
+[what Vulkan 1.0 still misses](docs/VULKAN_GAPS.md). OpenGL and DirectX are not
+started.
 
 ## Run a program on it
 
@@ -139,5 +138,6 @@ your user name and environment variables.
   and `gen75` (instruction encoding, code generation, compute, renderer)
 - `crates/hsw-vulkan/` Vulkan driver
 - `crates/hsw-tools/` test programs
-- `tests/shaders/` GLSL compute shaders the tests run
-- `tools/research/` logs what Intel's driver sends to the kernel- `tools/run-safe.ps1` guarded test runner
+- `tests/shaders/` GLSL shaders the tests run
+- `tools/research/` logs what Intel's driver sends to the kernel
+- `tools/run-safe.ps1` guarded test runner

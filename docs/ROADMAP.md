@@ -13,7 +13,7 @@ project of its own.
 
 ## Where we are
 
-**Current focus:** vertex and pixel shaders with surfaces and sampling (M3.1, M3.3).
+**Current focus:** phases 1 to 5, starting with what is partly done in the 3D pipeline.
 
 Counted from the checkboxes below by `tools\progress.ps1`. Items differ a lot in
 size, so this shows movement, not how much work is left.
@@ -397,10 +397,11 @@ the application's data, so they are written only on request.
 
 ## Suggested order for the next steps
 
-1. Finish M1.1: specialization constants and the remaining built-ins.
-   Alongside it, M10.1 and the cached pipeline of phase 11: cheap, and they show
-   where the time goes.
-2. The phase 8 spike on loading a D3D12 driver, since its answer may change the goal.
-3. M2: on-demand memory and asynchronous submission.
-4. M3.3 surfaces and sampling together with M3.1 vertex shaders.
-5. Phase 4, to see it on screen.
+1. Finish what is partly done in phase 3: viewport and scissor, depth and
+   stencil, texture sampling.
+2. The rest of what Vulkan 1.0 needs from phase 3: multisampling, more formats,
+   queries, storage images.
+3. The foundations of phase 2 that programs notice: memory on demand, fences,
+   device loss, thread safety.
+4. Phase 5: validation layers, then the conformance suite.
+5. The phase 8 spike on loading a D3D12 driver, since its answer may change the goal.

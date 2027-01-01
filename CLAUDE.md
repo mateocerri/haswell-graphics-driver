@@ -1,4 +1,4 @@
-# hsw-umd
+# hsw-umd (repository: haswell-graphics-driver)
 
 Experimental user-mode graphics driver for Intel Haswell (HD 4600) on Windows,
 written from scratch. It talks to Intel's kernel driver through D3DKMT. Targets

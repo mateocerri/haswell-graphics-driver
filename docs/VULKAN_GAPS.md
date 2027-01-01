@@ -8,15 +8,15 @@ hit them.
    GPU yet. Only B8G8R8A8 swapchains.
 2. With several descriptor sets, binding numbers above 15. Shaders are compiled
    again for every new dynamic offset, which is slow with many of them.
-3. Descriptor arrays; separate sampled images and samplers, storage images,
-   dynamic buffers; immutable samplers.
+3. Descriptor arrays; separate sampled images and samplers, storage images;
+   immutable samplers.
 4. Images: array layers, multisampling, 1D, 3D and cube; views in another
    format; drawing into a level other than the first.
 5. Most of the other mandatory formats; clearing part of a depth or stencil
    image, and copying one to or from a buffer.
 6. Limits under the minimum: viewports, stage interface
    components.
-7. Pipelines: lines and points, polygon modes, depth bias and clamp,
+7. Pipelines: points and wide lines, point polygon mode, depth bias and clamp,
    logic ops, dual source blending.
 8. Shaders: integer values between stages, 8/16/64-bit types where required.
 9. Query pools (occlusion, timestamps) and buffer views.

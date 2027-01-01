@@ -2,7 +2,7 @@
 
 ```
 application
-    |  Vulkan API                       hsw-vulkan        (compute only so far)
+    |  Vulkan API                       hsw-vulkan
     v
 SPIR-V  --->  IR  ----------------->  CPU interpreter     spirv/, ir.rs
                |                      (the reference for tests)
@@ -29,7 +29,7 @@ structured control flow. Vectors are split into scalars and functions are inline
 before this point. Its interpreter runs a workgroup on the CPU, barrier by
 barrier.
 
-**SPIR-V front end** (`spirv/`). Translates one compute entry point. Anything
+**SPIR-V front end** (`spirv/`). Translates one compute, vertex or fragment entry point. Anything
 it does not support is an error, never ignored.
 
 **Code generator** (`gen75/codegen.rs`). One IR instruction becomes a few hardware
@@ -38,10 +38,11 @@ registers are moved to scratch memory and the program is generated again.
 
 **Compute** (`gen75/compute.rs`). Thread constants, interface descriptor, `GPGPU_WALKER`.
 
-**Renderer** (`gen75/render.rs`). The first piece of the 3D pipeline: flat triangles.
+**Renderer** (`gen75/render.rs`). The 3D pipeline: state, shader dispatch, depth, stencil, blending and sampling. Mip layout is in `gen75/mip.rs`.
 
 **Vulkan driver** (`hsw-vulkan`). An ICD that the Khronos loader can load for a
-single process. Submits synchronously.
+single process. Draws that share their targets go several to a batch; `vkQueueSubmit` returns
+when the GPU has finished.
 
 ## Unsafe code
 
