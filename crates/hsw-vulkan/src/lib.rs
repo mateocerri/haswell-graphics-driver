@@ -2,8 +2,8 @@
 //! shaders with storage buffers and push constants. It is not conformant, so it
 //! reports only Vulkan 1.0 and only what it can do.
 //!
-//! Submissions run one dispatch at a time and wait for the GPU, which makes
-//! fences trivially signalled and barriers unnecessary.
+//! Submissions run one dispatch, or one batch of draws, at a time and wait for
+//! the GPU, which makes fences trivially signalled. A barrier only ends a batch.
 //!
 //! Every entry point trusts the application to follow the Vulkan rules about the
 //! pointers and handles it passes, as any driver must: a handle is the address
@@ -58,6 +58,8 @@ struct Gpu {
     push: kmt::Buffer,
     /// Made at the first draw.
     three_d: Option<Pipeline3d>,
+    /// The push constants that draws not yet run read, if graphics wrote them.
+    pushed: Option<[u32; PUSH_BYTES / 4]>,
     /// Address ranges taken by application memory, sorted.
     taken: Vec<std::ops::Range<u64>>,
     /// Where to look for the next address. Windows does not always map an
@@ -74,17 +76,38 @@ impl Gpu {
             compute,
             push,
             three_d: None,
+            pushed: None,
             cursor: first.end,
             taken: vec![first],
         })
     }
 
+    /// Adds a draw to the batch; `flush` runs it.
     fn draw(&mut self, draw: &Draw) -> kmt::Result {
         if self.three_d.is_none() {
             self.three_d = Some(Pipeline3d::new(self.compute.device_mut())?);
         }
         let three_d = self.three_d.as_mut().expect("just made");
-        three_d.draw(self.compute.device_mut(), draw)
+        three_d.record(self.compute.device_mut(), draw)
+    }
+
+    /// Runs the draws gathered and waits for them.
+    fn flush(&mut self) -> kmt::Result {
+        match self.three_d.as_mut() {
+            Some(three_d) => three_d.flush(self.compute.device_mut()),
+            None => Ok(()),
+        }
+    }
+
+    /// Puts the push constants where shaders read them, after the draws that
+    /// read others have run.
+    fn push_for_draw(&mut self, push: &[u32; PUSH_BYTES / 4]) -> kmt::Result {
+        if self.pushed.as_ref() != Some(push) {
+            self.flush()?;
+            self.push.write(0, push);
+            self.pushed = Some(*push);
+        }
+        Ok(())
     }
 
     /// The first gap of `size` bytes at or above `from`, and where it goes in
@@ -304,6 +327,8 @@ enum Command {
     DispatchIndirect(Dispatch, *const Buffer, u64),
     Graphics(graphics::Work),
     Transfer(transfer::Transfer),
+    /// A barrier: what was drawn has to be done.
+    Flush,
 }
 
 #[derive(Clone, Copy)]
@@ -1293,9 +1318,10 @@ unsafe extern "system" fn cmd_dispatch(commands: CommandsHandle, x: u32, y: u32,
     }));
 }
 
-/// Every dispatch completes before the next starts.
+/// Every dispatch completes before the next starts, and draws are only kept
+/// together between barriers.
 unsafe extern "system" fn cmd_pipeline_barrier(
-    _: CommandsHandle,
+    commands: CommandsHandle,
     _: u32,
     _: u32,
     _: u32,
@@ -1306,6 +1332,7 @@ unsafe extern "system" fn cmd_pipeline_barrier(
     _: u32,
     _: *const c_void,
 ) {
+    (*commands).object.list.push(Command::Flush);
 }
 
 /* ---- submission ---- */
@@ -1345,6 +1372,7 @@ unsafe fn run(gpu: &mut Gpu, d: &Dispatch) -> vk::Result {
         }
     }
     gpu.push.write(0, &d.push);
+    gpu.pushed = None;
     buffers[ir::PUSH_BUFFER] = codegen::Buffer {
         offset: (gpu.push.address() - gpu.compute.base()) as u32,
         dwords: (PUSH_BYTES / 4) as u32,
@@ -1391,11 +1419,45 @@ unsafe extern "system" fn queue_submit(
     let Some(mut gpu) = gpu() else {
         return vk::ERROR_DEVICE_LOST;
     };
-    for submit in slice(submits, count) {
+    let result = execute(&mut gpu, slice(submits, count));
+    // nothing may be left to run once the application has the queue back
+    let flushed = flush(&mut gpu);
+    if result != vk::SUCCESS {
+        return result;
+    }
+    if flushed != vk::SUCCESS {
+        return flushed;
+    }
+    if fence != 0 {
+        object::<Fence>(fence)
+            .signalled
+            .store(true, Ordering::Release);
+    }
+    vk::SUCCESS
+}
+
+fn flush(gpu: &mut Gpu) -> vk::Result {
+    match gpu.flush() {
+        Ok(()) => vk::SUCCESS,
+        Err(error) => {
+            eprintln!("hsw-umd: {error}");
+            vk::ERROR_DEVICE_LOST
+        }
+    }
+}
+
+unsafe fn execute(gpu: &mut Gpu, submits: &[vk::SubmitInfo]) -> vk::Result {
+    for submit in submits {
         for &commands in slice(submit.command_buffers, submit.command_buffer_count) {
             for command in &(*commands.cast::<Dispatchable<Commands>>()).object.list {
+                // only draws gather in a batch: the rest needs them done
+                let draw = matches!(command, Command::Graphics(graphics::Work::Draw { .. }));
+                if !draw && flush(gpu) != vk::SUCCESS {
+                    return vk::ERROR_DEVICE_LOST;
+                }
                 let result = match command {
-                    Command::Dispatch(dispatch) => run(&mut gpu, dispatch),
+                    Command::Flush => vk::SUCCESS,
+                    Command::Dispatch(dispatch) => run(gpu, dispatch),
                     Command::DispatchIndirect(dispatch, buffer, offset) => {
                         let mut dispatch = *dispatch;
                         match graphics::bytes(*buffer, *offset, 12) {
@@ -1406,7 +1468,7 @@ unsafe extern "system" fn queue_submit(
                                 } else if dispatch.groups.iter().any(|&n| n > 0xFFFF) {
                                     vk::ERROR_DEVICE_LOST
                                 } else {
-                                    run(&mut gpu, &dispatch)
+                                    run(gpu, &dispatch)
                                 }
                             }
                             None => vk::ERROR_DEVICE_LOST,
@@ -1416,7 +1478,7 @@ unsafe extern "system" fn queue_submit(
                         Some(()) => vk::SUCCESS,
                         None => vk::ERROR_DEVICE_LOST,
                     },
-                    Command::Graphics(work) => match graphics::execute(&mut gpu, work) {
+                    Command::Graphics(work) => match graphics::execute(gpu, work) {
                         Some(()) => vk::SUCCESS,
                         None => vk::ERROR_DEVICE_LOST,
                     },
@@ -1426,11 +1488,6 @@ unsafe extern "system" fn queue_submit(
                 }
             }
         }
-    }
-    if fence != 0 {
-        object::<Fence>(fence)
-            .signalled
-            .store(true, Ordering::Release);
     }
     vk::SUCCESS
 }

@@ -182,3 +182,11 @@ With four render targets, `discard` held for the first and not for the others,
 although every write was predicated. The writes after the first carry a header,
 and the render cache takes the pixel mask from it. A capture of Intel's driver
 doing the same draw stores the live mask in the header before those writes.
+
+## One submission per draw
+
+Sascha Willems' `pipelines` example makes about 180 small draws a frame, each
+submitted and waited for by itself, and ran at 22 fps. Draws with the same
+targets and scissor now share a batch (about ten fit in its 8 KiB): 44 fps. It
+still spends most of the frame waiting for the GPU. Sending the depth buffer
+setup only when it changes was tried and gained nothing.

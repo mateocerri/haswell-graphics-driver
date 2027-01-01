@@ -27,6 +27,8 @@ pub struct Step {
     pub dynamic: bool,
     /// Added to what is there instead of replacing it.
     pub add: bool,
+    /// Pushed to the fragment shader before the draw.
+    pub push: Option<[f32; 4]>,
 }
 
 impl Step {
@@ -41,6 +43,7 @@ impl Step {
             stencil: None,
             dynamic: false,
             add: false,
+            push: None,
         }
     }
 }
@@ -173,14 +176,20 @@ pub fn render(
         &mut framebuffer
     ));
 
+    // 16 bytes for the fragment shader
+    let pushed = vk::PushConstantRange {
+        stage_flags: 0x10,
+        offset: 0,
+        size: 16,
+    };
     let layout_info = vk::PipelineLayoutCreateInfo {
         s_type: vk::structure_type::PIPELINE_LAYOUT_CREATE_INFO,
         next: null(),
         flags: 0,
         set_layout_count: 0,
         set_layouts: null(),
-        push_constant_range_count: 0,
-        push_constant_ranges: null(),
+        push_constant_range_count: 1,
+        push_constant_ranges: &pushed,
     };
     let mut layout = 0u64;
     check!((f.create_pipeline_layout)(
@@ -260,6 +269,9 @@ pub fn render(
                     (f.cmd_set_stencil_write_mask)(commands, face, s[5]);
                     (f.cmd_set_stencil_reference)(commands, face, s[6]);
                 }
+            }
+            if let Some(value) = step.push {
+                (f.cmd_push_constants)(commands, layout, 0x10, 0, 16, value.as_ptr().cast());
             }
             (f.cmd_draw)(commands, step.vertices, 1, step.first_vertex, 0);
         }
@@ -1090,6 +1102,41 @@ const TARGETS: [(&str, &str, (usize, usize)); 4] = [
     ("two-bound", "targets_frag", (2, 4)),
 ];
 
+/// Draws that may share a batch, with push constants that change between some
+/// of them: each has to read its own.
+fn pushed(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<usize, i32> {
+    let draw = |vertex, value| Step {
+        add: true,
+        push: Some(value),
+        ..Step::new(vertex, "push_frag")
+    };
+    let steps = [
+        draw("half_vert", [1.0, 0.0, 0.0, 0.0]),
+        draw("quad_vert", [0.0, 1.0, 0.0, 0.0]),
+        draw("half_vert", [0.0, 1.0, 0.0, 0.0]),
+        draw("quad_vert", [0.0, 0.0, 1.0, 0.0]),
+    ];
+    let scene = Scene {
+        colors: &[RGBA32F],
+        clear: [0.0; 4],
+        depth: None,
+        streams: &[],
+        attributes: &[],
+        steps: &steps,
+    };
+    let out = render(gpu, queue, command_pool, &scene)?;
+    let wrong = out[0].chunks(4).enumerate().filter(|(i, pixel)| {
+        let upper = i % (SIDE as usize) + i / (SIDE as usize) < SIDE as usize - 1;
+        let want = if upper {
+            [1.0, 2.0, 1.0, 0.0]
+        } else {
+            [0.0, 1.0, 1.0, 0.0]
+        };
+        differs(pixel, want, 0.0)
+    });
+    Ok(wrong.count())
+}
+
 fn differs(pixel: &[u32], want: [f32; 4], tolerance: f32) -> bool {
     pixel
         .iter()
@@ -1110,6 +1157,7 @@ pub fn run(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<bool, i32
     }
     let cases = [
         ("d16", d16(gpu, queue, command_pool)?),
+        ("push", pushed(gpu, queue, command_pool)?),
         ("stencil", stencil_case(gpu, queue, command_pool, false)?),
         ("stencil-set", stencil_case(gpu, queue, command_pool, true)?),
     ];

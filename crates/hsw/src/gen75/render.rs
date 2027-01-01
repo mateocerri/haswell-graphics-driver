@@ -7,7 +7,8 @@
 use super::common;
 use super::eu::{self, Src};
 use crate::ir;
-use crate::kmt::{Buffer, Device, Result};
+use crate::kmt::{BATCH_BYTES, Buffer, Device, Result};
+use std::ops::Range;
 
 pub const MAX_VERTICES: u32 = 1024;
 pub const MAX_SIZE: u32 = 4096;
@@ -20,6 +21,22 @@ const SHADER_AREA: u32 = 0x20000;
 const VERTEX_AREA: u32 = 0x40000;
 const TEXTURE_AREA: u32 = 0x48000;
 const IMAGE_AREA: u32 = 0x50000;
+
+// `Pipeline3d` puts several draws in a batch. Each has a slot of its own in the
+// surface and dynamic areas, and their kernels share an arena, past where
+// `Renderer` has its image.
+const SLOT: u32 = 0x400;
+const SLOTS: u32 = 16;
+const ARENA: u32 = IMAGE_AREA;
+const ARENA_BYTES: u32 = 0x10_0000;
+/// Kept clear after a kernel: the GPU fetches instructions ahead.
+const PREFETCH: u32 = 128;
+const _: () = assert!(MORE_TARGET_STATE + 32 * (ir::MAX_TARGETS as u32 - 1) <= SLOT);
+const _: () = assert!(SAMPLER + 32 * ir::MAX_TEXTURES as u32 <= SLOT);
+/// What one batch may ask of the GPU, so that Windows does not take it for a
+/// hang: pixels within the scissors, and vertices.
+const BATCH_PIXELS: u64 = 16 << 20;
+const BATCH_VERTICES: u64 = 1 << 20;
 
 /// Offsets within the dynamic state area.
 const SCISSOR: u32 = 0x000;
@@ -348,6 +365,12 @@ struct Job<'a> {
     elements: &'a [u32],
     buffers: &'a [u32],
     pipe: Pipe,
+    /// Where this draw's surface state, dynamic state and kernels are, from the
+    /// start of their areas.
+    surfaces: u32,
+    dynamic: u32,
+    vertex_kernel: u32,
+    pixel_kernel: u32,
 }
 
 /// What the fixed-function stages are told besides the above, as the hardware
@@ -383,30 +406,51 @@ impl Default for Pipe {
     }
 }
 
+/// A batch that draws once.
 fn build_batch(job: &Job) -> Vec<u32> {
     let mut p = Vec::new();
+    begin_batch(&mut p);
+    draw_commands(&mut p, job, true);
+    end_batch(&mut p);
+    p
+}
+
+/// What a kernel takes of the arena.
+fn kernel_bytes(words: &[u32]) -> u32 {
+    (size_of_val(words) as u32 + PREFETCH).next_multiple_of(64)
+}
+
+fn begin_batch(p: &mut Vec<u32>) {
     common::preamble(
-        &mut p,
+        p,
         BASE,
         BASE + SURFACE_AREA,
         BASE + DYNAMIC_AREA,
         BASE + SHADER_AREA,
     );
+}
+
+/// The commands of one draw. What does not change within a batch is left to the
+/// `first` one.
+fn draw_commands(p: &mut Vec<u32>, job: &Job, first: bool) {
     let mut emit = |words: &[u32]| p.extend_from_slice(words);
     let pipe = job.pipe;
+    let dynamic = job.dynamic;
     match pipe.indices {
         Some([format, first, last, _]) => emit(&[0x780A_5001 | (format << 8), first, last]),
         None => emit(&[0x780A_5001, 0x40, 0]),
     }
-    emit(&[0x1100_0001, 0x2418, 1]);
+    if first {
+        emit(&[0x1100_0001, 0x2418, 1]);
+        emit(&[0x680B_0000]); // VF_STATISTICS off until the end
+    }
 
     // Unused vertex, hull, tessellation, domain and geometry stages.
-    emit(&[0x680B_0000]);
     let vertex_stage = job.vertex_stage;
     if vertex_stage {
         // one GRF of header, then pairs of attributes from the entry
         let read = 0x0010_0000 | (job.input_pairs << 11);
-        emit(&[0x7810_0004, VERTEX_KERNEL, 0, 0, read, 0x8B80_0401]); // VS
+        emit(&[0x7810_0004, job.vertex_kernel, 0, 0, read, 0x8B80_0401]); // VS
     } else {
         emit(&[0x7810_0004, 0, 0, 0, 0x800, 0]); // VS off
     }
@@ -421,9 +465,9 @@ fn build_batch(job: &Job) -> Vec<u32> {
     emit(&[0x781E_0001, 0, 0]); // STREAMOUT
     emit(&[0x7900_0002, job.first_pixel, job.last_pixel, 0]); // DRAWING_RECTANGLE
 
-    emit(&[0x780F_0000, SCISSOR]); // state pointers
-    emit(&[0x7821_0000, SF_CLIP_VP]);
-    emit(&[0x7823_0000, CC_VP]);
+    emit(&[0x780F_0000, dynamic + SCISSOR]); // state pointers
+    emit(&[0x7821_0000, dynamic + SF_CLIP_VP]);
+    emit(&[0x7823_0000, dynamic + CC_VP]);
     emit(&[0x7A00_0003, 0x0100_2000, 0, 0, 0]);
     emit(&[0x7A00_0003, 0x0100_0001, 0, 0, 0]);
     emit(&[0x7A00_0003, 0x0100_2000, 0, 0, 0]);
@@ -432,7 +476,7 @@ fn build_batch(job: &Job) -> Vec<u32> {
     emit(&[0x7806_0001]); // STENCIL_BUFFER
     emit(&pipe.stencil.unwrap_or([0x0A00_0000, 0]));
     emit(&[0x7807_0001, 0x0A00_0000, 0]); // no hierarchical depth
-    emit(&[0x7825_0000, DEPTH_STENCIL | 1]);
+    emit(&[0x7825_0000, (dynamic + DEPTH_STENCIL) | 1]);
     if vertex_stage {
         // positions leave the vertex shader in clip space: clip and transform
         let ccw = u32::from(pipe.front_ccw);
@@ -464,9 +508,9 @@ fn build_batch(job: &Job) -> Vec<u32> {
         0,
         0,
     ]); // SBE
-    emit(&[0x782F_0000, SAMPLER]);
-    emit(&[0x7824_0000, BLEND | 1]);
-    emit(&[0x780E_0000, COLOR_CALC | 1]);
+    emit(&[0x782F_0000, dynamic + SAMPLER]);
+    emit(&[0x7824_0000, (dynamic + BLEND) | 1]);
+    emit(&[0x780E_0000, (dynamic + COLOR_CALC) | 1]);
     emit(&[0x7818_0000, 1]); // SAMPLE_MASK
     // URB allocations. A vertex entry holds the elements fetched and then the
     // shader's output of up to 8 vec4, in units of 64 bytes. The 208 KB that
@@ -486,7 +530,7 @@ fn build_batch(job: &Job) -> Vec<u32> {
     emit(&[0x7814_0001, 0x2000_0A80 | kills, 0]); // WM
     emit(&[
         0x7820_0006,
-        0, // kernel
+        job.pixel_kernel,
         // without "single program flow" (bit 31): channels of a thread may take
         // different paths
         0x0408_0000,
@@ -497,14 +541,22 @@ fn build_batch(job: &Job) -> Vec<u32> {
         0,
     ]); // PS, SIMD8 only
     emit(&[0x7817_0005, 0, 0, 5, 0, 0, 0]); // CONSTANT_PS
-    emit(&[0x790D_0002, 0, 0x8888_8888, 0x8888_8888]); // MULTISAMPLE: 1x
+    if first {
+        emit(&[0x790D_0002, 0, 0x8888_8888, 0x8888_8888]); // MULTISAMPLE: 1x
+    }
     emit(&[0x7809_0000 | (job.elements.len() as u32 - 1)]); // VERTEX_ELEMENTS
     emit(job.elements);
-    emit(&[0x1100_0001, 0x7008, 0x0280_0000]);
-    emit(&[0x782A_0000, SURFACE_AREA]); // BINDING_TABLE_PS
+    if first {
+        emit(&[0x1100_0001, 0x7008, 0x0280_0000]);
+    }
+    emit(&[0x782A_0000, SURFACE_AREA + job.surfaces]); // BINDING_TABLE_PS
     if !job.buffers.is_empty() {
         emit(&[0x7808_0000 | (job.buffers.len() as u32 - 1)]); // VERTEX_BUFFERS
         emit(job.buffers);
+        if !first {
+            // the vertex cache may hold another draw's
+            emit(&[0x7A00_0003, 0x0100_0010, 0, 0, 0]);
+        }
     }
     let topology = job.topology as u32;
     // bit 8: the vertices are picked by the index buffer
@@ -522,6 +574,11 @@ fn build_batch(job: &Job) -> Vec<u32> {
         base,
     ]); // 3DPRIMITIVE
     emit(&[0x0280_0000]); // MI_ARB_CHECK
+}
+
+/// Ends with MI_BATCH_BUFFER_END.
+fn end_batch(p: &mut Vec<u32>) {
+    let mut emit = |words: &[u32]| p.extend_from_slice(words);
     emit(&[0x680B_0001]);
 
     // Make the image visible to the CPU.
@@ -531,7 +588,6 @@ fn build_batch(job: &Job) -> Vec<u32> {
     emit(&[0x780E_0000, 1]);
     emit(&[0x7A00_0003, 0x0010_1000, 0, 0, 0]);
     emit(&[0x0500_0000]); // MI_BATCH_BUFFER_END
-    p
 }
 
 /// The vertex buffer state of the vertices `Renderer` writes itself.
@@ -612,6 +668,10 @@ impl<'a> Renderer<'a> {
             elements: &elements,
             buffers: &vertex_area(count),
             pipe: Pipe::default(),
+            surfaces: 0,
+            dynamic: 0,
+            vertex_kernel: VERTEX_KERNEL,
+            pixel_kernel: 0,
         });
         self.dev.submit(&batch)
     }
@@ -740,6 +800,10 @@ impl<'a> Renderer<'a> {
             elements: &elements,
             buffers: &vertex_area(count),
             pipe: Pipe::default(),
+            surfaces: 0,
+            dynamic: 0,
+            vertex_kernel: VERTEX_KERNEL,
+            pixel_kernel: 0,
         });
         self.dev.submit(&batch)
     }
@@ -1098,6 +1162,18 @@ fn blend_state(s: &State) -> [u32; 2] {
 /// The state of the 3D pipeline, for draws into memory the caller owns.
 pub struct Pipeline3d {
     bo: Buffer,
+    /// The batch being recorded, and how much it holds.
+    batch: Vec<u32>,
+    draws: u32,
+    pixels: u64,
+    vertices: u64,
+    /// Where its draws write, and what has to stay the same among them.
+    writes: Vec<Range<u64>>,
+    key: Vec<u32>,
+    /// The kernels in the arena, and where they are from the shader area.
+    kernels: Vec<(Vec<u32>, u32)>,
+    arena_used: u32,
+    limit: u32,
 }
 
 impl Pipeline3d {
@@ -1106,14 +1182,83 @@ impl Pipeline3d {
 
     /// Takes the same addresses as `Renderer`: a device has one of them.
     pub fn new(dev: &mut Device) -> Result<Pipeline3d> {
-        let mut bo = dev.alloc(BASE.into(), IMAGE_AREA as usize)?;
-        bo.fill(0, IMAGE_AREA as usize / 4, 0);
-        write_state(&mut bo, 1, 1);
-        Ok(Pipeline3d { bo })
+        let bytes = (ARENA + ARENA_BYTES) as usize;
+        let mut bo = dev.alloc(BASE.into(), bytes)?;
+        bo.fill(0, bytes / 4, 0);
+        for slot in 0..SLOTS {
+            let at = slot * SLOT;
+            for (offset, mut data) in state(1, 1) {
+                // binding table entries count from the start of the area
+                if offset == SURFACE_AREA {
+                    data.iter_mut().for_each(|entry| *entry += at);
+                }
+                bo.write((offset + at) as usize, &data);
+            }
+        }
+        // one draw a batch, to compare against when something looks wrong
+        let limit = match std::env::var_os("HSW_NO_BATCHING") {
+            Some(_) => 1,
+            None => SLOTS,
+        };
+        Ok(Pipeline3d {
+            bo,
+            batch: Vec::new(),
+            draws: 0,
+            pixels: 0,
+            vertices: 0,
+            writes: Vec::new(),
+            key: Vec::new(),
+            kernels: Vec::new(),
+            arena_used: 0,
+            limit,
+        })
     }
 
     /// Draws and waits for the GPU. The addresses must be mapped on `dev`.
     pub fn draw(&mut self, dev: &mut Device, d: &Draw) -> Result {
+        self.record(dev, d)?;
+        self.flush(dev)
+    }
+
+    /// Runs what `record` has gathered and waits for it. Nothing is left over
+    /// either way.
+    pub fn flush(&mut self, dev: &mut Device) -> Result {
+        if self.draws == 0 {
+            return Ok(());
+        }
+        end_batch(&mut self.batch);
+        let result = dev.submit(&self.batch);
+        let draws = self.draws;
+        self.batch.clear();
+        self.writes.clear();
+        (self.draws, self.pixels, self.vertices) = (0, 0, 0);
+        result.map_err(|e| format!("{e} (a batch of {draws} draws)"))
+    }
+
+    pub fn pending(&self) -> bool {
+        self.draws != 0
+    }
+
+    /// Puts a kernel in the arena, which has room for it, if it is not there,
+    /// and returns where it is from the shader area.
+    fn kernel(&mut self, words: &[u32]) -> u32 {
+        if let Some((_, at)) = self.kernels.iter().find(|(k, _)| k == words) {
+            return *at;
+        }
+        let at = ARENA + self.arena_used;
+        self.arena_used += kernel_bytes(words);
+        self.bo.write(at as usize, words);
+        let after = at as usize + size_of_val(words);
+        self.bo.write(after, &[0; PREFETCH as usize / 4]);
+        self.kernels.push((words.to_vec(), at - SHADER_AREA));
+        at - SHADER_AREA
+    }
+
+    /// Adds a draw to the batch, which `flush` runs; it may run by itself
+    /// earlier, when it is full or the new draw reads or replaces what it
+    /// writes. The addresses must be mapped on `dev`, and what the draw reads
+    /// must stay as it is until the batch has run. A rejected draw adds nothing.
+    pub fn record(&mut self, dev: &mut Device, d: &Draw) -> Result {
         let t = d.target;
         let fits = |t: &Target| {
             let row = t.width.checked_mul(t.format.bytes());
@@ -1158,24 +1303,6 @@ impl Pipeline3d {
         if d.textures.len() > ir::MAX_TEXTURES || !d.textures.iter().all(aligned) {
             return Err("unsupported texture".into());
         }
-        for (unit, s) in d.textures.iter().enumerate() {
-            let surface = [
-                0x2001_0000 | ((s.format as u32) << 18),
-                s.address,
-                ((s.height - 1) << 16) | (s.width - 1),
-                s.pitch - 1,
-                0,
-                // cacheability, the first level and the number of the others
-                0x0005_0000 | (s.base_level << 4) | (s.levels - 1),
-                0,
-                0x0977_0000,
-            ];
-            let at = unit * 32;
-            self.bo
-                .write((SURFACE_AREA + TEXTURE_STATE) as usize + at, &surface);
-            self.bo
-                .write((DYNAMIC_AREA + SAMPLER) as usize + at, &s.sampler.words());
-        }
         let state = &d.state;
         if let Some(z) = state.depth
             && (z.pitch < t.width * z.format.bytes()
@@ -1195,44 +1322,58 @@ impl Pipeline3d {
             return Err("unsupported stencil buffer".into());
         }
 
-        self.bo.write(SHADER_AREA as usize, d.pixel);
-        self.bo
-            .write((SHADER_AREA + VERTEX_KERNEL) as usize, d.vertex);
-        let size = ((t.height - 1) << 16) | (t.width - 1);
-        let surface = |o: &Target| {
-            let first = 0x2001_0000 | ((o.format as u32) << 18);
-            [
-                first,
-                o.address,
-                size,
-                o.pitch - 1,
-                0,
-                0x0005_0000,
-                0,
-                0x0977_0000,
-            ]
+        // where it writes, and what the hardware cannot change between draws
+        // without a flush
+        let area = |address: u32, pitch: u32| {
+            u64::from(address)..u64::from(address) + u64::from(pitch) * u64::from(t.height)
         };
-        self.bo
-            .write((SURFACE_AREA + SURFACE_STATE) as usize, &surface(&t));
-        for (n, target) in d.more_targets.iter().enumerate() {
-            // SURFTYPE_NULL: writes are dropped
-            let nowhere = [0xE000_0000, 0, size, 0, 0, 0, 0, 0];
-            let words = target.as_ref().map_or(nowhere, surface);
-            let at = (SURFACE_AREA + MORE_TARGET_STATE) as usize + n * 32;
-            self.bo.write(at, &words);
+        let targets = std::iter::once(t).chain(d.more_targets.into_iter().flatten());
+        let mut writes: Vec<Range<u64>> = targets.map(|t| area(t.address, t.pitch)).collect();
+        writes.extend(state.depth.map(|z| area(z.address, z.pitch)));
+        writes.extend(state.stencil.map(|s| area(s.address, s.pitch)));
+        let mut key = vec![t.width, t.height, (s.y << 16) | s.x, (bottom << 16) | right];
+        for target in std::iter::once(Some(t)).chain(d.more_targets) {
+            let words = target.map_or([0; 3], |t| [t.address, t.pitch, t.format as u32]);
+            key.extend(words);
         }
-        let v = d.viewport;
-        let viewport = [
-            v.width / 2.0,
-            v.height / 2.0,
-            v.max_depth - v.min_depth,
-            v.x + v.width / 2.0,
-            v.y + v.height / 2.0,
-            v.min_depth,
-        ]
-        .map(f32::to_bits);
-        self.bo
-            .write((DYNAMIC_AREA + SF_CLIP_VP) as usize, &viewport);
+        key.extend(
+            state
+                .depth
+                .map_or([0; 3], |z| [z.address, z.pitch, z.format as u32]),
+        );
+        key.extend(state.stencil.map_or([0; 2], |s| [s.address, s.pitch]));
+
+        let pixels = u64::from(right - s.x) * u64::from(bottom - s.y);
+        let vertices = u64::from(d.count) * u64::from(d.instances);
+        // what this draw reads of what the batch writes, by address
+        let reads = d
+            .textures
+            .iter()
+            .map(|s| (s.address, u64::from(s.pitch) * u64::from(s.height) * 2))
+            .chain(d.bindings.iter().map(|b| (b.address, u64::from(b.bytes))))
+            .chain(d.indices.map(|i| (i.address, u64::from(i.bytes))));
+        let overlaps = reads.into_iter().any(|(address, bytes)| {
+            let (from, to) = (u64::from(address), u64::from(address) + bytes);
+            self.writes.iter().any(|w| from < w.end && w.start < to)
+        });
+        if overlaps
+            || self.draws == self.limit
+            || (self.draws != 0 && self.key != key)
+            || self.pixels + pixels > BATCH_PIXELS
+            || self.vertices + vertices > BATCH_VERTICES
+        {
+            self.flush(dev)?;
+        }
+        // before the slot is chosen: a full arena flushes
+        let bytes = kernel_bytes(d.pixel) + kernel_bytes(d.vertex);
+        if self.arena_used + bytes > ARENA_BYTES {
+            // nothing pending may use what is overwritten
+            self.flush(dev)?;
+            self.kernels.clear();
+            self.arena_used = 0;
+        }
+        let pixel_kernel = self.kernel(d.pixel);
+        let vertex_kernel = self.kernel(d.vertex);
 
         let mut elements: Vec<u32> = d
             .attributes
@@ -1251,27 +1392,6 @@ impl Pipeline3d {
         if elements.is_empty() {
             elements = vec![0x0200_0000, 0x2222_0000]; // there must be one
         }
-        // an entry a target, all alike
-        let blend = [blend_state(state); ir::MAX_TARGETS];
-        self.bo
-            .write((DYNAMIC_AREA + BLEND) as usize, blend.as_flattened());
-        let constants = state.blend_constants.map(f32::to_bits);
-        self.bo
-            .write((DYNAMIC_AREA + COLOR_CALC + 8) as usize, &constants);
-        let depth_state = state.depth.map_or(0, |z| {
-            0x8000_0000 | ((z.compare as u32) << 27) | (u32::from(z.write) << 26)
-        });
-        let [stencil, masks] = state.stencil.map_or([0, 0], |s| s.words());
-        self.bo.write(
-            (DYNAMIC_AREA + DEPTH_STENCIL) as usize,
-            &[stencil, masks, depth_state],
-        );
-        let references = state.stencil.map_or(0, |s| s.references());
-        self.bo
-            .write((DYNAMIC_AREA + COLOR_CALC) as usize, &[references]);
-        let range = [v.min_depth.min(v.max_depth), v.min_depth.max(v.max_depth)];
-        self.bo
-            .write((DYNAMIC_AREA + CC_VP) as usize, &range.map(f32::to_bits));
         let pipe = Pipe {
             kills: d.kills,
             cull: state.cull as u32,
@@ -1306,37 +1426,156 @@ impl Pipeline3d {
                 [first, b.address, b.address + (b.bytes - 1), b.instance_rate]
             })
             .collect();
+        let bases_at = buffers.len();
         if d.numbered {
-            // what the hardware leaves out of its counts
-            let base = d.indices.map_or(d.first, |i| i.base_vertex as u32);
-            self.bo
-                .write(BASES_AREA as usize, &[base, d.first_instance, 0, 0]);
             // pitch 0: every vertex reads the same
             let first = (BASE_BINDING << 26) | 0x0005_4000;
-            buffers.extend([first, BASE + BASES_AREA, BASE + BASES_AREA + 15, 0]);
+            buffers.extend([first, 0, 0, 0]);
         }
         let attributes = if d.numbered {
             d.attributes.len() as u32 + 1
         } else {
             d.attributes.len() as u32
         };
-        let batch = build_batch(&Job {
-            topology: d.topology,
-            count: d.count,
-            first: d.first,
-            vertex_stage: true,
-            varyings: Varyings {
-                count: d.locations.max(1),
-                flat: d.flat,
-            },
-            input_pairs: attributes.div_ceil(2).max(1),
-            first_pixel: (s.y << 16) | s.x,
-            last_pixel: ((bottom - 1) << 16) | (right - 1),
-            elements: &elements,
-            buffers: &buffers,
-            pipe,
+        // the commands, in the next slot; if they do not fit, in the first of a
+        // new batch
+        let commands = loop {
+            let at = self.draws * SLOT;
+            if d.numbered {
+                let bases = BASE + BASES_AREA + self.draws * 16;
+                buffers[bases_at + 1..bases_at + 3].copy_from_slice(&[bases, bases + 15]);
+            }
+            let mut commands = Vec::new();
+            if self.draws == 0 {
+                begin_batch(&mut commands);
+            }
+            draw_commands(
+                &mut commands,
+                &Job {
+                    topology: d.topology,
+                    count: d.count,
+                    first: d.first,
+                    vertex_stage: true,
+                    varyings: Varyings {
+                        count: d.locations.max(1),
+                        flat: d.flat,
+                    },
+                    input_pairs: attributes.div_ceil(2).max(1),
+                    first_pixel: (s.y << 16) | s.x,
+                    last_pixel: ((bottom - 1) << 16) | (right - 1),
+                    elements: &elements,
+                    buffers: &buffers,
+                    pipe,
+                    surfaces: at,
+                    dynamic: at,
+                    vertex_kernel,
+                    pixel_kernel,
+                },
+                self.draws == 0,
+            );
+            // room for end_batch and what submit keeps for itself
+            let room = BATCH_BYTES / 4 - 64;
+            if self.draws == 0 || self.batch.len() + commands.len() <= room {
+                break commands;
+            }
+            self.flush(dev)?;
+        };
+        self.write_slot(d);
+        self.batch.extend(commands);
+        self.draws += 1;
+        self.pixels += pixels;
+        self.vertices += vertices;
+        self.writes = writes;
+        self.key = key;
+        Ok(())
+    }
+
+    /// The state in memory of the draw that takes the next slot.
+    fn write_slot(&mut self, d: &Draw) {
+        let t = d.target;
+        let at = self.draws * SLOT;
+        let surfaces = (SURFACE_AREA + at) as usize;
+        let dynamic = (DYNAMIC_AREA + at) as usize;
+        let state = &d.state;
+        for (unit, s) in d.textures.iter().enumerate() {
+            let surface = [
+                0x2001_0000 | ((s.format as u32) << 18),
+                s.address,
+                ((s.height - 1) << 16) | (s.width - 1),
+                s.pitch - 1,
+                0,
+                // cacheability, the first level and the number of the others
+                0x0005_0000 | (s.base_level << 4) | (s.levels - 1),
+                0,
+                0x0977_0000,
+            ];
+            let entry = unit * 32;
+            self.bo
+                .write(surfaces + TEXTURE_STATE as usize + entry, &surface);
+            self.bo
+                .write(dynamic + SAMPLER as usize + entry, &s.sampler.words());
+        }
+        let size = ((t.height - 1) << 16) | (t.width - 1);
+        let surface = |o: &Target| {
+            let first = 0x2001_0000 | ((o.format as u32) << 18);
+            [
+                first,
+                o.address,
+                size,
+                o.pitch - 1,
+                0,
+                0x0005_0000,
+                0,
+                0x0977_0000,
+            ]
+        };
+        self.bo
+            .write(surfaces + SURFACE_STATE as usize, &surface(&t));
+        for (n, target) in d.more_targets.iter().enumerate() {
+            // SURFTYPE_NULL: writes are dropped
+            let nowhere = [0xE000_0000, 0, size, 0, 0, 0, 0, 0];
+            let words = target.as_ref().map_or(nowhere, surface);
+            self.bo
+                .write(surfaces + MORE_TARGET_STATE as usize + n * 32, &words);
+        }
+        let v = d.viewport;
+        let viewport = [
+            v.width / 2.0,
+            v.height / 2.0,
+            v.max_depth - v.min_depth,
+            v.x + v.width / 2.0,
+            v.y + v.height / 2.0,
+            v.min_depth,
+        ]
+        .map(f32::to_bits);
+        self.bo.write(dynamic + SF_CLIP_VP as usize, &viewport);
+        // an entry a target, all alike
+        let blend = [blend_state(state); ir::MAX_TARGETS];
+        self.bo
+            .write(dynamic + BLEND as usize, blend.as_flattened());
+        let constants = state.blend_constants.map(f32::to_bits);
+        self.bo.write(dynamic + COLOR_CALC as usize + 8, &constants);
+        let depth_state = state.depth.map_or(0, |z| {
+            0x8000_0000 | ((z.compare as u32) << 27) | (u32::from(z.write) << 26)
         });
-        dev.submit(&batch)
+        let [stencil, masks] = state.stencil.map_or([0, 0], |s| s.words());
+        self.bo.write(
+            dynamic + DEPTH_STENCIL as usize,
+            &[stencil, masks, depth_state],
+        );
+        let references = state.stencil.map_or(0, |s| s.references());
+        self.bo.write(dynamic + COLOR_CALC as usize, &[references]);
+        let range = [v.min_depth.min(v.max_depth), v.min_depth.max(v.max_depth)];
+        self.bo
+            .write(dynamic + CC_VP as usize, &range.map(f32::to_bits));
+        if d.numbered {
+            // what the hardware leaves out of its counts
+            let base = d.indices.map_or(d.first, |i| i.base_vertex as u32);
+            self.bo.write(
+                (BASES_AREA + self.draws * 16) as usize,
+                &[base, d.first_instance, 0, 0],
+            );
+        }
     }
 }
 

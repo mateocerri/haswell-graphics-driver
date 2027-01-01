@@ -1493,7 +1493,9 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                     *buffer = resolve(&bound_at(&bound.set, pipeline.sets, slot)?, base)?;
                 }
             }
-            gpu.push.write(0, &push[..]);
+            gpu.push_for_draw(push)
+                .map_err(|e| eprintln!("hsw-umd: {e}"))
+                .ok()?;
             buffers[ir::PUSH_BUFFER] = codegen::Buffer {
                 offset: (gpu.push.address() - base) as u32,
                 dwords: (PUSH_BYTES / 4) as u32,

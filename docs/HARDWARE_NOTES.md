@@ -198,6 +198,14 @@ too, and the render target write without a header writes only covered ones.
 mask, `3DSTATE_PS` dword 2 bit 30, for shaders that sample or take derivatives;
 it changed nothing in that test, and we leave it clear.
 
+## Several draws in a batch
+
+Intel's batches hold several draws (`capture.exe drawd16`). The preamble, the
+register loads and `MULTISAMPLE` come once. A draw after the first that sets
+vertex buffers follows them with `PIPE_CONTROL 0x7A000003, 0x01000010`, which
+invalidates the vertex cache. Each draw needs surface, dynamic and kernel memory
+that no pending draw uses.
+
 ## Several render targets
 
 From `capture.exe drawfour` and `drawfourkill`.
