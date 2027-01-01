@@ -353,6 +353,10 @@ Khronos's, and a program must be able to ask for each feature.
 
 - [ ] M: design command lists recorded on any thread and run on one
 - [ ] M: immutable pipeline state objects
+- [ ] XL: Work Graphs in OpenGL, with their asynchronous execution, on the same
+      core as the Direct3D 12 ones
+- [ ] S: list what else Direct3D 12 and Vulkan offer that OpenGL cannot ask for,
+      and decide which get an extension
 - [ ] M: measure what each saves in CPU time against plain OpenGL
 
 ---
