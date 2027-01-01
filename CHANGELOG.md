@@ -24,6 +24,7 @@ Not released yet.
 - SIMD8 and SIMD16; register spilling to scratch memory
 
 ### Driver
+- `HSW_DUMP=<folder>` writes the SPIR-V, IR, kernels and batches there
 - Vulkan 1.0 compute driver, loadable through the Khronos loader
 - Pipelines keep their compiled kernels instead of compiling on every dispatch
 - Vertex and fragment shaders compiled from SPIR-V: inputs, outputs, control flow

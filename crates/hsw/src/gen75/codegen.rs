@@ -1228,12 +1228,15 @@ pub fn compile_limited(
 ) -> Result<Vec<u32>, Error> {
     // graphics stages read their uniforms over and over, a message each time.
     // Without scratch space the longer lives may not fit: then as written
-    if p.stage != Stage::Compute
-        && let Ok(code) = compile_as_written(&p.without_repeats(), buffers, registers)
-    {
-        return Ok(code);
-    }
-    compile_as_written(p, buffers, registers)
+    let shared = (p.stage != Stage::Compute)
+        .then(|| compile_as_written(&p.without_repeats(), buffers, registers).ok())
+        .flatten();
+    let code = match shared {
+        Some(code) => code,
+        None => compile_as_written(p, buffers, registers)?,
+    };
+    crate::dump::write("kernel.bin", || crate::dump::bytes(&code));
+    Ok(code)
 }
 
 fn compile_as_written(

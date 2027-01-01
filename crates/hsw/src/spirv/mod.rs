@@ -795,8 +795,14 @@ pub fn translate_specialized(
 ) -> std::result::Result<Program, String> {
     // A malformed module must not take the application down: operands are
     // indexed directly, and a short instruction ends up here.
-    std::panic::catch_unwind(|| run(words, specialization))
-        .unwrap_or_else(|_| unsupported("malformed SPIR-V module", 0))
+    crate::dump::write("shader.spv", || crate::dump::bytes(words));
+    let result = std::panic::catch_unwind(|| run(words, specialization))
+        .unwrap_or_else(|_| unsupported("malformed SPIR-V module", 0));
+    crate::dump::write("ir.txt", || match &result {
+        Ok(program) => format!("{program:#?}\n").into_bytes(),
+        Err(e) => format!("refused: {e}\n").into_bytes(),
+    });
+    result
 }
 
 #[cfg(test)]

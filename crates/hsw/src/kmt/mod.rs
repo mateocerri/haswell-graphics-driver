@@ -531,6 +531,7 @@ impl Device {
         if used > BATCH_BYTES - 16 {
             return Err("batch too long".into());
         }
+        crate::dump::write("batch.bin", || crate::dump::bytes(batch));
         let slot = self.next;
         self.wait_for(self.ring[slot].value)?;
         let pages = &self.ring[slot];

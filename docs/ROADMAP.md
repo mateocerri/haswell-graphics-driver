@@ -23,7 +23,7 @@ size, so this shows movement, not how much work is left.
 |---|---|---|
 | Phase 0: bring-up | 6 / 6 | `##########` |
 | Phase 1: shader compiler | 13 / 23 | `#####.....` |
-| Phase 2: driver foundations | 0 / 9 | `..........` |
+| Phase 2: driver foundations | 1 / 9 | `#.........` |
 | Phase 3: 3D pipeline | 8 / 22 | `###.......` |
 | Phase 4: on screen | 2 / 4 | `#####.....` |
 | Phase 5: Vulkan 1.0 | 0 / 9 | `..........` |
@@ -33,7 +33,7 @@ size, so this shows movement, not how much work is left.
 | Phase 9: feature levels 12_0 to 12_2 | 0 / 4 | `..........` |
 | Phase 10: performance, compiler | 1 / 11 | `..........` |
 | Phase 11: performance, driver and 3D | 1 / 6 | `#.........` |
-| **All** | 31 / 117 | `##........` |
+| **All** | 32 / 117 | `##........` |
 <!-- progress:end -->
 
 ## Overview
@@ -107,7 +107,7 @@ stable, in either order.
 - [ ] M: cache flushes and barriers derived from what the application asks for
 - [ ] M: device-lost handling: report it, do not crash the application
 - [ ] M: thread safety
-- [ ] S: debug logging and a way to dump our batches and kernels
+- [x] S: debug logging and a way to dump our batches and kernels
 - [ ] M: a second Haswell part or driver build, to find what is specific to this machine
 
 ## Phase 3: 3D pipeline
@@ -372,7 +372,7 @@ the application's data, so they are written only on request.
 - [ ] S: kernel statistics (instructions, registers, spills), also through
       `VK_KHR_pipeline_executable_properties`
 - [ ] M: a trace of every submission with its GPU time, in a format a standard viewer opens
-- [ ] S: dump SPIR-V, IR, machine code and batches to a folder
+- [x] S: dump SPIR-V, IR, machine code and batches to a folder
 - [ ] M: run a chosen dispatch on the CPU interpreter and inspect any value
 - [ ] M: find out what RenderDoc needs from a driver, and check that it captures on ours
 

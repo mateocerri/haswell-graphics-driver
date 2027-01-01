@@ -50,3 +50,6 @@ for about a second, flashing three colours: it checks presentation.
 
 `HSW_NO_BATCHING=1` makes the driver submit every draw by itself, to tell a
 batching mistake from the rest.
+
+`HSW_DUMP=<folder>` writes there every shader (SPIR-V and IR), kernel and batch.
+The files hold the program's data: do not share them without reading them.
