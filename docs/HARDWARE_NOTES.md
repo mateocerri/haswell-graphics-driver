@@ -175,6 +175,18 @@ n is location n.
 - `3DSTATE_DRAWING_RECTANGLE` clips every write, so it is where the scissor and
   the edge of the target are enforced.
 
+## Discarding pixels
+
+From `capture.exe drawkill`. The mask of the pixels a thread was started for is
+in g1.7; `mov(1) f0.0 g1.7` puts it in the flag, a predicated `cmp` leaves set
+the ones to keep, and the render target write is predicated on it (bit 16 of its
+first dword). It ends the thread even with no pixel left. The one state change is
+`3DSTATE_WM` dword 1 bit 25, "pixel shader kills pixel" (the name is Mesa's),
+which keeps depth from being written before the shader has run.
+
+Our kernels keep the discarded pixels in a register instead, and compare it with
+zero at the end.
+
 ## Depth, blending, culling, indices and instancing
 
 From `capture.exe drawstate`, `drawstate2` and `drawids`, which vary every

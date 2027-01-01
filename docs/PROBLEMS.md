@@ -130,6 +130,10 @@ process: over 8000 rounds it ends some 60 MiB lower. It is now measured after
 500 rounds of warm-up, against a limit of 1 MiB, half of what 1 KiB a round
 would make.
 
+With textures and the feature cases added to the rounds, three runs grew
+between 1.2 and 1.4 MiB, while 8000 rounds still ended 60 MiB lower. A run past
+the limit now measures 2000 rounds more, and fails only if they grow as much.
+
 With mipmapped textures in half the texture rounds it once read 1352 KiB; three
 runs right after read 744, 744 and 96, and 8000 rounds ended 62 MiB lower.
 

@@ -361,6 +361,13 @@ impl Translator<'_> {
                     self.leave_function();
                     return Ok(None);
                 }
+                // the pixel is marked, and the function left as by a return:
+                // nothing after it can be seen, and a loop must still end
+                op::KILL => {
+                    self.emit(Op::Discard, 0, 0, 0, 0);
+                    self.leave_function();
+                    return Ok(None);
+                }
                 op::UNREACHABLE => return Ok(None),
                 op::FUNCTION_CALL => self.call(w)?,
                 _ => {
@@ -402,7 +409,7 @@ impl Translator<'_> {
             if opcode == op::LABEL && first.is_none() {
                 first = Some(w[1]);
             }
-            let is_return = opcode == op::RETURN || opcode == op::RETURN_VALUE;
+            let is_return = matches!(opcode, op::KILL | op::RETURN | op::RETURN_VALUE);
             if opcode != op::LINE && opcode != op::NO_LINE {
                 at_end = is_return;
             }

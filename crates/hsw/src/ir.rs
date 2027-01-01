@@ -107,6 +107,9 @@ ops! {
     /// shader's slot 0 is the position and slot 1 + n is location n; a fragment
     /// shader's slot 0 is the colour.
     Output,
+    /// Fragment stage: this pixel is not written. The program goes on, as a
+    /// helper would; nothing it does afterwards can be seen.
+    Discard,
 }
 
 /// Operations of `Op::Atomic`, numbered as the hardware does.
@@ -131,7 +134,7 @@ impl Op {
     pub fn operands(self) -> usize {
         use Op::*;
         match self {
-            Input | Id | Const | Else | Endif | Loop | Endloop | Barrier | Fence => 0,
+            Input | Id | Const | Else | Endif | Loop | Endloop | Barrier | Fence | Discard => 0,
             Floor | Trunc | Round | Fract | Sqrt | Rsq | Inv | Log2 | Exp2 | Sin | Cos | U2f
             | I2f | F2u | F2i | Load | Var | If | BreakIf | Output => 1,
             Select | Cmpxchg | SampleBias => 3,
@@ -323,6 +326,8 @@ pub struct Memory<'a> {
     pub outputs: [u32; 4 * MAX_SLOTS],
     /// By texture unit.
     pub textures: &'a [Texture],
+    /// A fragment shader discarded the pixel.
+    pub discarded: bool,
 }
 
 impl<'a> Memory<'a> {
@@ -512,6 +517,10 @@ impl Invocation {
                     return true;
                 }
                 Op::Fence => None,
+                Op::Discard => {
+                    memory.discarded = true;
+                    None
+                }
             };
             if let Some(value) = value {
                 self.v[n] = value;

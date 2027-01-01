@@ -350,6 +350,7 @@ struct Job<'a> {
 /// encodes it.
 #[derive(Clone, Copy)]
 struct Pipe {
+    kills: bool,
     /// 0 both sides, 1 neither, 2 front, 3 back.
     cull: u32,
     front_ccw: bool,
@@ -364,6 +365,7 @@ struct Pipe {
 impl Default for Pipe {
     fn default() -> Pipe {
         Pipe {
+            kills: false,
             cull: Cull::None as u32,
             front_ccw: false,
             depth: None,
@@ -472,7 +474,8 @@ fn build_batch(job: &Job) -> Vec<u32> {
     emit(&[0x7831_0000, others]);
     emit(&[0x7832_0000, others]);
     emit(&[0x7833_0000, others]);
-    emit(&[0x7814_0001, 0x2000_0A80, 0]); // WM
+    let kills = u32::from(pipe.kills) << 25;
+    emit(&[0x7814_0001, 0x2000_0A80 | kills, 0]); // WM
     emit(&[
         0x7820_0006,
         0, // kernel
@@ -972,6 +975,8 @@ pub struct Draw<'a> {
     pub state: State,
     /// What the pixel shader's texture units sample.
     pub textures: &'a [Sampled],
+    /// The pixel shader discards: depth is written only once it has run.
+    pub kills: bool,
 }
 
 /// BLEND_STATE: two dwords.
@@ -1145,6 +1150,7 @@ impl Pipeline3d {
         self.bo
             .write((DYNAMIC_AREA + CC_VP) as usize, &range.map(f32::to_bits));
         let pipe = Pipe {
+            kills: d.kills,
             cull: state.cull as u32,
             front_ccw: state.front_ccw,
             // 2D, writable, D32_FLOAT, not hierarchical

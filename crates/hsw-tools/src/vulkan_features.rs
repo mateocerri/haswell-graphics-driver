@@ -607,12 +607,7 @@ fn format_case(
         steps: &[Step::new(vertex, "attribute_frag")],
     };
     let out = render(gpu, queue, command_pool, &scene)?;
-    let wrong = out[0].chunks(4).any(|pixel| {
-        pixel
-            .iter()
-            .zip(want)
-            .any(|(&got, want)| (f32::from_bits(got) - want).abs() > 1e-6)
-    });
+    let wrong = out[0].chunks(4).any(|pixel| differs(pixel, want, 1e-6));
     if wrong {
         println!(
             "format {format}: got {:?}, want {want:?}",
@@ -670,14 +665,77 @@ fn sixteen_attributes(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Resul
     Ok(wrong != 0)
 }
 
+/* ---- discard ---- */
+
+const D32: u32 = vk::FORMAT_D32_SFLOAT;
+const LESS: u32 = 1;
+
+/// What `discard.frag` keeps.
+fn kept(u: f32, v: f32) -> bool {
+    let cell = (u * 8.0) as i32;
+    !(cell % 2 == 0 && v < 0.5 || v > 0.75 && cell % 4 == 1 || cell > 5 && v > 0.25)
+}
+
+/// The centre of a pixel, as a fraction of the target's side.
+fn centre(i: usize) -> (f32, f32) {
+    let at = |p: usize| (p as f32 + 0.5) / SIDE as f32;
+    (at(i % SIDE as usize), at(i / SIDE as usize))
+}
+
+/// A shader that discards, writing depth, and behind it green wherever the
+/// depth buffer lets it: exactly where pixels were discarded.
+fn discarding(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<usize, i32> {
+    let scene = Scene {
+        colors: &[RGBA32F],
+        clear: [0.0; 4],
+        depth: Some((D32, 1.0, 0)),
+        streams: &[],
+        attributes: &[],
+        steps: &[
+            Step {
+                depth: Some((LESS, true)),
+                ..Step::new("quad_near_vert", "discard_frag")
+            },
+            Step {
+                depth: Some((LESS, true)),
+                ..Step::new("quad_vert", "green_frag")
+            },
+        ],
+    };
+    let out = render(gpu, queue, command_pool, &scene)?;
+    let wrong = out[0].chunks(4).enumerate().filter(|(i, pixel)| {
+        let (u, v) = centre(*i);
+        let want = if kept(u, v) {
+            [u, v, 0.0, 1.0]
+        } else {
+            [0.0, 1.0, 0.0, 1.0]
+        };
+        differs(pixel, want, 1e-5)
+    });
+    Ok(wrong.count())
+}
+
+fn differs(pixel: &[u32], want: [f32; 4], tolerance: f32) -> bool {
+    pixel
+        .iter()
+        .zip(want)
+        .any(|(&got, want)| (f32::from_bits(got) - want).abs() > tolerance)
+}
+
 pub fn run(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<bool, i32> {
     let mut failed = vertex_formats(gpu, queue, command_pool)?;
     failed |= sixteen_attributes(gpu, queue, command_pool)?;
+    let wrong = discarding(gpu, queue, command_pool)?;
+    println!("{:<12} {wrong} pixels wrong", "discard");
+    failed |= wrong != 0;
     Ok(failed)
 }
 
 /// One round for the recycling test.
 pub fn recycle(gpu: &Gpu, queue: *mut c_void, command_pool: u64, n: usize) -> Result<usize, i32> {
+    if n.is_multiple_of(2) {
+        return discarding(gpu, queue, command_pool);
+    }
     let format = FORMATS[n % FORMATS.len()];
     Ok(usize::from(format_case(gpu, queue, command_pool, format)?))
 }

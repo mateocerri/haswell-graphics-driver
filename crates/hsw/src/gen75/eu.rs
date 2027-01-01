@@ -166,6 +166,12 @@ pub fn rt_write8_eot() -> Inst {
     message(0x0560_0032, 124, 0x8803_1401)
 }
 
+/// `mov(1) f0.0<1>uw g1.7<0;1,0>uw`: the flag becomes the mask of the pixels
+/// the thread was started for.
+pub fn load_pixel_mask() -> Inst {
+    [0x0000_0201, 0x2600_0128, 0x0000_003C, 0]
+}
+
 /// The vertex shader's last instruction: writes the vertex entries from the
 /// header at `src` and the `registers - 1` registers after it, for two vertices,
 /// and ends the thread.
@@ -491,6 +497,21 @@ mod tests {
             rt_write8_eot(),
             [0x05600032, 0x20000C20, 0x008D0F80, 0x88031401]
         );
+        // from `capture.exe drawkill`
+        assert_eq!(load_pixel_mask(), [0x00000201, 0x26000128, 0x0000003C, 0]);
+        assert_eq!(
+            alu_typed(
+                CMP,
+                SIMD8,
+                PREDICATED | cond(4), // greater or equal
+                (F, F),
+                (8, 0),
+                Src::Grf(124),
+                Src::Imm(0.5f32.to_bits()),
+            ),
+            [0x04610010, 0x21007FBD, 0x008D0F80, 0x3F000000]
+        );
+        assert_eq!(rt_write8_eot()[0] | PREDICATED, 0x05610032);
     }
 
     #[test]

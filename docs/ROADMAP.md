@@ -121,7 +121,7 @@ The largest shared piece. Each step starts by capturing what Intel's driver send
 - [x] M: interpolation between vertex and pixel shader
 
 ### M3.2 Pixels
-- [ ] L: pixel shaders from SPIR-V, including derivatives and discard (partial: no derivatives or discard yet)
+- [ ] L: pixel shaders from SPIR-V, including derivatives and discard (partial: no derivatives yet)
 - [ ] M: depth and stencil, including hierarchical depth (partial: depth only, no stencil yet)
 - [x] M: blending and colour masks
 - [ ] M: several render targets

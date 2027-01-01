@@ -1384,6 +1384,7 @@ pub(super) unsafe fn execute(gpu: &mut Gpu, work: &Work) -> Option<()> {
                 vertex,
                 pixel,
                 textures: &textures,
+                kills: pipeline.pixel.inst.iter().any(|i| i.op == Op::Discard),
                 locations: pipeline.locations,
                 flat: pipeline.pixel.flat,
                 viewport: pipeline.viewport.or(bound.viewport)?,

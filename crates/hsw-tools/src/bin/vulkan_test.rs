@@ -1428,7 +1428,10 @@ fn test_lifetimes(
     let shader = read_shader("arithmetic")?;
     let mut wrong = 0;
     let mut start = (0, 0);
-    for round in 0..ROUNDS {
+    // a second pass only if the first one grew: see `leaked` below
+    let mut rounds = ROUNDS;
+    let mut round = 0;
+    while round < rounds {
         if round == WARMUP {
             start = holdings();
         }
@@ -1532,13 +1535,24 @@ fn test_lifetimes(
             wrong += i32::from(textures::recycle(&gpu, queue, command_pool, n)? != 0);
             wrong += i32::from(features::recycle(&gpu, queue, command_pool, n)? != 0);
         }
+        round += 1;
+        // Windows trims and grows the process by itself, now and then past the
+        // limit. A leak grows again over as many rounds; that seldom does.
+        if round == ROUNDS && rounds == ROUNDS {
+            let grown = holdings().0 - start.0;
+            if grown > MIB {
+                println!("recycling    grew {} KiB, measuring again", grown / 1024);
+                start = holdings();
+                rounds += ROUNDS;
+            }
+        }
     }
     let end = holdings();
     let (bytes, handles) = (end.0 - start.0, end.1 - start.1);
     // runs differ by hundreds of KiB; 1 KiB leaked a round would be 2 MiB
     let leaked = bytes > MIB || handles > 8;
     println!(
-        "recycling    {ROUNDS} rounds, {wrong} wrong, grew {} KiB and {handles} handles",
+        "recycling    {rounds} rounds, {wrong} wrong, grew {} KiB and {handles} handles",
         bytes / 1024
     );
     unsafe {

@@ -600,6 +600,14 @@ fn attempt(
     } else {
         0
     };
+    // which pixels are still to be written
+    let kills = p.inst.iter().any(|i| i.op == Op::Discard);
+    let live = if kills {
+        r.last -= w;
+        r.last + 1
+    } else {
+        0
+    };
     if let Some(registers) = registers {
         r.last = r.last.min(r.first + registers * w - 1);
     }
@@ -640,6 +648,9 @@ fn attempt(
     if fragment {
         for c in 0..4 {
             e.mov_all(eu::SIMD8, COLOUR + c, 0, Src::Imm(0));
+        }
+        if kills {
+            e.mov_all(eu::SIMD8, live, 0, Src::Imm(!0));
         }
     } else if vertex {
         // the header carries the entries' handles; enable every channel
@@ -940,6 +951,8 @@ fn attempt(
                     }
                 }
             }
+            // in the channels that got here
+            Op::Discard => e.op(eu::MOV, 0, live, Src::Imm(0), Src::None),
             Op::Barrier | Op::Fence => {
                 // both take a header: r0.2, of which the barrier id is kept
                 e.code.push(eu::alu(
@@ -1038,11 +1051,26 @@ fn attempt(
     }
 
     if graphics {
-        e.code.push(if fragment {
-            eu::rt_write8_eot()
-        } else {
-            eu::urb_write_eot(urb, urb_length)
-        });
+        let end = match (fragment, kills) {
+            (true, false) => eu::rt_write8_eot(),
+            (true, true) => {
+                // the flag keeps the pixels started and not discarded, and
+                // only those are written
+                e.code.push(eu::load_pixel_mask());
+                e.op(
+                    eu::CMP,
+                    eu::PREDICATED | eu::cond(eu::NOT_EQUAL),
+                    r.tmp,
+                    Src::Grf(live),
+                    Src::Imm(0),
+                );
+                let mut write = eu::rt_write8_eot();
+                write[0] |= eu::PREDICATED;
+                write
+            }
+            (false, _) => eu::urb_write_eot(urb, urb_length),
+        };
+        e.code.push(end);
         return Ok(e.code.into_iter().flatten().collect());
     }
     if !p.has_writes() {
@@ -1071,9 +1099,11 @@ pub fn compile_limited(
 ) -> Result<Vec<u32>, Error> {
     let last_use = analyse(p).ok_or(Error::Invalid)?;
     let foreign = p.inst.iter().any(|i| match p.stage {
-        Stage::Compute => matches!(i.op, Op::Input | Op::Output),
+        Stage::Compute => matches!(i.op, Op::Input | Op::Output | Op::Discard),
         Stage::Fragment => matches!(i.op, Op::Id | Op::Barrier | Op::Fence),
-        Stage::Vertex => matches!(i.op, Op::Id | Op::Barrier | Op::Fence) || is_sample(i),
+        Stage::Vertex => {
+            matches!(i.op, Op::Id | Op::Barrier | Op::Fence | Op::Discard) || is_sample(i)
+        }
     });
     let textured = |i: &ir::Inst| {
         is_sample(i) && (p.stage != Stage::Fragment || i.imm / 4 >= ir::MAX_TEXTURES as u32)

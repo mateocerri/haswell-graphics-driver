@@ -18,6 +18,8 @@
  *        capture.exe drawids            vertex and instance numbers, a per-instance input
  *        capture.exe drawsampler        drawtex with other filters and address modes
  *        capture.exe drawsampler2       drawtex sampling through two samplers
+ *        capture.exe drawkill           draw with a pixel shader that discards
+ *        capture.exe drawderiv          draw with a pixel shader taking derivatives
  *        capture.exe drawbias           drawtex with a level-of-detail bias in the shader
  * The draw modes write each submission to its own captures\<mode>_<n>. */
 #include <windows.h>
@@ -415,7 +417,12 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         "Texture2D t : register(t0); SamplerState s : register(s0); SamplerState s1 : register(s1);\n"
         "float4 ps(V v) : SV_Target\n"
         "{\n"
-        "#ifdef TEXTURED\n"
+        "#if defined(KILL)\n"
+        "  clip(v.color.x - 0.5);\n"
+        "  return v.color;\n"
+        "#elif defined(DERIV)\n"
+        "  return float4(ddx(v.color.x), ddy(v.color.y), ddx_fine(v.uv.x), ddy_fine(v.uv.y));\n"
+        "#elif defined(TEXTURED)\n"
         "#if defined(TWO)"
         "\n  return t.Sample(s, v.uv) * t.Sample(s1, v.uv) * v.color;\n"
         "#elif defined(BIAS)\n"
@@ -433,11 +440,11 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
         "     uint vertex : SV_VertexID, uint instance : SV_InstanceID)\n"
         "{ V v; v.position = float4(position + shift, 0.5, 1); v.color = color * (vertex + 1) * (instance + 1);\n"
         "  v.uv = uv; return v; }\n";
-    const D3D_SHADER_MACRO macros[] = { { "TEXTURED", "1" }, { state == 5 ? "TWO" : state == 6 ? "BIAS" : "ONE", "1" }, { NULL, NULL } };
+    const D3D_SHADER_MACRO macros[] = { { state == 7 ? "KILL" : state == 8 ? "DERIV" : "TEXTURED", "1" }, { state == 5 ? "TWO" : state == 6 ? "BIAS" : "ONE", "1" }, { NULL, NULL } };
     ID3DBlob *vs, *ps, *rsb, *err = NULL;
     const char *vs_source = state == 3 ? ids_hlsl : hlsl;
     CHECK(D3DCompile(vs_source, strlen(vs_source), NULL, NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, &err));
-    CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, textured ? macros : NULL, NULL, "ps", "ps_5_0", 0, 0, &ps, &err));
+    CHECK(D3DCompile(hlsl, strlen(hlsl), NULL, textured || state >= 7 ? macros : NULL, NULL, "ps", "ps_5_0", 0, 0, &ps, &err));
 
     D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
     D3D12_ROOT_PARAMETER param = {};
@@ -628,7 +635,7 @@ static int draw(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12CommandAllocator *
 int main(int argc, char **argv)
 {
     int is_compute = argc > 1 && !strcmp(argv[1], "compute");
-    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : argc > 1 && !strcmp(argv[1], "drawbias") ? 6 : 0;
+    int state = argc > 1 && !strcmp(argv[1], "drawstate") ? 1 : argc > 1 && !strcmp(argv[1], "drawstate2") ? 2 : argc > 1 && !strcmp(argv[1], "drawids") ? 3 : argc > 1 && !strcmp(argv[1], "drawsampler") ? 4 : argc > 1 && !strcmp(argv[1], "drawsampler2") ? 5 : argc > 1 && !strcmp(argv[1], "drawbias") ? 6 : argc > 1 && !strcmp(argv[1], "drawkill") ? 7 : argc > 1 && !strcmp(argv[1], "drawderiv") ? 8 : 0;
     int is_draw = state || (argc > 1 && (!strcmp(argv[1], "draw") || !strcmp(argv[1], "drawtex")));
     if (is_draw) out_mode = argv[1];
     UINT64 bytes = argc > 1 && !is_compute && !is_draw ? strtoull(argv[1], NULL, 0) : 4096;
@@ -648,7 +655,7 @@ int main(int argc, char **argv)
     CHECK(d->CreateCommandList(0, qd.Type, ca, NULL, IID_PPV_ARGS(&cl)));
     CHECK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)));
 
-    if (is_draw) return draw(d, q, ca, cl, f, !strcmp(argv[1], "drawtex") || state >= 4, state);
+    if (is_draw) return draw(d, q, ca, cl, f, !strcmp(argv[1], "drawtex") || (state >= 4 && state <= 6), state);
     if (is_compute) return compute(d, q, ca, cl, f, argc > 2 && !strcmp(argv[2], "branch"),
                                   argc > 2 && !strcmp(argv[2], "group"),
                                   argc > 2 && !strcmp(argv[2], "math") ? 8 :

@@ -137,6 +137,7 @@ pub mod op {
     pub const BRANCH: u32 = 249;
     pub const BRANCH_CONDITIONAL: u32 = 250;
     pub const SWITCH: u32 = 251;
+    pub const KILL: u32 = 252;
     pub const RETURN: u32 = 253;
     pub const RETURN_VALUE: u32 = 254;
     pub const UNREACHABLE: u32 = 255;
