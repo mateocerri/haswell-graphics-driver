@@ -95,7 +95,7 @@ stable, in either order.
 
 ### M1.3 Robustness
 - [ ] S: replace fixed limits (instructions, ids, phis, constants) with growable storage
-- [ ] M: fuzz the SPIR-V front end; no input may crash it or hang the GPU
+- [ ] M: fuzz the SPIR-V front end; no input may crash it or hang the GPU (partial: fuzzed offline; nothing damaged is run on the GPU)
 - [ ] M: a bound on runaway loops, or a tested recovery from them
 
 ## Phase 2: driver foundations

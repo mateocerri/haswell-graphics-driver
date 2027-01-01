@@ -9,6 +9,7 @@
 | `cargo test` | instruction encodings against words captured from Intel's driver |
 | `compiler_test N` | random programs compile |
 | `spirv_test` | shaders translate, compile, and the interpreter matches reference code |
+| `fuzz_test [rounds] [seed]` | damaged shader modules crash neither the front end nor the code generator |
 
 ## On the GPU
 

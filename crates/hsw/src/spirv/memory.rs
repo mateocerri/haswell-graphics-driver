@@ -103,6 +103,10 @@ impl Translator<'_> {
                         return 0;
                     }
                     sum += u64::from(size);
+                    // too large already: the other members need not be walked
+                    if sum > u64::from(ir::MAX_SHARED) {
+                        return 0;
+                    }
                 }
                 sum
             }

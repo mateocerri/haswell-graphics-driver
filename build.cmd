@@ -19,3 +19,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-shaders.ps1
 if errorlevel 3 exit /b 0
 if errorlevel 1 exit /b 1
 target\release\spirv_test.exe || exit /b 1
+target\release\fuzz_test.exe 20000 || exit /b 1

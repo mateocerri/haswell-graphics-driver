@@ -798,3 +798,35 @@ pub fn translate_specialized(
     std::panic::catch_unwind(|| run(words, specialization))
         .unwrap_or_else(|_| unsupported("malformed SPIR-V module", 0))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instruction(words: &mut Vec<u32>, opcode: u32, operands: &[u32]) {
+        words.push((operands.len() as u32 + 1) << 16 | opcode);
+        words.extend_from_slice(operands);
+    }
+
+    /// Eight levels of structs with 1000 members each: 10^24 members in all.
+    #[test]
+    fn a_huge_nested_type_is_refused_quickly() {
+        let mut words = vec![MAGIC, 0x10000, 0, 16, 0];
+        instruction(&mut words, op::TYPE_INT, &[1, 32, 0]);
+        for id in 2..10 {
+            let mut operands = vec![id];
+            operands.resize(1001, id - 1);
+            instruction(&mut words, op::TYPE_STRUCT, &operands);
+        }
+        instruction(
+            &mut words,
+            op::TYPE_POINTER,
+            &[10, STORAGE_CLASS_WORKGROUP, 9],
+        );
+        instruction(&mut words, op::VARIABLE, &[10, 11, STORAGE_CLASS_WORKGROUP]);
+        assert_eq!(
+            translate(&words).unwrap_err(),
+            "unsupported shared variable (11)"
+        );
+    }
+}
