@@ -1086,9 +1086,9 @@ pub(super) unsafe extern "system" fn cmd_bind_index_buffer(
 /// `faces`: front 1, back 2.
 unsafe fn set_stencil(commands: CommandsHandle, what: usize, faces: u32, value: u32) {
     let bound = &mut (*commands).object.bound;
-    for face in 0..2 {
+    for (face, stored) in bound.stencil[what].iter_mut().enumerate() {
         if faces >> face & 1 != 0 {
-            bound.stencil[what][face] = value as u8;
+            *stored = value as u8;
         }
     }
 }
