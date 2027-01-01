@@ -9,14 +9,16 @@
 
 /// The most instructions a program may have.
 pub const MAX: usize = 4096;
-/// Locations that graphics stages' inputs and outputs can use.
+/// Locations a vertex shader can take attributes from.
+pub const MAX_ATTRIBUTES: u32 = 16;
+/// Locations that can pass from the vertex to the fragment shader.
 pub const MAX_LOCATIONS: u32 = 6;
 /// Output slots: the position and the locations.
 pub const MAX_SLOTS: usize = 1 + MAX_LOCATIONS as usize;
-/// The location after the program's own, in a vertex shader, where the numbers
+/// The location after the attributes, in a vertex shader, where the numbers
 /// of the vertex and the instance come: the base of each in components 0 and 1,
 /// and what the hardware counts from them in 2 and 3.
-pub const SYSTEM_LOCATION: u32 = MAX_LOCATIONS;
+pub const SYSTEM_LOCATION: u32 = MAX_ATTRIBUTES;
 /// The most invocations in a workgroup.
 pub const MAX_LOCAL: u32 = 1024;
 /// Buffers are addressed by dword. An index outside one is wrapped if its length

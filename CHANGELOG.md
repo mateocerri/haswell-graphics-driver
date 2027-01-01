@@ -39,6 +39,10 @@ Not released yet.
 - `texture()` with a level-of-detail bias
 - Fixed: a texture declared and never sampled made every draw fail
 - `vkCmdClearColorImage` clears the levels it is given
+- 16 vertex attributes and buffers, integer attributes, and every vertex format
+  Vulkan requires
+- Fixed: a draw using `gl_VertexIndex` or `gl_InstanceIndex` overwrote one
+  instruction of a vertex shader longer than 4 KiB
 - Windows: `VK_KHR_surface`, `VK_KHR_win32_surface` and `VK_KHR_swapchain`,
   presenting through GDI
 - Sascha Willems' `triangle` example runs in a window

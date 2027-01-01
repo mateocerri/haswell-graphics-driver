@@ -161,3 +161,13 @@ A random program failed: `next = i + 1; i = next;` then reads at `i` and at
 it read two consecutive elements where both reads wanted the same one. An index
 built from a variable now counts only while the variable is unchanged, loops
 included. The merge had passed the regression until a run with seed 1.
+
+## A long vertex shader lost one instruction
+
+A shader summing 16 attributes gave a sum one term short, while the CPU
+interpreter agreed with the expected value and the generated code read right.
+Which term was wrong moved with the code, but it was always one instruction
+doing nothing: number 256, 4 KiB into the kernel. The vertex kernel started at
+`SHADER_AREA + 0xF000`, 4 KiB short of the vertex area, where a numbered draw
+writes four dwords of bases: one instruction's worth of zeros. The areas moved
+apart, and a compile-time assertion keeps them so.

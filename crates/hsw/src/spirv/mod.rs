@@ -297,15 +297,23 @@ impl<'w> Translator<'w> {
             op::TYPE_VECTOR => self.instruction_at(self.id(ty)?.def.unwrap_or(0))?[2],
             _ => ty,
         };
-        if block {
-            if n < 4 {
-                return unsupported("unsupported built-in outputs", w[2]);
-            }
-        } else if !(1..=4).contains(&n) || self.type_op(component) != op::TYPE_FLOAT {
+        if block && n < 4 {
+            return unsupported("unsupported built-in outputs", w[2]);
+        }
+        // attributes may be integers: the vertex fetch hands over their bits
+        let attribute = input && self.p.stage == Stage::Vertex;
+        let float = self.type_op(component) == op::TYPE_FLOAT;
+        let scalar = float || (attribute && self.type_op(component) == op::TYPE_INT);
+        if !block && (!(1..=4).contains(&n) || !scalar) {
             return unsupported("only float vectors between stages", w[2]);
         }
         let location = self.id(w[2])?.location.unwrap_or(0);
-        if location >= ir::MAX_LOCATIONS {
+        let most = if attribute {
+            ir::MAX_ATTRIBUTES
+        } else {
+            ir::MAX_LOCATIONS
+        };
+        if location >= most {
             return unsupported("unsupported location", location);
         }
         if input && self.p.stage == Stage::Fragment && self.id(w[2])?.flat {

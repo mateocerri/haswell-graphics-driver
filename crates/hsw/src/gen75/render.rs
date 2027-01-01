@@ -17,9 +17,9 @@ const BASE: u32 = 0x0010_0000;
 const SURFACE_AREA: u32 = 0x00000; // binding table and surface state
 const DYNAMIC_AREA: u32 = 0x10000;
 const SHADER_AREA: u32 = 0x20000;
-const VERTEX_AREA: u32 = 0x30000;
-const TEXTURE_AREA: u32 = 0x38000;
-const IMAGE_AREA: u32 = 0x40000;
+const VERTEX_AREA: u32 = 0x40000;
+const TEXTURE_AREA: u32 = 0x48000;
+const IMAGE_AREA: u32 = 0x50000;
 
 /// Offsets within the dynamic state area.
 const SCISSOR: u32 = 0x000;
@@ -42,13 +42,15 @@ const VERTEX_BYTES: u32 = 32;
 /// The base vertex and base instance of a draw, in the vertex area.
 const BASES_AREA: u32 = VERTEX_AREA;
 /// The vertex buffer number they are read through, after the caller's.
-const BASE_BINDING: u32 = ir::MAX_LOCATIONS;
+const BASE_BINDING: u32 = ir::MAX_ATTRIBUTES;
 /// The surface format R32G32B32A32_UINT.
 const UINT4: u32 = 0x002;
 /// The vertex kernel, after the pixel kernel in the shader area.
 const VERTEX_KERNEL: u32 = 0xF000;
 /// Room for the pixel kernel, before it.
 const PIXEL_KERNEL_DWORDS: usize = VERTEX_KERNEL as usize / 4;
+// either kernel may be that long, and what follows is written at every draw
+const _: () = assert!(SHADER_AREA + 2 * VERTEX_KERNEL <= VERTEX_AREA);
 /// SURFACE_STATE dword 0: a linear 2D image of four 32-bit integers or floats.
 const UINT_SURFACE: u32 = 0x2009_0000;
 const FLOAT_SURFACE: u32 = 0x2001_0000;
@@ -456,9 +458,13 @@ fn build_batch(job: &Job) -> Vec<u32> {
     emit(&[0x7824_0000, BLEND | 1]);
     emit(&[0x780E_0000, COLOR_CALC | 1]);
     emit(&[0x7818_0000, 1]); // SAMPLE_MASK
-    // URB allocations; vertex shader entries are 128 bytes
+    // URB allocations. A vertex entry holds the elements fetched and then the
+    // shader's output of up to 8 vec4, in units of 64 bytes. The 208 KB that
+    // Intel's 1664 entries of 128 bytes take are shared out among larger ones.
     let (vertex, others) = if vertex_stage {
-        (0x0601_0680, 0x4000_0000)
+        let units = (job.elements.len() as u32 / 2).max(8).div_ceil(4);
+        let entries = (208 * 1024 / (64 * units)).min(1664) & !7;
+        (0x0600_0000 | ((units - 1) << 16) | entries, 0x4000_0000)
     } else {
         (0x680, 0)
     };
@@ -731,7 +737,7 @@ impl<'a> Renderer<'a> {
 /* ---- drawing from and into the caller's own memory ---- */
 
 /// The most vertex buffers and attributes of a `Draw`.
-pub const MAX_ATTRIBUTES: usize = ir::MAX_LOCATIONS as usize;
+pub const MAX_ATTRIBUTES: usize = ir::MAX_ATTRIBUTES as usize;
 
 /// How the pixels of a render target are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -758,23 +764,21 @@ impl Format {
     }
 }
 
-/// How a vertex attribute is stored. Missing components read as 0, 0, 0, 1.
+/// How a vertex attribute is stored: a surface format of the hardware and what
+/// it holds. Missing components read as 0, 0, 0, 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AttributeFormat {
-    Float4 = 0x000,
-    Float3 = 0x040,
-    Float2 = 0x085,
-    Unorm8x4 = 0x0C7,
-    Float1 = 0x0D8,
+pub struct AttributeFormat {
+    code: u32,
+    components: u32,
+    integer: bool,
 }
 
 impl AttributeFormat {
-    pub fn bytes(self) -> u32 {
-        match self {
-            AttributeFormat::Float4 => 16,
-            AttributeFormat::Float3 => 12,
-            AttributeFormat::Float2 => 8,
-            AttributeFormat::Unorm8x4 | AttributeFormat::Float1 => 4,
+    pub const fn new(code: u32, components: u32, integer: bool) -> AttributeFormat {
+        AttributeFormat {
+            code,
+            components,
+            integer,
         }
     }
 
@@ -783,15 +787,11 @@ impl AttributeFormat {
         const SOURCE: u32 = 1;
         const ZERO: u32 = 2;
         const ONE: u32 = 3;
-        let count = match self {
-            AttributeFormat::Float4 | AttributeFormat::Unorm8x4 => 4,
-            AttributeFormat::Float3 => 3,
-            AttributeFormat::Float2 => 2,
-            AttributeFormat::Float1 => 1,
-        };
+        const INTEGER_ONE: u32 = 4;
         (0..4).fold(0, |word, c| {
             let control = match c {
-                _ if c < count => SOURCE,
+                _ if c < self.components => SOURCE,
+                3 if self.integer => INTEGER_ONE,
                 3 => ONE,
                 _ => ZERO,
             };
@@ -966,7 +966,8 @@ pub struct Draw<'a> {
     pub first_instance: u32,
     pub indices: Option<Indices>,
     /// The vertex shader takes the vertex's and instance's numbers, at
-    /// `ir::SYSTEM_LOCATION`.
+    /// `ir::SYSTEM_LOCATION`. They arrive after the attributes: there must then
+    /// be one of those for each location up to the highest the shader reads.
     pub numbered: bool,
     pub state: State,
     /// What the pixel shader's texture units sample.
@@ -1115,15 +1116,11 @@ impl Pipeline3d {
             .attributes
             .iter()
             .flat_map(|a| {
-                let first = (a.binding << 26) | (1 << 25) | ((a.format as u32) << 16) | a.offset;
+                let first = (a.binding << 26) | (1 << 25) | (a.format.code << 16) | a.offset;
                 [first, a.format.controls()]
             })
             .collect();
         if d.numbered {
-            // zeros up to the location the numbers are at
-            while elements.len() < 2 * ir::SYSTEM_LOCATION as usize {
-                elements.extend([0x0200_0000, 0x2222_0000]);
-            }
             // the two bases from a buffer of their own, then the numbers as
             // the hardware counts them: copied components must come first
             let numbers = (BASE_BINDING << 26) | (1 << 25) | (UINT4 << 16);
@@ -1184,7 +1181,7 @@ impl Pipeline3d {
             buffers.extend([first, BASE + BASES_AREA, BASE + BASES_AREA + 15, 0]);
         }
         let attributes = if d.numbered {
-            ir::SYSTEM_LOCATION + 1
+            d.attributes.len() as u32 + 1
         } else {
             d.attributes.len() as u32
         };

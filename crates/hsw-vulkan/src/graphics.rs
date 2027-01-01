@@ -15,7 +15,7 @@ use super::sampler;
 use super::*;
 
 /// Vertex buffer binding numbers.
-pub(super) const VERTEX_BINDINGS: usize = 6;
+pub(super) const VERTEX_BINDINGS: usize = 16;
 
 /// The colour format, or none for a D32 depth buffer, which the GPU tiles.
 #[derive(Clone, Copy)]
@@ -456,15 +456,55 @@ pub(super) unsafe extern "system" fn destroy_framebuffer(
 
 /* ---- the pipeline ---- */
 
-fn attribute_format(format: u32) -> Option<AttributeFormat> {
-    match format {
-        vk::FORMAT_R32_SFLOAT => Some(AttributeFormat::Float1),
-        vk::FORMAT_R32G32_SFLOAT => Some(AttributeFormat::Float2),
-        vk::FORMAT_R32G32B32_SFLOAT => Some(AttributeFormat::Float3),
-        vk::FORMAT_R32G32B32A32_SFLOAT => Some(AttributeFormat::Float4),
-        vk::FORMAT_R8G8B8A8_UNORM => Some(AttributeFormat::Unorm8x4),
-        _ => None,
-    }
+/// The hardware's format for a VkFormat of vertex data: every one Vulkan
+/// requires.
+pub(super) fn attribute_format(format: u32) -> Option<AttributeFormat> {
+    // VkFormat, surface format, components, whether they are integers
+    const FORMATS: [(u32, u32, u32, bool); 41] = [
+        (9, 0x140, 1, false),
+        (10, 0x141, 1, false),
+        (13, 0x143, 1, true),
+        (14, 0x142, 1, true),
+        (16, 0x106, 2, false),
+        (17, 0x107, 2, false),
+        (20, 0x109, 2, true),
+        (21, 0x108, 2, true),
+        (37, 0x0C7, 4, false),
+        (38, 0x0C9, 4, false),
+        (41, 0x0CB, 4, true),
+        (42, 0x0CA, 4, true),
+        (44, 0x0C0, 4, false),
+        (64, 0x0C2, 4, false),
+        (70, 0x10A, 1, false),
+        (71, 0x10B, 1, false),
+        (74, 0x10D, 1, true),
+        (75, 0x10C, 1, true),
+        (76, 0x10E, 1, false),
+        (77, 0x0CC, 2, false),
+        (78, 0x0CD, 2, false),
+        (81, 0x0CF, 2, true),
+        (82, 0x0CE, 2, true),
+        (83, 0x0D0, 2, false),
+        (91, 0x080, 4, false),
+        (92, 0x081, 4, false),
+        (95, 0x083, 4, true),
+        (96, 0x082, 4, true),
+        (97, 0x084, 4, false),
+        (98, 0x0D7, 1, true),
+        (99, 0x0D6, 1, true),
+        (100, 0x0D8, 1, false),
+        (101, 0x087, 2, true),
+        (102, 0x086, 2, true),
+        (103, 0x085, 2, false),
+        (104, 0x042, 3, true),
+        (105, 0x041, 3, true),
+        (106, 0x040, 3, false),
+        (107, 0x002, 4, true),
+        (108, 0x001, 4, true),
+        (109, 0x000, 4, false),
+    ];
+    let &(_, code, components, integer) = FORMATS.iter().find(|f| f.0 == format)?;
+    Some(AttributeFormat::new(code, components, integer))
 }
 
 fn viewport(v: &vk::Viewport) -> Viewport {
@@ -605,12 +645,6 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
     }
     let (vertex, vertex_uses) = stage(stages, vk::SHADER_STAGE_VERTEX_BIT, Stage::Vertex)?;
     let (pixel, pixel_uses) = stage(stages, vk::SHADER_STAGE_FRAGMENT_BIT, Stage::Fragment)?;
-    // the program's own locations; the one after them carries no attribute
-    let inputs = |p: &Program| {
-        let used = p.inst.iter().filter(|i| i.op == Op::Input);
-        let own = used.map(|i| i.imm / 4 + 1);
-        own.filter(|&n| n <= ir::MAX_LOCATIONS).max().unwrap_or(0)
-    };
     let numbered = vertex
         .inst
         .iter()
@@ -676,11 +710,17 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
     }
     let described = slice(input.attributes, input.attribute_count);
     let mut attributes = Vec::new();
-    for location in 0..inputs(&vertex) {
-        let a = described
+    for location in 0..codegen::user_inputs(&vertex) {
+        // one the shader skips still takes its place, as zeros
+        let read = vertex
+            .inst
             .iter()
-            .find(|a| a.location == location)
-            .ok_or("a vertex shader input has no attribute")?;
+            .any(|i| i.op == Op::Input && i.imm / 4 == location);
+        let a = match described.iter().find(|a| a.location == location) {
+            Some(a) => a,
+            None if !read && !described.is_empty() => &described[0],
+            None => return Err("a vertex shader input has no attribute".into()),
+        };
         if a.binding as usize >= VERTEX_BINDINGS || a.offset > 2047 {
             return Err("unsupported vertex attribute".into());
         }
@@ -714,7 +754,7 @@ unsafe fn build_graphics(i: &vk::GraphicsPipelineCreateInfo) -> Result<GraphicsP
         false => Some(scissor(area.scissors.as_ref().ok_or("no scissor")?)),
     };
 
-    let locations = inputs(&pixel);
+    let locations = codegen::user_inputs(&pixel);
     Ok(GraphicsPipeline {
         vertex,
         pixel,

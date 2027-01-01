@@ -553,16 +553,16 @@ unsafe extern "system" fn get_properties(_: PhysicalHandle, out: *mut u8) {
     range(at::LIMITS_VIEWPORTBOUNDSRANGE, -8192.0, 8191.0);
     range(at::LIMITS_LINEWIDTHRANGE, 1.0, 1.0);
     range(at::LIMITS_POINTSIZERANGE, 1.0, 1.0);
-    let attributes = ir::MAX_LOCATIONS;
-    word(at::LIMITS_MAXVERTEXINPUTATTRIBUTES, attributes);
+    let locations = ir::MAX_LOCATIONS;
+    word(at::LIMITS_MAXVERTEXINPUTATTRIBUTES, ir::MAX_ATTRIBUTES);
     word(
         at::LIMITS_MAXVERTEXINPUTBINDINGS,
         graphics::VERTEX_BINDINGS as u32,
     );
     word(at::LIMITS_MAXVERTEXINPUTATTRIBUTEOFFSET, 2047);
     word(at::LIMITS_MAXVERTEXINPUTBINDINGSTRIDE, 2048);
-    word(at::LIMITS_MAXVERTEXOUTPUTCOMPONENTS, 4 * attributes);
-    word(at::LIMITS_MAXFRAGMENTINPUTCOMPONENTS, 4 * attributes);
+    word(at::LIMITS_MAXVERTEXOUTPUTCOMPONENTS, 4 * locations);
+    word(at::LIMITS_MAXFRAGMENTINPUTCOMPONENTS, 4 * locations);
     word(at::LIMITS_MAXFRAGMENTOUTPUTATTACHMENTS, 1);
     long(at::LIMITS_MINSTORAGEBUFFEROFFSETALIGNMENT, 4);
     long(at::LIMITS_NONCOHERENTATOMSIZE, 64);
@@ -611,7 +611,10 @@ unsafe extern "system" fn get_format_properties(
 ) {
     // linear tiling, optimal tiling, buffers
     let attachment = vk::FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
-    let vertex = vk::FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+    let vertex = match graphics::attribute_format(format) {
+        Some(_) => vk::FORMAT_FEATURE_VERTEX_BUFFER_BIT,
+        None => 0,
+    };
     let color = attachment
         | vk::FORMAT_FEATURE_SAMPLED_IMAGE_BIT
         | vk::FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
@@ -624,12 +627,9 @@ unsafe extern "system" fn get_format_properties(
         | vk::FORMAT_B8G8R8A8_SRGB
         | vk::FORMAT_R16G16B16A16_SFLOAT
         | vk::FORMAT_R8G8_UNORM
-        | vk::FORMAT_R8_UNORM => [color, color, 0],
-        vk::FORMAT_R32_SFLOAT | vk::FORMAT_R32G32_SFLOAT | vk::FORMAT_R32G32B32_SFLOAT => {
-            [0, 0, vertex]
-        }
+        | vk::FORMAT_R8_UNORM => [color, color, vertex],
         vk::FORMAT_D32_SFLOAT => [0, vk::FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT, 0],
-        _ => [0; 3],
+        _ => [0, 0, vertex],
     });
 }
 

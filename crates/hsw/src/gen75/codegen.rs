@@ -531,6 +531,13 @@ fn loop_end(p: &Program, from: usize) -> usize {
     }
 }
 
+/// One more than the highest location of its own an input is read from.
+pub fn user_inputs(p: &Program) -> u32 {
+    let used = p.inst.iter().filter(|i| i.op == Op::Input);
+    let own = used.map(|i| i.imm / 4 + 1);
+    own.filter(|&n| n <= ir::SYSTEM_LOCATION).max().unwrap_or(0)
+}
+
 /// One attempt, with the values in `spills` kept in memory.
 fn attempt(
     p: &Program,
@@ -552,9 +559,15 @@ fn attempt(
     // the URB message: header, vertex header, position, locations
     let urb_length = 3 + locations(Op::Output, 1);
     let urb = END + 1 - urb_length;
+    // the vertex's and instance's numbers arrive right after the attributes
+    let attributes = user_inputs(p);
+    let numbered = p
+        .inst
+        .iter()
+        .any(|i| i.op == Op::Input && i.imm >= 4 * ir::SYSTEM_LOCATION);
     let payload = match p.stage {
         Stage::Fragment => PLANES + 2 * locations(Op::Input, 0),
-        Stage::Vertex => 1 + locations(Op::Input, 0),
+        Stage::Vertex => 1 + attributes + u32::from(numbered),
         Stage::Compute => LOCAL + 3 * (simd / 8),
     };
     let merged = groups(p, buffers);
@@ -719,7 +732,8 @@ fn attempt(
 
         match i.op {
             Op::Input if vertex => {
-                let from = Src::Halves(1 + i.imm / 4, i.imm % 4);
+                let location = (i.imm / 4).min(attributes);
+                let from = Src::Halves(1 + location, i.imm % 4);
                 e.op(eu::MOV, 0, dst, from, Src::None);
             }
             Op::Input => {
@@ -1072,7 +1086,10 @@ pub fn compile_limited(
         _ => 4,
     };
     // a vertex shader has one location more, for the vertex's and instance's numbers
-    let inputs = 4 * (ir::MAX_LOCATIONS + u32::from(p.stage == Stage::Vertex));
+    let inputs = 4 * match p.stage {
+        Stage::Vertex => ir::SYSTEM_LOCATION + 1,
+        _ => ir::MAX_LOCATIONS,
+    };
     let beyond = p.inst.iter().any(|i| {
         (i.op == Op::Output && i.imm >= outputs) || (i.op == Op::Input && i.imm >= inputs)
     });

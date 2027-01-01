@@ -166,7 +166,12 @@ n is location n.
 - `3DSTATE_VERTEX_ELEMENTS`, per element: `binding << 26 | 1 << 25 (valid) |
   format << 16 | offset`, then four 3-bit controls from bit 28 down: 1 copies the
   source, 2 stores 0, 3 stores 1.0. Formats checked: `R32G32B32_FLOAT` 0x040,
-  `R32G32_FLOAT` 0x085, `R8G8B8A8_UNORM` 0x0C7.
+  `R32G32_FLOAT` 0x085, `R8G8B8A8_UNORM` 0x0C7. Control 4 stores an integer 1.
+  The other codes are from Mesa's `isl.h`; `vulkan_test` draws with all 38 of
+  them and compares what the shader receives.
+- A vertex URB entry must hold all the elements fetched. Its size is in 64-byte
+  units minus one, bits 24:16 of `3DSTATE_URB_VS`, and the number of entries
+  shrinks to fit the same space. Read length 9 (18 registers) works.
 - `3DSTATE_DRAWING_RECTANGLE` clips every write, so it is where the scissor and
   the edge of the target are enforced.
 

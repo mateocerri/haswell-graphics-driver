@@ -323,6 +323,8 @@ macro_rules! check {
     }};
 }
 
+#[path = "../vulkan_features.rs"]
+mod features;
 #[path = "../vulkan_graphics.rs"]
 mod graphics;
 #[path = "../vulkan_textures.rs"]
@@ -1528,6 +1530,7 @@ fn test_lifetimes(
             wrong += i32::from(graphics::round(&gpu, queue, command_pool, variant, 997)? != 0);
             let n = round as usize / 4;
             wrong += i32::from(textures::recycle(&gpu, queue, command_pool, n)? != 0);
+            wrong += i32::from(features::recycle(&gpu, queue, command_pool, n)? != 0);
         }
     }
     let end = holdings();
@@ -1931,6 +1934,7 @@ fn run(args: &[String]) -> Result<i32, i32> {
         failed |= i32::from(wrong != 0);
     }
 
+    failed |= i32::from(features::run(&gpu, queue, command_pool)?);
     failed |= i32::from(textures::run(&gpu, queue, command_pool)?);
     failed |= i32::from(transfers::run(&gpu, queue, command_pool)?);
     failed |= i32::from(transfers::fragmentation(&gpu)?);

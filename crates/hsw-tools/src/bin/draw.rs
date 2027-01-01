@@ -349,9 +349,9 @@ fn direct_test(dev: &mut Device, vertex: &Program, pixel: &Program) -> Result<i3
                 instance_rate: 0,
             }],
             attributes: &[
-                attribute(0, AttributeFormat::Float3),
-                attribute(12, AttributeFormat::Unorm8x4),
-                attribute(16, AttributeFormat::Float2),
+                attribute(0, AttributeFormat::new(0x040, 3, false)),
+                attribute(12, AttributeFormat::new(0x0C7, 4, false)),
+                attribute(16, AttributeFormat::new(0x085, 2, false)),
             ],
             vertex: &build(vertex)?,
             pixel: &build(pixel)?,
