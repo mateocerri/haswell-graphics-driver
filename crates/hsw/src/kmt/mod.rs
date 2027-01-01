@@ -14,6 +14,8 @@ use sys::*;
 /// The size of the memory a batch is submitted from.
 pub const BATCH_BYTES: usize = 0x2000;
 const DESCRIPTOR_BYTES: usize = 1096;
+/// How many batches may be running or waiting to run.
+pub const IN_FLIGHT: usize = 4;
 /// The only driver build whose private data layouts are known.
 const DRIVER_VERSION: u64 = (20 << 48) | (19 << 32) | (15 << 16) | 4531;
 
@@ -94,14 +96,32 @@ impl Drop for Objects {
     }
 }
 
-pub struct Device {
-    objects: Arc<Objects>,
-    fence_value: u64,
-    /// Where batches are written before submission.
+/// The pages of one batch, which stay as they are until it has run.
+struct Submission {
+    /// Where the batch is written before submission.
     batch: Pages,
     /// What the private data of a submission points to. Kept, as the kernel
     /// driver is given its address.
     descriptor: Pages,
+    /// What the fence reaches when it has run.
+    value: u64,
+}
+
+pub struct Device {
+    objects: Arc<Objects>,
+    fence_value: u64,
+    /// What the fence has been seen to reach.
+    completed: u64,
+    /// Used in turn.
+    ring: Vec<Submission>,
+    next: usize,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // its pages are about to be freed; there is nothing to do if it fails
+        let _ = self.wait_idle();
+    }
 }
 
 // SAFETY: the handles and pages belong to this value and its buffers, and
@@ -169,7 +189,7 @@ impl Drop for Buffer {
     fn drop(&mut self) {
         let device = self.objects.device;
         // SAFETY (all calls): the allocation is ours, and the GPU is done with
-        // it, as submissions are waited for.
+        // it: who submits without waiting waits before dropping what is used.
         unsafe {
             if self.locked {
                 D3DKMTUnlock2(&Unlock2 {
@@ -228,7 +248,7 @@ impl Buffer {
 
     pub fn read(&self, offset: usize, data: &mut [u32]) {
         self.check(offset, size_of_val(data));
-        // SAFETY: as in `write`. The GPU has finished: submissions are waited for.
+        // SAFETY: as in `write`. Whoever reads has waited for what writes here.
         unsafe {
             let from = self.cpu.as_ptr().add(offset).cast::<u32>();
             ptr::copy_nonoverlapping(from, data.as_mut_ptr(), data.len());
@@ -316,11 +336,21 @@ impl Device {
         })?;
         objects.fence = sync.hSyncObject;
 
+        let ring = (0..IN_FLIGHT)
+            .map(|_| {
+                Ok(Submission {
+                    batch: Pages::new(BATCH_BYTES)?,
+                    descriptor: Pages::new(64)?,
+                    value: 0,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Device {
             objects: Arc::new(objects),
             fence_value: 0,
-            batch: Pages::new(BATCH_BYTES)?,
-            descriptor: Pages::new(64)?,
+            completed: 0,
+            ring,
+            next: 0,
         })
     }
     fn wait(&self, sync: Handle, value: u64) -> Result {
@@ -490,18 +520,29 @@ impl Device {
 
     /// Runs a batch, which ends in MI_BATCH_BUFFER_END, and waits for it.
     pub fn submit(&mut self, batch: &[u32]) -> Result {
+        let value = self.submit_async(batch)?;
+        self.wait_for(value)
+    }
+
+    /// Queues a batch and returns the value to `wait_for`. Batches run in
+    /// order. What it reads and writes must stay until it has run.
+    pub fn submit_async(&mut self, batch: &[u32]) -> Result<u64> {
         let used = size_of_val(batch);
         if used > BATCH_BYTES - 16 {
             return Err("batch too long".into());
         }
-        // SAFETY: the batch pages are BATCH_BYTES long and only used here.
+        let slot = self.next;
+        self.wait_for(self.ring[slot].value)?;
+        let pages = &self.ring[slot];
+        // SAFETY: the batch pages are BATCH_BYTES long and only used here, and
+        // the last batch written to them has run.
         unsafe {
-            ptr::write_bytes(self.batch.as_ptr(), 0, BATCH_BYTES);
-            ptr::copy_nonoverlapping(batch.as_ptr(), self.batch.as_ptr().cast(), batch.len());
+            ptr::write_bytes(pages.batch.as_ptr(), 0, BATCH_BYTES);
+            ptr::copy_nonoverlapping(batch.as_ptr(), pages.batch.as_ptr().cast(), batch.len());
         }
-        let commands = self.batch.as_ptr() as u64;
+        let commands = pages.batch.as_ptr() as u64;
         // SAFETY: the page holds these two quadwords and only this writes it.
-        let descriptor = self.descriptor.as_ptr().cast::<u64>();
+        let descriptor = pages.descriptor.as_ptr().cast::<u64>();
         unsafe {
             descriptor.write(commands);
             descriptor.add(1).write((used as u64 + 63) & !63);
@@ -511,7 +552,7 @@ impl Device {
         private[2] = 4;
         private[5] = BATCH_BYTES as u32;
         private[10] = 1;
-        let pointer = self.descriptor.as_ptr() as u64;
+        let pointer = pages.descriptor.as_ptr() as u64;
         private[12] = pointer as u32;
         private[13] = (pointer >> 32) as u32;
 
@@ -532,7 +573,8 @@ impl Device {
         command.BroadcastContext[0] = self.objects.context;
         // A crash from here on must not lose what was already printed.
         let _ = std::io::Write::flush(&mut std::io::stdout());
-        // SAFETY: the private data lives until the call returns, the rest for good.
+        // SAFETY: the private data lives until the call returns, the pages until
+        // the batch has run.
         check("SubmitCommand", unsafe { D3DKMTSubmitCommand(&command) })?;
 
         self.fence_value += 1;
@@ -546,8 +588,17 @@ impl Device {
         check("SignalSynchronizationObjectFromGpu", unsafe {
             D3DKMTSignalSynchronizationObjectFromGpu(&signal)
         })?;
-        self.wait(self.objects.fence, self.fence_value)?;
+        self.ring[slot].value = self.fence_value;
+        self.next = (slot + 1) % IN_FLIGHT;
+        Ok(self.fence_value)
+    }
 
+    /// Waits until the batch that gave `value`, and all before it, have run.
+    pub fn wait_for(&mut self, value: u64) -> Result {
+        if value <= self.completed {
+            return Ok(());
+        }
+        self.wait(self.objects.fence, value)?;
         let mut state = GetDeviceState {
             hDevice: self.objects.device,
             StateType: DEVICESTATE_EXECUTION,
@@ -563,6 +614,12 @@ impl Device {
                 state.ExecutionState
             ));
         }
+        self.completed = value;
         Ok(())
+    }
+
+    /// Waits for every batch submitted.
+    pub fn wait_idle(&mut self) -> Result {
+        self.wait_for(self.fence_value)
     }
 }

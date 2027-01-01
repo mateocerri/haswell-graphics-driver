@@ -208,3 +208,17 @@ The vertex shader's instructions then mattered little (300 useless ones added
 0.9 ms a frame); its messages did. Vertex shaders now get the buffer they read
 most by a constant index in their registers: 61 to 71 fps. Fragment shaders still
 read theirs with messages.
+
+## Not waiting between batches gained nothing
+
+**Symptom.** With four batches in flight, `pipelines` ran as fast as when each
+was waited for (77 fps both ways).
+
+**Cause.** The CPU spent 1.7 s of 2.4 s waiting for the GPU either way: between
+the batches of one submission it only records draws whose kernels it already has.
+What it does spend time on is outside a submission, where `vkQueueSubmit` and the
+presentation still wait.
+
+**What is left.** Fences that signal later would only help an application that
+does much work on the CPU between submitting and waiting, and presentation would
+have to stop waiting too.

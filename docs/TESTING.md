@@ -45,5 +45,7 @@ cause, then `pwsh -File tools\run-safe.ps1 -Reset`.
 The Vulkan test opens a 128x128 window without a frame near the top left corner
 for about a second, flashing three colours: it checks presentation.
 
+`HSW_SYNC=1` makes it wait for every batch.
+
 `HSW_NO_BATCHING=1` makes the driver submit every draw by itself, to tell a
 batching mistake from the rest.

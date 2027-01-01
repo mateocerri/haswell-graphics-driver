@@ -563,7 +563,7 @@ fn batched_test(dev: &mut Device) -> Result<i32, String> {
     for n in 0..SIDE * SIDE {
         // every other one the first kernel, so that draws still in the batch
         // use what a new kernel would replace
-        let kernel = shaded(if n % 2 == 0 { FIRST } else { n })?;
+        let kernel = shaded(if n.is_multiple_of(2) { FIRST } else { n })?;
         let square = (3 + 6 * n, 6);
         let draw = covering(target(FIRST_VA), &vertex, &kernel, &[], VERTICES_VA, square);
         three_d.record(dev, &draw)?;
@@ -573,7 +573,7 @@ fn batched_test(dev: &mut Device) -> Result<i32, String> {
     let wrong = (0..W * H)
         .filter(|&at| {
             let n = at / W / side * SIDE + at % W / side;
-            let shade = if n % 2 == 0 { FIRST } else { n };
+            let shade = if n.is_multiple_of(2) { FIRST } else { n };
             px[at as usize] != shade * 0x0101_0101
         })
         .count();

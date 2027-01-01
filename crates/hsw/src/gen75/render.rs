@@ -8,7 +8,7 @@ use super::codegen;
 use super::common;
 use super::eu::{self, Src};
 use crate::ir;
-use crate::kmt::{BATCH_BYTES, Buffer, Device, Result};
+use crate::kmt::{self, BATCH_BYTES, Buffer, Device, Result};
 use std::ops::Range;
 
 pub const MAX_VERTICES: u32 = 1024;
@@ -28,6 +28,11 @@ const IMAGE_AREA: u32 = 0x50000;
 // `Renderer` has its image.
 const SLOT: u32 = 0x400;
 const SLOTS: u32 = 16;
+/// Sets of slots, so that a batch can be made while earlier ones run. With as
+/// many as the device keeps in flight, making one waits only then.
+const GENERATIONS: usize = kmt::IN_FLIGHT;
+const _: () = assert!(GENERATIONS as u32 * SLOTS * SLOT <= DYNAMIC_AREA - SURFACE_AREA);
+const _: () = assert!(GENERATIONS as u32 * SLOTS * SLOT <= SHADER_AREA - DYNAMIC_AREA);
 const ARENA: u32 = IMAGE_AREA;
 const ARENA_BYTES: u32 = 0x10_0000;
 /// Kept clear after a kernel: the GPU fetches instructions ahead.
@@ -1205,6 +1210,12 @@ pub struct Pipeline3d {
     kernels: Vec<(Vec<u32>, u32)>,
     arena_used: u32,
     limit: u32,
+    /// The set of slots the next batch uses, and what to wait for before
+    /// writing in each.
+    generation: usize,
+    running: [u64; GENERATIONS],
+    /// Wait for every batch, to compare against.
+    wait: bool,
 }
 
 impl Pipeline3d {
@@ -1216,7 +1227,7 @@ impl Pipeline3d {
         let bytes = (ARENA + ARENA_BYTES) as usize;
         let mut bo = dev.alloc(BASE.into(), bytes)?;
         bo.fill(0, bytes / 4, 0);
-        for slot in 0..SLOTS {
+        for slot in 0..GENERATIONS as u32 * SLOTS {
             let at = slot * SLOT;
             for (offset, mut data) in state(1, 1) {
                 // binding table entries count from the start of the area
@@ -1242,6 +1253,9 @@ impl Pipeline3d {
             kernels: Vec::new(),
             arena_used: 0,
             limit,
+            generation: 0,
+            running: [0; GENERATIONS],
+            wait: std::env::var_os("HSW_SYNC").is_some(),
         })
     }
 
@@ -1251,19 +1265,38 @@ impl Pipeline3d {
         self.flush(dev)
     }
 
-    /// Runs what `record` has gathered and waits for it. Nothing is left over
-    /// either way.
+    /// Runs what `record` has gathered and waits for it and for all that ran
+    /// before. Nothing is left over either way.
     pub fn flush(&mut self, dev: &mut Device) -> Result {
+        self.kick(dev)?;
+        dev.wait_idle()
+    }
+
+    /// Starts what `record` has gathered, without waiting for it: what it reads
+    /// and writes must stay until a `flush`. Nothing is left over either way.
+    pub fn kick(&mut self, dev: &mut Device) -> Result {
         if self.draws == 0 {
             return Ok(());
         }
         end_batch(&mut self.batch);
-        let result = dev.submit(&self.batch);
+        let result = dev.submit_async(&self.batch).and_then(|value| {
+            self.running[self.generation] = value;
+            self.generation = (self.generation + 1) % GENERATIONS;
+            if self.wait {
+                dev.wait_for(value)?;
+            }
+            Ok(())
+        });
         let draws = self.draws;
         self.batch.clear();
         self.writes.clear();
         (self.draws, self.pixels, self.vertices) = (0, 0, 0);
         result.map_err(|e| format!("{e} (a batch of {draws} draws)"))
+    }
+
+    /// The slot of the next draw.
+    fn slot(&self) -> u32 {
+        self.generation as u32 * SLOTS + self.draws
     }
 
     pub fn pending(&self) -> bool {
@@ -1405,7 +1438,9 @@ impl Pipeline3d {
             || self.pixels + pixels > BATCH_PIXELS
             || self.vertices + vertices > BATCH_VERTICES
         {
-            self.flush(dev)?;
+            // the next batch may run after this one without the CPU between:
+            // each ends by writing its caches out, and starts by emptying them
+            self.kick(dev)?;
         }
         // before the slot is chosen: a full arena flushes
         let bytes = kernel_bytes(d.pixel) + kernel_bytes(d.vertex);
@@ -1414,6 +1449,9 @@ impl Pipeline3d {
             self.flush(dev)?;
             self.kernels.clear();
             self.arena_used = 0;
+        }
+        if self.draws == 0 {
+            dev.wait_for(self.running[self.generation])?;
         }
         let pixel_kernel = self.kernel(d.pixel);
         let vertex_kernel = self.kernel(d.vertex);
@@ -1487,9 +1525,9 @@ impl Pipeline3d {
         // the commands, in the next slot; if they do not fit, in the first of a
         // new batch
         let commands = loop {
-            let at = self.draws * SLOT;
+            let at = self.slot() * SLOT;
             if d.numbered {
-                let bases = BASE + BASES_AREA + self.draws * 16;
+                let bases = BASE + BASES_AREA + self.slot() * 16;
                 buffers[bases_at + 1..bases_at + 3].copy_from_slice(&[bases, bases + 15]);
             }
             let mut commands = Vec::new();
@@ -1540,7 +1578,7 @@ impl Pipeline3d {
     /// The state in memory of the draw that takes the next slot.
     fn write_slot(&mut self, d: &Draw) {
         let t = d.target;
-        let at = self.draws * SLOT;
+        let at = self.slot() * SLOT;
         let surfaces = (SURFACE_AREA + at) as usize;
         let dynamic = (DYNAMIC_AREA + at) as usize;
         let state = &d.state;
@@ -1619,7 +1657,7 @@ impl Pipeline3d {
             // what the hardware leaves out of its counts
             let base = d.indices.map_or(d.first, |i| i.base_vertex as u32);
             self.bo.write(
-                (BASES_AREA + self.draws * 16) as usize,
+                (BASES_AREA + self.slot() * 16) as usize,
                 &[base, d.first_instance, 0, 0],
             );
         }

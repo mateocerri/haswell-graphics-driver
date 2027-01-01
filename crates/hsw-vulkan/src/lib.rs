@@ -99,6 +99,14 @@ impl Gpu {
         }
     }
 
+    /// Starts the draws gathered, which the GPU runs before what follows.
+    fn kick(&mut self) -> kmt::Result {
+        match self.three_d.as_mut() {
+            Some(three_d) => three_d.kick(self.compute.device_mut()),
+            None => Ok(()),
+        }
+    }
+
     /// Puts the push constants where shaders read them, after the draws that
     /// read others have run.
     fn push_for_draw(&mut self, push: &[u32; PUSH_BYTES / 4]) -> kmt::Result {
@@ -1437,7 +1445,15 @@ unsafe extern "system" fn queue_submit(
 }
 
 fn flush(gpu: &mut Gpu) -> vk::Result {
-    match gpu.flush() {
+    lost_if_failed(gpu.flush())
+}
+
+fn kick(gpu: &mut Gpu) -> vk::Result {
+    lost_if_failed(gpu.kick())
+}
+
+fn lost_if_failed(result: kmt::Result) -> vk::Result {
+    match result {
         Ok(()) => vk::SUCCESS,
         Err(error) => {
             eprintln!("hsw-umd: {error}");
@@ -1450,10 +1466,16 @@ unsafe fn execute(gpu: &mut Gpu, submits: &[vk::SubmitInfo]) -> vk::Result {
     for submit in submits {
         for &commands in slice(submit.command_buffers, submit.command_buffer_count) {
             for command in &(*commands.cast::<Dispatchable<Commands>>()).object.list {
-                // only draws gather in a batch: the rest needs them done
-                let draw = matches!(command, Command::Graphics(graphics::Work::Draw { .. }));
-                if !draw && flush(gpu) != vk::SUCCESS {
-                    return vk::ERROR_DEVICE_LOST;
+                // draws gather in batches, and a barrier only has to start them:
+                // the GPU keeps their order. The rest is done by the CPU, or
+                // writes what running draws read, and needs them done.
+                let done = match command {
+                    Command::Graphics(graphics::Work::Draw { .. }) => vk::SUCCESS,
+                    Command::Flush => kick(gpu),
+                    _ => flush(gpu),
+                };
+                if done != vk::SUCCESS {
+                    return done;
                 }
                 let result = match command {
                     Command::Flush => vk::SUCCESS,
