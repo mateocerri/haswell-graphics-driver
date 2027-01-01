@@ -172,6 +172,28 @@ pub fn load_pixel_mask() -> Inst {
     [0x0000_0201, 0x2600_0128, 0x0000_003C, 0]
 }
 
+/// How much `src` changes to the right within each 2x2 block of pixels, which
+/// channels 0 to 3 and 4 to 7 hold row by row:
+/// `add(8) g<dst> g<src>.1<2;2,0>f -g<src><2;2,0>f`.
+pub fn ddx(dst: u32, src: u32) -> Inst {
+    [
+        0x0060_0040,
+        0x2000_77BD | (dst << 21),
+        0x0044_0004 | (src << 5),
+        0x0044_4000 | (src << 5),
+    ]
+}
+
+/// And downwards, in align16: `add(8) g<dst> g<src>.zwzw -g<src>.xyxy`.
+pub fn ddy(dst: u32, src: u32) -> Inst {
+    [
+        0x0060_0140,
+        0x200F_77BD | (dst << 21),
+        0x006E_000E | (src << 5),
+        0x0064_4004 | (src << 5),
+    ]
+}
+
 /// The vertex shader's last instruction: writes the vertex entries from the
 /// header at `src` and the `registers - 1` registers after it, for two vertices,
 /// and ends the thread.
@@ -496,6 +518,15 @@ mod tests {
         assert_eq!(
             rt_write8_eot(),
             [0x05600032, 0x20000C20, 0x008D0F80, 0x88031401]
+        );
+        // from `capture.exe drawderiv`
+        assert_eq!(
+            ddx(126, 5),
+            [0x00600040, 0x2FC077BD, 0x004400A4, 0x004440A0]
+        );
+        assert_eq!(
+            ddy(127, 6),
+            [0x00600140, 0x2FEF77BD, 0x006E00CE, 0x006440C4]
         );
         // from `capture.exe drawkill`
         assert_eq!(load_pixel_mask(), [0x00000201, 0x26000128, 0x0000003C, 0]);

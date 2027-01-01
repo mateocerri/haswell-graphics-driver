@@ -165,6 +165,17 @@ impl Translator<'_> {
             op::CONVERT_F_TO_S => return Ok(self.op1(Op::F2i, a)),
             op::NOT | op::LOGICAL_NOT => return Ok(self.invert(a)),
             op::BITCAST => return Ok(a),
+            // every variant may be the fine one
+            op::DPDX | op::DPDX_FINE | op::DPDX_COARSE => return Ok(self.op1(Op::Dpdx, a)),
+            op::DPDY | op::DPDY_FINE | op::DPDY_COARSE => return Ok(self.op1(Op::Dpdy, a)),
+            op::FWIDTH | op::FWIDTH_FINE | op::FWIDTH_COARSE => {
+                let mask = self.constant(0x7FFF_FFFF);
+                let x = self.op1(Op::Dpdx, a);
+                let x = self.op2(Op::And, x, mask);
+                let y = self.op1(Op::Dpdy, a);
+                let y = self.op2(Op::And, y, mask);
+                return Ok(self.op2(Op::Fadd, x, y));
+            }
             _ => {}
         }
         if w.len() < 5 {

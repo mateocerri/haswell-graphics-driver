@@ -715,6 +715,36 @@ fn discarding(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<usize,
     Ok(wrong.count())
 }
 
+/// Fine derivatives: each row of a 2x2 block has its own in x, each column in y.
+/// With `half`, the triangle's edge leaves blocks partly outside it, whose
+/// pixels must be computed all the same.
+fn derivatives(gpu: &Gpu, queue: *mut c_void, command_pool: u64, half: bool) -> Result<usize, i32> {
+    let vertex = if half { "half_vert" } else { "quad_vert" };
+    let scene = Scene {
+        colors: &[RGBA32F],
+        clear: [0.0; 4],
+        depth: None,
+        streams: &[],
+        attributes: &[],
+        steps: &[Step::new(vertex, "derivative_frag")],
+    };
+    let out = render(gpu, queue, command_pool, &scene)?;
+    let f = |x: usize, y: usize| (x * x + 3 * y * y + x * y) as f32;
+    let wrong = out[0].chunks(4).enumerate().filter(|(i, pixel)| {
+        let (x, y) = (i % SIDE as usize, i / SIDE as usize);
+        let (left, top) = (x & !1, y & !1);
+        let dx = f(left + 1, y) - f(left, y);
+        let dy = f(x, top + 1) - f(x, top);
+        let mut want = [dx, dy, dx.abs() + dy.abs(), 0.0];
+        // the edge crosses between the pixels with x + y of 62 and 63
+        if half && x + y >= SIDE as usize - 1 {
+            want = [0.0; 4];
+        }
+        differs(pixel, want, 0.0)
+    });
+    Ok(wrong.count())
+}
+
 fn differs(pixel: &[u32], want: [f32; 4], tolerance: f32) -> bool {
     pixel
         .iter()
@@ -728,13 +758,20 @@ pub fn run(gpu: &Gpu, queue: *mut c_void, command_pool: u64) -> Result<bool, i32
     let wrong = discarding(gpu, queue, command_pool)?;
     println!("{:<12} {wrong} pixels wrong", "discard");
     failed |= wrong != 0;
+    for (name, half) in [("derivatives", false), ("helpers", true)] {
+        let wrong = derivatives(gpu, queue, command_pool, half)?;
+        println!("{name:<12} {wrong} pixels wrong");
+        failed |= wrong != 0;
+    }
     Ok(failed)
 }
 
 /// One round for the recycling test.
 pub fn recycle(gpu: &Gpu, queue: *mut c_void, command_pool: u64, n: usize) -> Result<usize, i32> {
-    if n.is_multiple_of(2) {
-        return discarding(gpu, queue, command_pool);
+    match n % 4 {
+        0 => return discarding(gpu, queue, command_pool),
+        2 => return derivatives(gpu, queue, command_pool, true),
+        _ => {}
     }
     let format = FORMATS[n % FORMATS.len()];
     Ok(usize::from(format_case(gpu, queue, command_pool, format)?))

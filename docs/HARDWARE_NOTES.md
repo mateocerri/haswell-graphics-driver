@@ -187,6 +187,17 @@ which keeps depth from being written before the shader has run.
 Our kernels keep the discarded pixels in a register instead, and compare it with
 zero at the end.
 
+## Derivatives and helper pixels
+
+From `capture.exe drawderiv`. Channels 0-3 are a 2x2 block (top left, top right,
+bottom left, bottom right) and 4-7 the next. Fine x: `add g.1<2;2,0> -g<2;2,0>`;
+fine y, in align16: `add g.zwzw -g.xyxy`. The dispatch mask already holds every
+pixel of a block with one covered (PRM vol. 7, payload R1.1), so the others run
+too, and the render target write without a header writes only covered ones.
+`vulkan_test` checks a block with one pixel covered. Intel also sets the vector
+mask, `3DSTATE_PS` dword 2 bit 30, for shaders that sample or take derivatives;
+it changed nothing in that test, and we leave it clear.
+
 ## Depth, blending, culling, indices and instancing
 
 From `capture.exe drawstate`, `drawstate2` and `drawids`, which vary every

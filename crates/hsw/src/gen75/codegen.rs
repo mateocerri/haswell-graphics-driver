@@ -951,6 +951,15 @@ fn attempt(
                     }
                 }
             }
+            Op::Dpdx | Op::Dpdy => {
+                let Src::Grf(from) = a else {
+                    unreachable!("operands are registers");
+                };
+                e.code.push(match i.op {
+                    Op::Dpdx => eu::ddx(dst, from),
+                    _ => eu::ddy(dst, from),
+                });
+            }
             // in the channels that got here
             Op::Discard => e.op(eu::MOV, 0, live, Src::Imm(0), Src::None),
             Op::Barrier | Op::Fence => {
@@ -1099,10 +1108,14 @@ pub fn compile_limited(
 ) -> Result<Vec<u32>, Error> {
     let last_use = analyse(p).ok_or(Error::Invalid)?;
     let foreign = p.inst.iter().any(|i| match p.stage {
-        Stage::Compute => matches!(i.op, Op::Input | Op::Output | Op::Discard),
+        Stage::Compute => matches!(
+            i.op,
+            Op::Input | Op::Output | Op::Discard | Op::Dpdx | Op::Dpdy
+        ),
         Stage::Fragment => matches!(i.op, Op::Id | Op::Barrier | Op::Fence),
         Stage::Vertex => {
-            matches!(i.op, Op::Id | Op::Barrier | Op::Fence | Op::Discard) || is_sample(i)
+            let pixels = matches!(i.op, Op::Discard | Op::Dpdx | Op::Dpdy);
+            matches!(i.op, Op::Id | Op::Barrier | Op::Fence) || pixels || is_sample(i)
         }
     });
     let textured = |i: &ir::Inst| {

@@ -50,6 +50,10 @@ ops! {
     /// As `Sample`, with c added to the level of detail. It comes first so that
     /// the range random programs draw from stays as it was.
     SampleBias,
+    /// Fragment stage: how much a changes towards the next pixel to the right,
+    /// and the next one down, within the 2x2 block of pixels. The interpreter
+    /// runs one pixel and gives 0. Before `Input` for the same reason.
+    Dpdx, Dpdy,
     /// Graphics stages: component imm % 4 of the input at location imm / 4,
     /// interpolated for a fragment shader. It comes before `Id` so that the values stay one range.
     Input,
@@ -136,7 +140,7 @@ impl Op {
         match self {
             Input | Id | Const | Else | Endif | Loop | Endloop | Barrier | Fence | Discard => 0,
             Floor | Trunc | Round | Fract | Sqrt | Rsq | Inv | Log2 | Exp2 | Sin | Cos | U2f
-            | I2f | F2u | F2i | Load | Var | If | BreakIf | Output => 1,
+            | I2f | F2u | F2i | Load | Var | If | BreakIf | Output | Dpdx | Dpdy => 1,
             Select | Cmpxchg | SampleBias => 3,
             _ => 2,
         }
@@ -517,6 +521,7 @@ impl Invocation {
                     return true;
                 }
                 Op::Fence => None,
+                Op::Dpdx | Op::Dpdy => Some(0),
                 Op::Discard => {
                     memory.discarded = true;
                     None

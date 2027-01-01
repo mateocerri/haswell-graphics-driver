@@ -60,6 +60,16 @@ pub mod op {
     pub const CONVERT_U_TO_F: u32 = 112;
     pub const BITCAST: u32 = 124;
     pub const S_NEGATE: u32 = 126;
+    // derivatives, each also as "fine" and "coarse"
+    pub const DPDX: u32 = 207;
+    pub const DPDY: u32 = 208;
+    pub const FWIDTH: u32 = 209;
+    pub const DPDX_FINE: u32 = 210;
+    pub const DPDY_FINE: u32 = 211;
+    pub const FWIDTH_FINE: u32 = 212;
+    pub const DPDX_COARSE: u32 = 213;
+    pub const DPDY_COARSE: u32 = 214;
+    pub const FWIDTH_COARSE: u32 = 215;
     pub const F_NEGATE: u32 = 127;
     pub const I_ADD: u32 = 128;
     pub const F_ADD: u32 = 129;
