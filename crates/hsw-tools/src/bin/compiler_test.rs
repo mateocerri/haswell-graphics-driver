@@ -114,6 +114,28 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        // nor must dropping what nothing uses, in buffers or in the result
+        let lean = p.without_dead();
+        let mut kept = vec![0; ir::OUTPUT_DWORDS as usize];
+        let mut dropped = kept.clone();
+        for id in 0..invocations {
+            let ids = [id, 0, 0, id % p.local(0), 0, 0, id / p.local(0), 0, 0];
+            let run = |p, output: &mut [u32]| {
+                let mut copy = input;
+                let memory = Memory::new().with(0, &mut copy).with(1, output);
+                let mut memory = memory;
+                ir::eval_at(p, &ids, &mut memory)
+            };
+            let (want, got) = (run(&p, &mut kept), run(&lean, &mut dropped));
+            if !p.has_writes() && want != got {
+                println!("seed {seed}: removing dead code changed id {id}");
+                std::process::exit(1);
+            }
+        }
+        if kept != dropped {
+            println!("seed {seed}: removing dead code changed what is written");
+            std::process::exit(1);
+        }
         let Some(c) = compute.as_mut() else {
             if codegen::compile_limited(&p, &offline, registers).is_err() {
                 println!("seed {seed}: did not compile");

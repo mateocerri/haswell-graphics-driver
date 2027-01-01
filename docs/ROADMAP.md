@@ -22,7 +22,7 @@ size, so this shows movement, not how much work is left.
 | Phase | Items done | |
 |---|---|---|
 | Phase 0: bring-up | 6 / 6 | `##########` |
-| Phase 1: shader compiler | 12 / 23 | `#####.....` |
+| Phase 1: shader compiler | 13 / 23 | `#####.....` |
 | Phase 2: driver foundations | 0 / 9 | `..........` |
 | Phase 3: 3D pipeline | 8 / 22 | `###.......` |
 | Phase 4: on screen | 2 / 4 | `#####.....` |
@@ -33,7 +33,7 @@ size, so this shows movement, not how much work is left.
 | Phase 9: feature levels 12_0 to 12_2 | 0 / 4 | `..........` |
 | Phase 10: performance, compiler | 1 / 11 | `..........` |
 | Phase 11: performance, driver and 3D | 1 / 6 | `#.........` |
-| **All** | 30 / 117 | `##........` |
+| **All** | 31 / 117 | `##........` |
 <!-- progress:end -->
 
 ## Overview
@@ -86,7 +86,7 @@ stable, in either order.
 - [ ] M: subgroup operations
 
 ### M1.2 Code quality
-- [ ] M: dead code and copy elimination
+- [x] M: dead code and copy elimination
 - [ ] M: constant folding and reuse of addresses
 - [ ] L: a better register allocator (spill less, spill cheaper)
 - [ ] M: fetch and store whole vectors in one message

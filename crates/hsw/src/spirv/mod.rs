@@ -778,7 +778,7 @@ fn run(words: &[u32], specialization: &[(u32, u32)]) -> Result<Program> {
         }
     }
     t.too_long()?;
-    Ok(t.p)
+    Ok(t.p.without_dead())
 }
 
 /// Translates a module. The error says what was not supported.

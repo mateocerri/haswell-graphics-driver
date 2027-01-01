@@ -277,6 +277,78 @@ impl Program {
         p
     }
 
+    /// The same program without copies of values and without whatever nothing
+    /// that can be seen depends on. The instructions left keep their order.
+    pub fn without_dead(&self) -> Program {
+        let count = self.inst.len();
+        let mut inst = self.inst.clone();
+        // a copy of anything but a variable, which may change, is its source;
+        // the last instruction of a program without writes is its result
+        let mut same: Vec<u32> = (0..count as u32).collect();
+        for n in 0..count {
+            let mut i = inst[n];
+            for v in [&mut i.a, &mut i.b, &mut i.c]
+                .into_iter()
+                .take(i.op.operands())
+            {
+                *v = same.get(*v as usize).copied().unwrap_or(*v);
+            }
+            inst[n] = i;
+            let source = inst.get(i.a as usize).map(|s| s.op);
+            if i.op == Op::Or && i.a == i.b && source != Some(Op::Var) && n + 1 != count {
+                same[n] = i.a;
+            }
+        }
+        // from what has an effect, back to all it needs; again while that
+        // finds another variable, whose stores then count
+        let mut live = vec![false; count];
+        if !self.has_writes()
+            && let Some(last) = live.last_mut()
+        {
+            *last = true;
+        }
+        let mut more = true;
+        while more {
+            more = false;
+            for n in (0..count).rev() {
+                let i = inst[n];
+                let effect = match i.op {
+                    Op::Store => live[i.a as usize],
+                    Op::Atomic | Op::Cmpxchg => true,
+                    op => !op.has_value(),
+                };
+                if !effect && !live[n] {
+                    continue;
+                }
+                live[n] = true;
+                for &v in [i.a, i.b, i.c].iter().take(i.op.operands()) {
+                    // a store later in a loop may now count
+                    if !std::mem::replace(&mut live[v as usize], true) {
+                        more = true;
+                    }
+                }
+            }
+        }
+        let mut moved = vec![0; count];
+        let mut kept = Vec::new();
+        for (n, mut i) in inst.into_iter().enumerate() {
+            if !live[n] {
+                continue;
+            }
+            let operands = i.op.operands();
+            for v in [&mut i.a, &mut i.b, &mut i.c].into_iter().take(operands) {
+                *v = moved[*v as usize];
+            }
+            moved[n] = kept.len() as u32;
+            kept.push(i);
+        }
+        Program {
+            inst: kept,
+            textures: self.textures.clone(),
+            ..*self
+        }
+    }
+
     /// Index of the instruction that ends the block containing `from`: the next
     /// Else, Endif or Endloop at the same depth.
     pub fn block_end(&self, from: usize) -> Option<usize> {
@@ -638,6 +710,48 @@ pub fn eval_group(p: &Program, group: [u32; 3], memory: &mut Memory) {
             }
             waiting |= s.resume(p, &ids, memory, &mut shared);
         }
+    }
+}
+
+#[cfg(test)]
+mod dead_tests {
+    use super::*;
+
+    #[test]
+    fn dead_code_and_copies_go() {
+        let mut p = Program::default();
+        let mut e = |op, a, b, imm| p.emit(op, a, b, 0, imm);
+        let zero = e(Op::Const, 0, 0, 0);
+        let load = e(Op::Load, zero, 0, 0);
+        let copy = e(Op::Or, load, load, 0);
+        e(Op::Mul, copy, copy, 0); // nothing uses it
+        let unread = e(Op::Var, zero, 0, 0);
+        let counter = e(Op::Var, zero, 0, 0);
+        let other = e(Op::Var, zero, 0, 0);
+        e(Op::Loop, 0, 0, 0);
+        // read only by the store to `other` further down the loop
+        let one = e(Op::Const, 0, 0, 1);
+        let done = e(Op::Ieq, other, one, 0);
+        e(Op::BreakIf, done, 0, 0);
+        let next = e(Op::Add, counter, one, 0);
+        e(Op::Store, counter, next, 0);
+        e(Op::Store, other, counter, 0);
+        e(Op::Store, unread, copy, 0);
+        e(Op::Endloop, 0, 0, 0);
+        e(Op::Write, zero, copy, 1);
+        e(Op::Write, one, other, 1);
+        let q = p.without_dead();
+        assert_eq!(q.inst.len(), p.inst.len() - 4);
+        assert!(q.inst.iter().all(|i| i.op != Op::Mul && i.op != Op::Or));
+        let run = |p: &Program| {
+            let (mut input, mut output) = ([7], [0; 2]);
+            let memory = Memory::new().with(0, &mut input).with(1, &mut output);
+            let mut memory = memory;
+            eval_at(p, &[0; 9], &mut memory);
+            output
+        };
+        assert_eq!(run(&q), run(&p));
+        assert_eq!(run(&q), [7, 1]);
     }
 }
 
