@@ -277,6 +277,18 @@ that uses WebGPU works: `navigator.gpu.requestAdapter()` returns our adapter.
 - [ ] L: implement what is required (at least the graphics pipeline)
 - [ ] M: run WebGPU sample pages and compare with another GPU's result
 ---
+What Dawn, the WebGPU layer of Chrome and Edge, asks of a Vulkan driver (read in
+its `PhysicalDeviceVk.cpp` on 2026-12-31): Vulkan 1.1; `robustBufferAccess`, BC
+or ETC2 and ASTC compression, dynamic indexing of descriptor arrays,
+`fragmentStoresAndAtomics`, `fullDrawIndexUint32`; 16 vertex attributes, 8
+vertex buffers, 72 components between stages, 4x multisampling, a depth format
+with stencil, and for its full level cube arrays, independent blend, sample
+shading and depth bias clamp. It also refuses Intel on Windows below driver
+30.0.101.2111, which we would have to get past. Edge 159 ships the Vulkan backend
+and a loader; WebGPU uses Direct3D 12 there by default, and how to switch, and
+whether its sandboxed GPU process loads this driver, are not yet tried.
+
+---
 ## Goal: a safe, experimental replacement
 
 Using this driver day to day, by choice, with a way back. One program at a time
