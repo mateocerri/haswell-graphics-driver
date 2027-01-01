@@ -208,6 +208,75 @@ impl Program {
         (self.inst.len() - 1) as u32
     }
 
+    /// The same program computing each value once where it can: an operation,
+    /// or a load from a program that writes no memory, that repeats an earlier
+    /// one in sight gives way to it. The repeat stays as an unused constant, so
+    /// that instructions keep their places. Values live longer, so the result
+    /// may need more registers.
+    pub fn without_repeats(&self) -> Program {
+        let mut p = self.clone();
+        let writes = |op| {
+            matches!(
+                op,
+                Op::Write | Op::Atomic | Op::Cmpxchg | Op::Barrier | Op::Fence
+            )
+        };
+        if p.inst.iter().any(|i| writes(i.op)) {
+            return p;
+        }
+        // what stands for each value, and the values in sight, by block
+        let mut same: Vec<u32> = (0..p.inst.len() as u32).collect();
+        let mut seen: Vec<std::collections::BTreeMap<_, u32>> = vec![Default::default()];
+        for n in 0..p.inst.len() {
+            let mut i = p.inst[n];
+            let operands = i.op.operands();
+            for v in [&mut i.a, &mut i.b, &mut i.c].into_iter().take(operands) {
+                *v = same.get(*v as usize).copied().unwrap_or(*v);
+            }
+            p.inst[n] = i;
+            match i.op {
+                Op::If | Op::Loop => seen.push(Default::default()),
+                Op::Else => {
+                    seen.pop();
+                    seen.push(Default::default());
+                }
+                Op::Endif | Op::Endloop => {
+                    seen.pop();
+                }
+                _ => {}
+            }
+            let pure = (Op::Input..=Op::Pow).contains(&i.op) || i.op == Op::Load;
+            let from = [i.a, i.b, i.c];
+            let from = &from[..operands];
+            // what is read from a variable depends on when; the last
+            // instruction is the result of a program that writes nothing
+            let variable = |&v: &u32| p.inst.get(v as usize).is_some_and(|i| i.op == Op::Var);
+            if !pure || from.iter().any(variable) || n + 1 == p.inst.len() {
+                continue;
+            }
+            let mut key = (i.op, i.imm, [0; 3]);
+            key.2[..operands].copy_from_slice(from);
+            match seen.iter().find_map(|block| block.get(&key)) {
+                Some(&first) => {
+                    same[n] = first;
+                    p.inst[n] = Inst {
+                        op: Op::Const,
+                        a: 0,
+                        b: 0,
+                        c: 0,
+                        imm: 0,
+                    };
+                }
+                None => {
+                    if let Some(block) = seen.last_mut() {
+                        block.insert(key, n as u32);
+                    }
+                }
+            }
+        }
+        p
+    }
+
     /// Index of the instruction that ends the block containing `from`: the next
     /// Else, Endif or Endloop at the same depth.
     pub fn block_end(&self, from: usize) -> Option<usize> {
@@ -568,6 +637,42 @@ pub fn eval_group(p: &Program, group: [u32; 3], memory: &mut Memory) {
                 ids[axis] = group[axis] * p.local(axis) + ids[3 + axis];
             }
             waiting |= s.resume(p, &ids, memory, &mut shared);
+        }
+    }
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    #[test]
+    fn repeats_go_and_variables_stay() {
+        let mut p = Program::default();
+        let mut e = |op, a, b, imm| p.emit(op, a, b, 0, imm);
+        let zero = e(Op::Const, 0, 0, 0);
+        let load = e(Op::Load, zero, 0, 0);
+        let again = e(Op::Load, zero, 0, 0);
+        let variable = e(Op::Var, load, 0, 0);
+        let before = e(Op::Add, variable, again, 0);
+        e(Op::If, load, 0, 0);
+        let inside = e(Op::Mul, load, again, 0);
+        e(Op::Store, variable, inside, 0);
+        e(Op::Endif, 0, 0, 0);
+        // not in sight any more: computed again
+        let after = e(Op::Mul, load, load, 0);
+        let changed = e(Op::Add, variable, again, 0);
+        let sum = e(Op::Add, before, changed, 0);
+        e(Op::Add, sum, after, 0);
+        let q = p.without_repeats();
+        assert_eq!(q.inst[again as usize].op, Op::Const);
+        assert_eq!(q.inst[after as usize].op, Op::Mul);
+        assert_eq!(q.inst[changed as usize].op, Op::Add);
+        for value in [0, 3, 1000] {
+            let mut input = [value];
+            let result = |p: &Program, input: &mut [u32; 1]| {
+                eval_at(p, &[0; 9], &mut Memory::new().with(0, input))
+            };
+            assert_eq!(result(&p, &mut input), result(&q, &mut input));
         }
     }
 }

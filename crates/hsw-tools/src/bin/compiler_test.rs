@@ -103,6 +103,17 @@ fn main() {
             loops += (i.op == Op::Loop) as i32;
             breaks += (i.op == Op::BreakIf) as i32;
         }
+        // sharing repeated values must not change what a program computes
+        let shared = p.without_repeats();
+        for id in 0..invocations {
+            let ids = [id, 0, 0, id % p.local(0), 0, 0, id / p.local(0), 0, 0];
+            let mut copy = input;
+            let mut result = |p| ir::eval_at(p, &ids, &mut Memory::new().with(0, &mut copy));
+            if !p.has_writes() && result(&p) != result(&shared) {
+                println!("seed {seed}: removing repeats changed id {id}");
+                std::process::exit(1);
+            }
+        }
         let Some(c) = compute.as_mut() else {
             if codegen::compile_limited(&p, &offline, registers).is_err() {
                 println!("seed {seed}: did not compile");

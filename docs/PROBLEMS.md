@@ -190,3 +190,13 @@ submitted and waited for by itself, and ran at 22 fps. Draws with the same
 targets and scissor now share a batch (about ten fit in its 8 KiB): 44 fps. It
 still spends most of the frame waiting for the GPU. Sending the depth buffer
 setup only when it changes was tried and gained nothing.
+
+## Vertex shaders slow from repeated uniform loads
+
+The frame of `pipelines` was mostly vertex work: cutting every draw to three
+vertices took it from 27 to 10 ms, clipping every pixel only to 22. Its vertex
+shader loaded its matrices again at each use, 22 memory messages. The compiler
+now shares repeated values in graphics shaders (10 messages), which may need
+more registers; graphics stages cannot spill, so a program that no longer fits
+is compiled as written. Uniforms in the thread payload (`3DSTATE_CONSTANT_VS`)
+would remove most of the rest.

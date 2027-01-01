@@ -45,6 +45,8 @@ Not released yet.
 - Derivatives: `dFdx`, `dFdy` and `fwidth`
 - Draws that share their targets go to the GPU several to a batch, which doubled
   the frame rate of Sascha Willems' `pipelines` example
+- Vertex and fragment shaders compute and load each value once: `pipelines`
+  went from 37 to 55 frames a second
 - Four render targets
 - D16 depth buffers, and D32 with stencil: the stencil test and its dynamic state
 - Fixed: a draw using `gl_VertexIndex` or `gl_InstanceIndex` overwrote one

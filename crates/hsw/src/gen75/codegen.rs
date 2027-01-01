@@ -1160,6 +1160,21 @@ pub fn compile_limited(
     buffers: &Buffers,
     registers: Option<u32>,
 ) -> Result<Vec<u32>, Error> {
+    // graphics stages read their uniforms over and over, a message each time.
+    // Without scratch space the longer lives may not fit: then as written
+    if p.stage != Stage::Compute
+        && let Ok(code) = compile_as_written(&p.without_repeats(), buffers, registers)
+    {
+        return Ok(code);
+    }
+    compile_as_written(p, buffers, registers)
+}
+
+fn compile_as_written(
+    p: &Program,
+    buffers: &Buffers,
+    registers: Option<u32>,
+) -> Result<Vec<u32>, Error> {
     let last_use = analyse(p).ok_or(Error::Invalid)?;
     let foreign = p.inst.iter().any(|i| match p.stage {
         Stage::Compute => matches!(
