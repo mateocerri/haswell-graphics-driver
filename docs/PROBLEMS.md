@@ -200,3 +200,6 @@ now shares repeated values in graphics shaders (10 messages), which may need
 more registers; graphics stages cannot spill, so a program that no longer fits
 is compiled as written. Uniforms in the thread payload (`3DSTATE_CONSTANT_VS`)
 would remove most of the rest.
+
+`3DSTATE_DRAWING_RECTANGLE` was also re-sent with every draw of a batch, although
+the draws share it and it is not pipelined. Once a batch: 55 to 61 fps.

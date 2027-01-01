@@ -463,7 +463,10 @@ fn draw_commands(p: &mut Vec<u32>, job: &Job, first: bool) {
     emit(&[0x7811_0005, 0, 0, 0, 0x20000, 8, 0]); // GS
     emit(&[0x7816_0005, 0, 0, 5, 0, 0, 0]); // CONSTANT_GS
     emit(&[0x781E_0001, 0, 0]); // STREAMOUT
-    emit(&[0x7900_0002, job.first_pixel, job.last_pixel, 0]); // DRAWING_RECTANGLE
+    // not pipelined, and the same for every draw of a batch
+    if first {
+        emit(&[0x7900_0002, job.first_pixel, job.last_pixel, 0]); // DRAWING_RECTANGLE
+    }
 
     emit(&[0x780F_0000, dynamic + SCISSOR]); // state pointers
     emit(&[0x7821_0000, dynamic + SF_CLIP_VP]);
