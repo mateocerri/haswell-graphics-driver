@@ -29,10 +29,8 @@ fn modules() -> Vec<Vec<u32>> {
         .iter()
         .filter_map(|path| std::fs::read(path).ok())
         .map(|bytes| {
-            let words = bytes.chunks_exact(4);
-            words
-                .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-                .collect::<Vec<_>>()
+            let words = bytes.as_chunks::<4>().0.iter();
+            words.map(|&w| u32::from_le_bytes(w)).collect::<Vec<_>>()
         })
         .filter(|words| words.len() > HEADER)
         .collect()
