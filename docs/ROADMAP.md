@@ -28,12 +28,12 @@ size, so this shows movement, not how much work is left.
 | Phase 4: on screen | 2 / 4 | `#####.....` |
 | Phase 5: Vulkan 1.0 | 0 / 9 | `..........` |
 | Phase 6: Vulkan 1.1 and 1.2 | 0 / 3 | `..........` |
-| Phase 7: OpenGL | 0 / 8 | `..........` |
+| Phase 7: OpenGL | 0 / 14 | `..........` |
 | Phase 8: DirectX 12, levels 11_0 and 11_1 | 0 / 6 | `..........` |
-| Phase 9: feature levels 12_0 to 12_2 | 0 / 2 | `..........` |
+| Phase 9: feature levels 12_0 to 12_2 | 0 / 4 | `..........` |
 | Phase 10: performance, compiler | 1 / 11 | `..........` |
 | Phase 11: performance, driver and 3D | 1 / 6 | `#.........` |
-| **All** | 29 / 108 | `##........` |
+| **All** | 29 / 116 | `##........` |
 <!-- progress:end -->
 
 ## Overview
@@ -183,6 +183,16 @@ loads our driver does not use theirs, so every version is built here.
 - [ ] S: `GL_ARB_shading_language_include`
 - [ ] M: bindless textures and parallel shader compile
 
+Programs written for low driver overhead need these, whatever version they ask for:
+
+- [ ] M: persistent and coherent mapped buffers (`ARB_buffer_storage`, 4.4)
+- [ ] M: multi-draw indirect (`ARB_multi_draw_indirect`, 4.3), many draws to a batch
+- [ ] M: draw counts read from a buffer (`ARB_indirect_parameters`, 4.6)
+- [ ] S: `gl_DrawID`, `gl_BaseVertex` and `gl_BaseInstance` (`ARB_shader_draw_parameters`, 4.6)
+- [ ] M: direct state access (`ARB_direct_state_access`, 4.5)
+- [ ] L: `ARB_bindless_texture`: Haswell has no bindless surfaces, so handles
+      index large binding tables and are limited by their size
+
 ## Phase 8: DirectX 12, levels 11_0 and 11_1
 
 - [ ] **spike** M: whether the Direct3D 12 runtime will load our user-mode driver, and what installing it takes. This is the biggest open question: it may require replacing Intel's driver registration.
@@ -211,6 +221,10 @@ of these to be slow.
 | 12_2 | Wave operations, 64-bit integers, shader model 6.5 | Compiler work | L |
 
 - [ ] **spike** S: the full official requirement list of each level, checked item by item against the hardware
+- [ ] **spike** M: Work Graphs, with their asynchronous execution model: how far
+      the command streamer (predication, indirect dispatch, batch chaining) lets
+      the GPU start a node's work without the CPU, and what compute must do instead
+- [ ] XL: Work Graphs (Direct3D 12; `VK_AMDX_shader_enqueue` in Vulkan), emulated
 - [ ] **spike** S: whether the runtime accepts 12_2 from a WDDM 2.0 system at all. If not, these features are reachable only through Vulkan.
 
 ---
@@ -317,10 +331,15 @@ the order programs are likely to miss them.
 - [ ] M: `EXT_texture_compression_s3tc`
 - [ ] M: `ARB_shading_language_include`, `ARB_parallel_shader_compile`
 - [ ] M: `KHR_shader_subgroup`, `ARB_shader_viewport_layer_array`, `ARB_shader_clock`
-- [ ] L: `ARB_bindless_texture`, `ARB_gpu_shader_int64`
+- [ ] L: `ARB_gpu_shader_int64`
+- [ ] L: GPU pointers (`NV_shader_buffer_load`, `NV_vertex_buffer_unified_memory`),
+      after buffer device address in Vulkan
+- [ ] L: `NV_command_list`: state and draws recorded once and replayed
+- [ ] XL: `EXT_mesh_shader` (the same model as `VK_EXT_mesh_shader`) and
+      `NV_mesh_shader`, emulated with compute and indirect draws
 - [ ] L: `EXT_memory_object` and `EXT_semaphore` for Windows, to share with Vulkan
 - [ ] L: `KHR_blend_equation_advanced`, `ARB_fragment_shader_interlock`
-- [ ] XL: sparse textures, conservative rasterisation, mesh shaders (emulated)
+- [ ] XL: sparse textures, conservative rasterisation
       Conservative rasterisation is needed anyway for feature levels 12_1 (tier 1)
       and 12_2 (tier 3); Haswell has none. Expose it as the NVIDIA or Intel
       extension: there is no ARB one.
